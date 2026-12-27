@@ -15,6 +15,7 @@ import 'native_editor_controller.dart';
 import 'native_editor_view.dart';
 import 'native_ffi.dart';
 import 'native_gpu_lifecycle.dart';
+import 'native_page_semantics.dart';
 import 'native_presentation.dart';
 import 'native_raster_surface.dart';
 import 'native_texture_view.dart';
@@ -255,6 +256,7 @@ class NativePagedDocumentView extends StatefulWidget {
 class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   late NativePagedViewportController _controller;
+  NativeEditorController? _editor;
   int? _reportedPage;
   bool _pageReportScheduled = false;
   double _touchZoom = 1;
@@ -2524,7 +2526,7 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
                       ? _showTypingPreview
                       : null,
                   paintedTypingToken: _paintedTypingToken,
-                  onControllerChanged: widget.onControllerChanged,
+                  onControllerChanged: _editorChanged,
                   onPagePoint: widget.onPagePoint,
                   onPageDoubleTap: widget.onPageDoubleTap,
                   onPageContextMenu: widget.onPageContextMenu,
@@ -2536,6 +2538,15 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
                 )
               else
                 background(context),
+              if (NativePageSemantics.supports(widget.document))
+                NativePageSemantics(
+                  document: widget.document,
+                  pages: layout?.visiblePages ?? const {},
+                  pageCount: _controller.pageCount,
+                  onActivate: widget.editable ? _activatePagePoint : null,
+                  onReveal: _revealSemantics,
+                  onScroll: _scrollSemantics,
+                ),
               if (_cpuDeviceScale != null &&
                   layout != null &&
                   _cpuDeviceScale! < layout.deviceScale)

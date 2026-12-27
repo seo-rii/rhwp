@@ -101,8 +101,8 @@ impl DocumentCore {
         }
         // 원본을 버리기 전에 구역 끝 목록의 봉인이 맞았으면, 버린 뒤의 투영으로 다시 봉인한다.
         // 이 구역의 바탕쪽은 이제 모델이 저장하므로 끝 목록과 어긋나지 않는다.
-        let sealed = crate::model::section_tail::validate_preservation(&self.document).is_ok();
-        let section = &mut self.document.sections[section_idx];
+        let sealed = crate::model::section_tail::validate_preservation(document).is_ok();
+        let section = &mut document.sections[section_idx];
         if let Some(start) = base_start {
             section.section_def.extra_child_records.truncate(start);
         }
@@ -117,8 +117,8 @@ impl DocumentCore {
         }
         section.raw_stream = None;
         if sealed {
-            let digest = crate::model::section_tail::projection_digest(&self.document);
-            for section in &mut self.document.sections {
+            let digest = crate::model::section_tail::projection_digest(document);
+            for section in &mut document.sections {
                 if let Some(tail) = section.trailing_lists.as_mut() {
                     tail.projection_seal = Some(digest);
                 }

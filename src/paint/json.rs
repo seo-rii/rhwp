@@ -730,6 +730,9 @@ impl PaintOp {
                 if let Some(display_text) = &display_text {
                     let _ = write!(buf, ",\"displayText\":{}", json_escape(display_text));
                 }
+                if !run.is_vertical && run.char_overlap.is_none() {
+                    write_symbol_ink(buf, run, display_text.as_deref().unwrap_or(&run.text));
+                }
                 let (pua_candidates, complete) = crate::renderer::pua_glyph::candidates(
                     display_text.as_deref().unwrap_or(&run.text),
                 );
@@ -742,6 +745,21 @@ impl PaintOp {
                         ",\"puaGlyphCandidates\":{}",
                         serde_json::to_string(&pua_candidates).unwrap()
                     );
+                }
+                if !run.is_vertical && run.char_overlap.is_none() && pua_candidates.is_empty() {
+                    let families: Vec<_> =
+                        crate::renderer::measured_glyph_supplier::layer_families(
+                            &run.style,
+                            display_text.as_deref().unwrap_or(&run.text),
+                        )
+                        .collect();
+                    if !families.is_empty() {
+                        let _ = write!(
+                            buf,
+                            ",\"glyphPaintFamilies\":{}",
+                            serde_json::to_string(&families).unwrap()
+                        );
+                    }
                 }
                 buf.push_str(",\"placement\":");
                 write_text_run_placement(buf, *bbox, run);
@@ -1929,6 +1947,14 @@ fn write_text_style(buf: &mut String, style: &TextStyle) {
         style.shadow_type,
         style.continuous_shadow.as_ref(),
     );
+    super::text_relief::write_json(
+        buf,
+        style.emboss,
+        style.engrave,
+        style
+            .script_metrics
+            .font_size(style.font_size, style.superscript, style.subscript),
+    );
     buf.push('}');
 }
 
@@ -1979,6 +2005,14 @@ fn write_paint_text_style(buf: &mut String, style: &PaintTextStyle) {
         buf,
         style.shadow_type,
         style.continuous_shadow.as_ref(),
+    );
+    super::text_relief::write_json(
+        buf,
+        style.emboss,
+        style.engrave,
+        style
+            .script_metrics
+            .font_size(style.font_size, style.superscript, style.subscript),
     );
     buf.push('}');
 }
@@ -2037,6 +2071,53 @@ fn write_bounded_text_positions(buf: &mut String, text: &str, style: &TextStyle)
     let positions = compute_char_positions(&prefix, style);
     write_position_values(buf, &positions);
     complete
+}
+
+/// CanvasKit도 Native와 같은 기호의 기준선 상대 좌표를 쓴다. 표시 문자(예: ·)로
+/// 기호를 재판정하거나 글꼴마다 다른 대체 글리프를 사용하지 않는다.
+fn write_symbol_ink(buf: &mut String, run: &TextRunNode, display: &str) {
+    use crate::renderer::implicit_symbol::{advance_em, ink, InkShape};
+    if !run.text.chars().any(|ch| advance_em(ch).is_some()) {
+        return;
+    }
+    let source = run.metric_or_display_text();
+    let Some(sources) = crate::renderer::implicit_symbol::sources(source, display, &run.style)
+    else {
+        return;
+    };
+    let mut first = true;
+    for (index, &ch) in sources.iter().enumerate() {
+        if advance_em(ch).is_none() {
+            continue;
+        }
+        let Some((shape, cx, cy, rx, ry)) = ink(Some(&sources), index, &run.style) else {
+            continue;
+        };
+        let (kind, detail) = match shape {
+            InkShape::Ellipse => ("ellipse", 0.),
+            InkShape::Rectangle => ("rectangle", 0.),
+            InkShape::Ring { inner } => ("ring", inner),
+            InkShape::Frame { inner, .. } => ("frame", inner),
+            InkShape::Diamond => {
+                let [_, _, right, _] =
+                    crate::renderer::implicit_symbol::diamond_vertices(cx, cy, rx, ry);
+                ("diamond", right.0 - cx)
+            }
+        };
+        if first {
+            buf.push_str(",\"symbolInk\":[");
+            first = false;
+        } else {
+            buf.push(',');
+        }
+        let _ = write!(
+            buf,
+            "[{index},\"{kind}\",{cx:.6},{cy:.6},{rx:.6},{ry:.6},{detail:.6}]"
+        );
+    }
+    if !first {
+        buf.push(']');
+    }
 }
 
 fn display_text_for_text_run(run: &TextRunNode) -> Option<String> {
@@ -3492,6 +3573,7 @@ fn write_equation_layout_kind(buf: &mut String, layout: &LayoutBox) {
             op_x,
             op_y,
             op_baseline,
+            source_glyph,
         } => {
             let _ = write!(
                 buf,
@@ -3501,6 +3583,7 @@ fn write_equation_layout_kind(buf: &mut String, layout: &LayoutBox) {
             if crate::renderer::equation::layout::is_integral_symbol(symbol) {
                 write_integral_geometry(buf, font_size);
             }
+            write_optional_equation_box(buf, "sourceGlyph", source_glyph.as_deref());
             write_optional_equation_box(buf, "sub", sub.as_deref());
             write_optional_equation_box(buf, "sup", sup.as_deref());
             buf.push('}');
@@ -3724,6 +3807,7 @@ fn underline_type_str(value: UnderlineType) -> &'static str {
         UnderlineType::None => "none",
         UnderlineType::Bottom => "bottom",
         UnderlineType::Top => "top",
+        UnderlineType::Center => "center",
     }
 }
 
@@ -5314,8 +5398,8 @@ mod tests {
                     PaintOp::equation(
                         BoundingBox::new(5.0, 6.0, 30.0, 20.0),
                         EquationNode {
-                            svg_content: "<text>x</text>".to_string(),
-                            layout_box: LayoutBox {
+                            svg_content: "<text>x</text>".into(),
+                            layout_box: std::sync::Arc::new(LayoutBox {
                                 font_size: 12.0,
                                 x: 0.0,
                                 y: 0.0,
@@ -5323,7 +5407,7 @@ mod tests {
                                 height: 12.0,
                                 baseline: 10.0,
                                 kind: LayoutKind::Text("x".to_string()),
-                            },
+                            }),
                             color_str: "#000000".to_string(),
                             color: 0x00000000,
                             font_size: 12.0,

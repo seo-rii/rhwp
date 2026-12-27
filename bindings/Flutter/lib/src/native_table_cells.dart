@@ -50,6 +50,9 @@ class NativeCellBlock {
   /// The authoritative physical cell indices when explicitly selected.
   final List<int>? explicitCells;
 
+  /// The authoritative physical cell indices when explicitly selected.
+  final List<int>? explicitCells;
+
   /// Page rectangles for painting. A summary-only response omits the geometry.
   final List<NativeCellBounds> bounds;
   final Map<String, Object?> _selection;
@@ -90,8 +93,8 @@ class NativeCellBlock {
     );
   }
 
-  /// Opens editing only once the user applies the patch. The saved endpoints
-  /// refer to the same merged rectangle at the same document revision.
+  /// Apply the patch at the captured revision. For an explicit selection the
+  /// cell indices, not the bounding rectangle, determine which cells change.
   Future<void> format(
     Map<String, Object?> patch, {
     required String borderScope,
@@ -196,6 +199,10 @@ extension NativeTableCellSelection on NativeDocument {
       transport.capabilities['tableCellSelection'] == true &&
       transport.capabilities['tableCellAppearance'] == true;
 
+  /// Select physical cell indices in the table containing [anchor] with [cells],
+  /// or use one of the rectangular selection modes. Indices are zero-based,
+  /// and may differ from row-major coordinates in a table with merged cells.
+  /// Check [supportsExplicitCellSelection] before supplying [cells].
   Future<NativeCellBlock?> selectTableCells(
     NativeDocumentInfo source, {
     required int page,

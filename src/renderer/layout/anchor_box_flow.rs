@@ -6,48 +6,6 @@ use super::{
 };
 use crate::model::table::Table;
 
-/// A behind-text image alone retains the legacy zero-advance behavior. When its
-/// otherwise empty host also owns a visible fixed title textbox, retain the
-/// host's content line, but do not add its trailing line spacing a second time.
-pub(super) fn backdrop_title_host_floor(
-    para: &Paragraph,
-    picture: &CommonObjAttr,
-    para_y: f64,
-    dpi: f64,
-) -> Option<f64> {
-    if para_has_non_whitespace_text(para)
-        || para.line_segs.len() != 1
-        || picture.treat_as_char
-        || !matches!(picture.text_wrap, TextWrap::BehindText)
-        || !matches!(picture.vert_rel_to, VertRelTo::Para)
-        || !matches!(picture.vert_align, VertAlign::Top)
-        || signed_hwpunit(picture.vertical_offset) != 0
-    {
-        return None;
-    }
-    let has_title = para.controls.iter().any(|control| {
-        let Control::Shape(shape) = control else {
-            return false;
-        };
-        let ShapeObject::Rectangle(rectangle) = shape.as_ref() else {
-            return false;
-        };
-        let common = shape.common();
-        !common.treat_as_char
-            && matches!(common.text_wrap, TextWrap::InFrontOfText)
-            && matches!(common.vert_rel_to, VertRelTo::Paper | VertRelTo::Page)
-            && matches!(common.horz_rel_to, HorzRelTo::Paper | HorzRelTo::Page)
-            && matches!(common.vert_align, VertAlign::Top)
-            && rectangle.drawing.border_line.attr & 0x3f == 0
-            && rectangle.drawing.text_box.as_ref().is_some_and(|text_box| {
-                text_box.paragraphs.iter().any(para_has_non_whitespace_text)
-            })
-    });
-    let line = para.line_segs.first()?;
-    (has_title && line.line_height > 0 && para_y.is_finite())
-        .then(|| para_y + hwpunit_to_px(line.line_height, dpi))
-}
-
 /// The stored host-to-next-paragraph advance proves that the vertical offset
 /// addresses the physical outer box, not the painted table border. Equal outer
 /// margins permit using the same inset on the horizontal axis as well.
@@ -114,7 +72,7 @@ pub(super) fn offset_table_has_stored_outer_box(
 /// (심결제도 연구보고서 108쪽 pi=968: 800 + 1500 + 1052 + 1000 = 4352,
 /// 4352 + 141 + 37329 + 141 = 41963, 한/글 2024 Print 위 괘선 191.5px).
 pub(super) fn pushed_host_line_proves_outer_box(
-    native_hwp5_layout: bool,
+    stored_layout: bool,
     previous: Option<(&Paragraph, f64)>,
     para: &Paragraph,
     table: &Table,
@@ -125,7 +83,7 @@ pub(super) fn pushed_host_line_proves_outer_box(
         .controls
         .iter()
         .filter(|control| !matches!(control, Control::PageNumberPos(_)));
-    if !native_hwp5_layout
+    if !stored_layout
         || para_has_non_whitespace_text(para)
         || !matches!(objects.next(), Some(Control::Table(object)) if std::ptr::eq(object.as_ref(), table))
         || objects.next().is_some()

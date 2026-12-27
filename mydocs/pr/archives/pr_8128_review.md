@@ -1,6 +1,6 @@
 # PR #8128 리뷰 — 이어지는 쪽의 저장 reset과 자기 각주
 
-> **2026-10-29 통합 후보 검증:** 아래 과거 결과는 각 측정 당시 head의 기록이다. 한국어 가정통신문은 과거와 같은 글꼴·PDF 래스터 조건에서 Native 두 쪽의 렌더 PNG와 점수가 이전과 동일하다. 현재 시스템 글꼴 조건과 fresh WASM은 이 재현 결과와 구분한다. [동일 조건 근거](../../working/assets/review_integration_20261026/validation/post-rebase-8328/newsletter-historical-font-recovery.json). 통합 최종 판정과 남은 조건은 [통합 계획](../../working/review_integration_20261026_document_updates_plan.md)을 따른다.
+> **2026-10-29 통합 후보 검증:** 아래 과거 결과는 각 측정 당시 head의 기록이다. 한국어 가정통신문은 과거와 같은 글꼴·PDF 래스터 조건에서 Native 두 쪽의 렌더 PNG와 점수가 이전과 동일하다. 현재 시스템 글꼴 조건과 fresh WASM은 이 재현 결과와 구분한다. [동일 조건 근거](../../working/assets/review_integration_20261026/validation/post-rebase-8328/newsletter-historical-font-recovery.json). 통합 최종 판정과 남은 조건은 [통합 계획](../../working/archives/review_integration_20261026_document_updates_plan.md)을 따른다.
 
 ## 최종 판정
 
@@ -24,7 +24,7 @@
 | reviewer·조회 시점 상태 | jangster77 지정 유지 / OPEN / mergeable=MERGEABLE; 머지 전 재조회 필요 |
 
 브랜치는 `review/integration-20261026-document-updates`다. [적용 순서·SHA·단계 기록](<../../../mydocs/pr/archives/pr_8128_review_impl.md>)과
-[원 head·reviewer·댓글·스레드 재조회](<../../../mydocs/working/assets/review_integration_20261026/validation/source-pr-preflight.json>), [통합 계획·실패별 선행 분석·실제 소비 경로](<../../../mydocs/working/review_integration_20261026_document_updates_plan.md>)을 연결한다.
+[원 head·reviewer·댓글·스레드 재조회](<../../../mydocs/working/assets/review_integration_20261026/validation/source-pr-preflight.json>), [통합 계획·실패별 선행 분석·실제 소비 경로](<../../working/archives/review_integration_20261026_document_updates_plan.md>)을 연결한다.
 
 ## 변경과 실제 검증 범위
 
@@ -66,7 +66,7 @@ Studio 단위 검사는 2,607개 통과·기존 skip 2개이며 실제 브라우
 | 항목 | 판정과 근거 |
 | --- | --- |
 | 제출 전 로컬 검증 | 완료된 공통 검증은 [선택 회귀 110개](../../working/assets/review_integration_20261026/validation/post-rebase-8328/fontless-branch-regression.json), [후속 회귀 24개](../../working/assets/review_integration_20261026/validation/post-rebase-8328/pr8184-after-targeted-nextest.json), [Rust lint·build](../../working/assets/review_integration_20261026/validation/post-rebase-8328/pr-local-rust-gates-20261029.json)과 [시각 도구·CI 구문](../../working/assets/review_integration_20261026/validation/post-rebase-8328/prepr-visual-ci-checks.json)에 기록한다. 전체 Rust 회귀는 작업지시자 지시에 따라 재실행하지 않았고 원격 CI는 별도다. |
-| 기존 해결의 선행 분석 | 충족 — [통합 계획·실패별 선행 분석·실제 소비 경로](<../../../mydocs/working/review_integration_20261026_document_updates_plan.md>); 원 이슈·원 해결·보정 SHA를 실패별로 추적 |
+| 기존 해결의 선행 분석 | 충족 — [통합 계획·실패별 선행 분석·실제 소비 경로](<../../working/archives/review_integration_20261026_document_updates_plan.md>); 원 이슈·원 해결·보정 SHA를 실패별로 추적 |
 | 구현 근거와 일반성 | 충족 — 위 실제 소비 경로와 독립 기대값. 문서 ID 보정·출력 은폐 없이 공통 결과 사용 |
 | 측정·배치 일관성 | 충족 — 공통 계산·저장 줄·프레임 결과의 실제 소비와 전쪽 Native/WASM 출력 대조 |
 | 리베이스 기능 보존 | 충족 — #8116 새 base의 15개 계약·4개 문서와 기존 17개 계약·전쪽을 함께 검증. 한 충돌에서 두 수용 조건을 보존했으며 커밋 대조와 실행 원장에 기록 |
@@ -93,6 +93,6 @@ Visual Sweep 정본·SHA 고정 raw 이미지·원 기여와 보정 범위·남�
 
 ## 원 PR이 직접 판독한 3쪽
 
-원 PR은 N4의 3쪽에서 수정 전·후 본문과 후행 문단을 비교하고 N6의 3쪽도 확인했다. 기여자 고정 커밋과 동일한 [N4 수정 전](../../report/continuation_stored_reset_own_notes/cont_reset_N4_p003_base_review.png), [N4 수정 후 Native](../../report/continuation_stored_reset_own_notes/cont_reset_N4_p003_head_review.png), [N4 수정 후 WASM](../../report/continuation_stored_reset_own_notes/cont_reset_N4_p003_wasm_review.png), [N6 Native overlay](../../report/continuation_stored_reset_own_notes/cont_reset_N6_p003_head_overlay.png)를 연결한다.
+원 PR은 N4의 3쪽에서 수정 전·후 본문과 후행 문단을 비교하고 N6의 3쪽도 확인했다. 기여자 고정 커밋과 동일한 [N4 수정 전](../../report/archives/continuation_stored_reset_own_notes/cont_reset_N4_p003_base_review.png), [N4 수정 후 Native](../../report/archives/continuation_stored_reset_own_notes/cont_reset_N4_p003_head_review.png), [N4 수정 후 WASM](../../report/archives/continuation_stored_reset_own_notes/cont_reset_N4_p003_wasm_review.png), [N6 Native overlay](../../report/archives/continuation_stored_reset_own_notes/cont_reset_N6_p003_head_overlay.png)를 연결한다.
 
 별도 통합 후보에서 N0·N4·N6의 3쪽은 Native·WASM 모두 기존 PDF 래스터 기준 raw 100%였고, 후속 표 보정 전후 렌더 PNG가 각각 같다. [원본·PDF·이미지와 쪽별 해시](../../working/assets/review_integration_20261026/validation/post-rebase-8328/pr8128-source-page3.json). 원 PR 이미지의 실행과 통합 후보 측정은 구분한다.

@@ -29,14 +29,16 @@ use rhwp_core::native_host::runtime::{
 use rhwp_core::native_host::save::{
     NativeSaveFormat, NativeSaveStatus, NativeSaveToken, PreparedSave,
 };
-use rhwp_core::native_host::search::NativeSearchRequest;
+use rhwp_core::native_host::search::{NativeSearchRequest, MAX_REPLACE_ALL_MATCHES};
 use rhwp_core::native_host::table_cell_selection::{
     NativeCellGridRange, NativeTableCellMove, NativeTableCellPoint, NativeTableCellQuery,
 };
 use rhwp_core::native_host::view::{
     NativePagePoint, NativeView, NativeViewConfig, NativeViewPoint, NativeViewRect, NativeViewState,
 };
-use rhwp_core::native_host::{NativeDocumentSession, NativeHostError, MAX_DOCUMENT_BYTES};
+use rhwp_core::native_host::{
+    NativeDocumentSession, NativeHostError, NativePdfImportLayout, MAX_DOCUMENT_BYTES,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -377,6 +379,10 @@ enum Request {
     PageSize {
         page: u32,
     },
+    PageSizes {
+        first_page: u32,
+        page_count: u32,
+    },
     Render {
         page: u32,
         scale: f64,
@@ -427,6 +433,12 @@ enum HostRequest {
         worker: u64,
         replace: Option<NativeRuntimeTarget>,
         password: Option<Vec<u8>>,
+        pdf_layout: Option<NativePdfImportLayout>,
+    },
+    WorkerOpenViewport {
+        worker: u64,
+        replace: Option<NativeRuntimeTarget>,
+        password: Option<Vec<u8>>,
     },
     WorkerOpenRecovery {
         worker: u64,
@@ -438,6 +450,7 @@ enum HostRequest {
     },
     WorkerPoll {
         worker: u64,
+        progress_request_id: Option<NativeRequestId>,
         wait_ms: Option<u64>,
     },
     WorkerCancel {
@@ -505,6 +518,8 @@ enum ViewCommand {
 }
 
 /// Platform-neutral host operations. Worker open and picture insertion consume binary bytes.
+/// With `workerOpenViewport`, the first Info can describe a page prefix. Query
+/// `info` on the same worker until `pageCountComplete` before using the total.
 /// # Safety
 /// Each nonempty span must be readable for its declared length during the call.
 #[no_mangle]
@@ -519,9 +534,9 @@ pub unsafe extern "C" fn rhwp_native_host_request(
         let request: HostRequest = serde_json::from_slice(request)
             .map_err(|_| NativeHostError::InvalidArgument("invalid host request JSON".into()))?;
         let byte_limit = match &request {
-            HostRequest::WorkerOpen { .. } | HostRequest::WorkerOpenRecovery { .. } => {
-                MAX_DOCUMENT_BYTES
-            }
+            HostRequest::WorkerOpen { .. }
+            | HostRequest::WorkerOpenViewport { .. }
+            | HostRequest::WorkerOpenRecovery { .. } => MAX_DOCUMENT_BYTES,
             HostRequest::WorkerInsertPicture { .. } => MAX_PICTURE_BYTES,
             _ if data_len != 0 => {
                 return Err(NativeHostError::InvalidArgument(
@@ -545,10 +560,19 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                 let runtime=host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
                 Ok(worker_submit_result(runtime.try_submit(command)))
             }),
-            HostRequest::WorkerOpen { worker,replace,password } => HOST.with(|host| {
+            HostRequest::WorkerOpen { worker,replace,password,pdf_layout } => HOST.with(|host| {
                 let mut host=host.borrow_mut();
                 let runtime=host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
-                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::Open {replace,bytes:data.to_vec(),password})))
+                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::Open {replace,bytes:data.to_vec(),password,pdf_layout})))
+            }),
+            HostRequest::WorkerOpenViewport { worker, replace, password } => HOST.with(|host| {
+                let mut host = host.borrow_mut();
+                let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::OpenViewport {
+                    replace,
+                    bytes: data.to_vec(),
+                    password,
+                })))
             }),
             HostRequest::WorkerOpenRecovery { worker,replace } => HOST.with(|host| {
                 let mut host=host.borrow_mut();
@@ -563,13 +587,16 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                     bytes: data.to_vec(),
                 })))
             }),
-            HostRequest::WorkerPoll { worker, wait_ms } => HOST.with(|host| {
+            HostRequest::WorkerPoll { worker, wait_ms, progress_request_id } => HOST.with(|host| {
                 let mut host=host.borrow_mut();
                 let runtime=host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                // Receipt releases the in-flight entry. Hold one observer across the poll.
+                let observer = progress_request_id.and_then(|id| runtime.export_progress(id));
                 let wait = Duration::from_millis(wait_ms.unwrap_or(0).min(MAX_WORKER_POLL_WAIT_MS));
-                match runtime.recv_timeout(wait) {
-                    Ok(None) => Ok(json!({"ok":true,"completion":null})),
-                    Ok(Some(completion)) => {
+                let mut failed = false;
+                let completion = match runtime.recv_timeout_with_open_timings(wait) {
+                    Ok(None) => Value::Null,
+                    Ok(Some((completion, open_timings))) => {
                         let mut output=match completion.result {
                             Ok(output) => worker_output(&mut host,worker,output),
                             Err(error) => {
@@ -585,11 +612,28 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                                 response
                             },
                         };
+                        failed = progress_request_id == Some(completion.request_id)
+                            && !matches!(output.get("kind").and_then(Value::as_str), Some("preparedSave" | "exportedPdf"));
                         output["requestId"]=json!(completion.request_id);
-                        Ok(json!({"ok":true,"completion":output}))
+                        if let Some(timings) = open_timings {
+                            output["openTimingsUs"] = json!(timings);
+                        }
+                        output
                     }
-                    Err(error) => Ok(json!({"ok":false,"code":error.code(),"error":error.to_string()})),
+                    Err(error) => return Ok(json!({"ok":false,"code":error.code(),"error":error.to_string()})),
+                };
+                let mut envelope = json!({"ok":true,"completion":completion});
+                if let Some(id) = progress_request_id {
+                    envelope["progress"] = observer.filter(|_| !failed).and_then(|observer| {
+                        let (completed,total) = observer.units()?;
+                        Some(if observer.is_pdf() {
+                            json!({"requestId":id,"completedPages":completed,"totalPages":total})
+                        } else {
+                            json!({"requestId":id,"completedSteps":completed,"totalSteps":total})
+                        })
+                    }).unwrap_or(Value::Null);
                 }
+                Ok(envelope)
             }),
             HostRequest::WorkerCancel { worker,request_id } => HOST.with(|host| {
                 let host=host.borrow();
@@ -827,6 +871,9 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 json!({"ok":true,"kind":"info","info":encoded})
             }
             NativeRuntimeOutput::DocumentClosed => json!({"ok":true,"kind":"documentClosed"}),
+            NativeRuntimeOutput::CachesCleared { target } => {
+                json!({"ok":true,"kind":"cachesCleared","target":target})
+            }
             NativeRuntimeOutput::RasterCacheLimit { target, max_bytes } => {
                 json!({"ok":true,"kind":"rasterCacheLimit","target":target,"maxBytes":max_bytes})
             }
@@ -836,6 +883,13 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             }
             NativeRuntimeOutput::PageSize { target, page, size } => {
                 json!({"ok":true,"kind":"pageSize","target":target,"page":page,"size":size})
+            }
+            NativeRuntimeOutput::PageSizes {
+                target,
+                first_page,
+                sizes,
+            } => {
+                json!({"ok":true,"kind":"pageSizes","target":target,"firstPage":first_page,"sizes":sizes})
             }
             NativeRuntimeOutput::CaretRect { target, caret } => {
                 json!({"ok":true,"kind":"caret","target":target,"caret":caret})
@@ -861,11 +915,29 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 json!({"ok":true,"kind":"exportedPdf","buffer":buffer,"byteLength":byte_length,
                 "target":target,"fontGeneration":font_generation,"firstPage":first_page,"pageCount":page_count})
             }
-            NativeRuntimeOutput::Frame { document_id, frame } => {
+            NativeRuntimeOutput::Frame {
+                document_id,
+                frame,
+                layout_generation,
+            } => {
                 let mut value = frame_result(host, frame)?;
                 value["kind"] = json!("frame");
                 value["documentId"] = json!(document_id);
+                value["layoutGeneration"] = json!(layout_generation);
                 value
+            }
+            NativeRuntimeOutput::RecoverySnapshot {
+                target,
+                format,
+                bytes,
+                content_loss,
+            } => {
+                let byte_length = bytes.len();
+                let report: Value =
+                    serde_json::from_str(&content_loss.to_json()).expect("valid content-loss JSON");
+                let buffer = retain_buffer(host, bytes.into_vec())?;
+                json!({"ok":true,"kind":"recoverySnapshot","target":target,"format":format,
+                    "buffer":buffer,"byteLength":byte_length,"report":report})
             }
             NativeRuntimeOutput::PreparedSave {
                 document_id,
@@ -1043,10 +1115,15 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "maxLivePdfPages":rhwp_core::native_host::runtime::MAX_LIVE_PDF_PAGES,
         "maxLivePdfBytes":rhwp_core::native_host::runtime::MAX_LIVE_PDF_BYTES,
         "pixelFormat":"rgba8Premultiplied","colorSpace":"srgb"});
+        // Query the linked core. Cargo can unify features with another
+        // workspace member even when the FFI defaults were disabled.
+        capabilities["pdfImportSupport"] = json!(rhwp_core::pdf_support::pdf_import_support());
         capabilities["gpuMetal"] = json!({
             "available": cfg!(all(feature = "native-skia-metal", any(target_os = "macos", target_os = "ios")))
         });
         capabilities["renderPatch"] = cfg!(feature = "native-skia").into();
+        // Accepted workerOpen `pdfLayout` values. Empty when PDF import is not built in.
+        capabilities["pdfImportLayouts"] = json!(rhwp_core::native_host::pdf_import_layouts());
         capabilities["maxPatchDimension"] = rhwp_core::native_host::MAX_PATCH_DIMENSION.into();
         capabilities["maxPatchPixels"] = rhwp_core::native_host::MAX_PATCH_PIXELS.into();
         capabilities["tableCellParagraphSelection"] = true.into();
@@ -1290,6 +1367,7 @@ pub unsafe extern "C" fn rhwp_session_request(
                     Ok(json!({"ok":true,"pageCount":session.document().page_count(),"revision":session.revision(),"fontGeneration":session.font_generation(),"canUndo":can_undo,"canRedo":can_redo,"compositionId":composition_id,"isDirty":session.is_dirty()}))
                 },
                 Request::PageSize { page } => Ok(json!({"ok":true,"page":page,"size":session.page_size(page)?})),
+                Request::PageSizes { first_page, page_count } => Ok(json!({"ok":true,"firstPage":first_page,"sizes":session.page_sizes(first_page, page_count)?})),
                 Request::Render { page, scale } => {
                     let frame = session.render_page(page, scale)?;
                     frame_result(&mut host, frame)

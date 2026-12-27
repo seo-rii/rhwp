@@ -8,6 +8,7 @@ import { enclosedPua, enclosedPuaInnerFaces, enclosedPuaInnerText } from '../cor
 import { enclosedPuaGeometry } from './canvaskit/enclosed-pua-geometry.ts';
 import { imageRectIsReduced, imageRectUsesCubic } from './canvaskit/image-reduction.ts';
 import { rasterLineGeometry } from './canvaskit/raster-stroke.ts';
+import { textReliefPasses } from './canvaskit/text-relief.ts';
 import { textShadowOffsets } from './canvaskit/text-shadow.ts';
 import { scriptDrawMetrics } from './canvaskit/script-metrics.ts';
 import {
@@ -26,6 +27,7 @@ import { drawPrintAreaImage } from './canvaskit/print-image-sampling.ts';
 import { printRectangleClip, printRectangleFill, printBitmapImage, printPicturePenWidth } from './canvaskit/print-device-rectangle.ts';
 import CanvasKitInit from 'canvaskit-wasm';
 import { blake3 } from '@noble/hashes/blake3.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
 import type {
   Canvas,
   CanvasKit,
@@ -160,7 +162,7 @@ import { BoundedReplayLog, emptyImageEffectDiagnostics,
   type CanvasKitEquationReplayDiagnostic, type CanvasKitImageRecoveryDiagnostic,
   type CanvasKitTextReplayDiagnostic, type LayerTextVariantGroupReport,
   type LayerTextVariantReplayStatus } from './canvaskit/replay-diagnostics';
-import { decodeBrowserImage } from './canvaskit/browser-image-decoder';
+import { CanvasKitImageCapacityError, decodeBrowserImage } from './canvaskit/browser-image-decoder';
 import { BoundedNativeCache } from './canvaskit/bounded-native-cache';
 import { replayFingerprint } from './canvaskit/replay-fingerprint';
 import { CanvasKitSurfaceCache } from './canvaskit/surface-cache';
@@ -439,6 +441,12 @@ export class CanvasKitLayerRenderer {
   private static readonly MAX_BUNDLED_FONT_BYTES = 32 * 1024 * 1024;
 
   private readonly imageCache = new Map<string, { image: SkImage; pixels: number }>();
+  // Immutable base64 digests and the immediately prepared page's owned
+  // encoded bytes share a single budget. Neither retains native images.
+  private readonly encodings = new BoundedNativeCache<string | Uint8Array>(
+    CanvasKitLayerRenderer.MAX_IMAGE_CACHE_ENTRIES, 24 * 1024 * 1024, () => {},
+  );
+  private preparedImageTree?: WeakRef<PageLayerTree | PageLayerTreeV2>;
   private readonly mipmapImages = new BoundedNativeCache<SkImage>(32, 64 * 1024 * 1024, image => image.delete());
   private readonly preparedBitmapImages = new BoundedNativeCache<{ image: SkImage; bbox: Float64Array }>(
     32, 32 * 1024 * 1024, entry => entry.image.delete(),
@@ -457,9 +465,12 @@ export class CanvasKitLayerRenderer {
   private readonly failedTextBlobKeys = new Set<string>();
   private readonly typefaceIds = new WeakMap<Typeface, number>();
   private readonly fontTypefaceIds = new WeakMap<Font, number>();
+  private readonly syntheticBoldFonts = new WeakSet<Font>();
   private nextTypefaceId = 1;
   private readonly fallbackFamilyCache = new Map<string, CanvasKitLocalTypeface | null>();
   private readonly treeFingerprints = new WeakMap<PageLayerTree, Set<string>>();
+  private pictureSlots: WeakMap<LayerNode, number> | null = null;
+  private pictureCount = 0;
   private currentTreeFingerprint: string | null = null;
   private currentPictureContext: string | null = null;
   private currentPageExtent: LayerBounds | null = null;
@@ -467,7 +478,9 @@ export class CanvasKitLayerRenderer {
   private recordingStaticPicture = false;
   private imageResourceRevision = 0;
   private readonly imageDecodeFailures = new Map<string, CanvasKitImageFailureReason>();
-  private readonly pendingImageLoads = new Map<string, { promise: Promise<void>; cancel(): void }>();
+  private replaySawPendingImage = false;
+  private replayingPreparedPage = false;
+  private readonly pendingImageLoads = new Map<string, { promise: Promise<void>; pixels: number; cancel(): void }>();
   private readonly currentImageFailures = new Map<string, CanvasKitImageFailureDiagnostic>();
   private readonly svgGlyphPathCache = new Map<string, StaticSvgPathLayer[]>();
   private readonly svgGlyphParseFailures = new Set<string>();
@@ -983,18 +996,30 @@ export class CanvasKitLayerRenderer {
     return registered;
   }
 
-  /** 브라우저 image decode가 필요한 자원은 첫 surface replay 전에 준비한다. */
+  private releasePreparedImageBytes(): void {
+    if (!this.preparedImageTree) return;
+    this.preparedImageTree = undefined;
+    this.encodings.deleteWhere((_key, value) => typeof value !== 'string');
+  }
+
+  /** Set ownsSourceBytes only for the bridge's private, freshly copied WASM buffers. */
   preparePageResources(
     tree: PageLayerTree | PageLayerTreeV2,
     resolveImageBytes?: (key: string) => Uint8Array | null,
     documentGeneration?: number,
+    ownsSourceBytes = false,
   ): Promise<void> | null {
     if (documentGeneration !== undefined) this.syncDocumentGeneration(documentGeneration);
+    this.releasePreparedImageBytes();
+    if (ownsSourceBytes && documentGeneration !== undefined && resolveImageBytes) {
+      this.preparedImageTree = new WeakRef(tree);
+    }
     tree = normalizeTextV2Tree(tree);
     const previousResources = this.currentResources;
     const previousResolver = this.currentImageBytesResolver;
     this.currentResources = tree.resources;
     this.currentImageBytesResolver = resolveImageBytes;
+    const pending = new Set<Promise<void>>();
     const nodes = [tree.root];
     let work = 0;
     try {
@@ -1003,18 +1028,22 @@ export class CanvasKitLayerRenderer {
         if (node.kind === 'group') nodes.push(...node.children);
         else if ((node.kind === 'clipRect' || node.kind === 'clipPath')) nodes.push(node.child);
         else for (const op of node.ops) {
-          if (op.type === 'image' && !this.printMetafileBytes(op)) this.imageForOp(op);
+          if (op.type === 'image' && !this.printMetafileBytes(op)) this.imageForOp(op, pending);
           else if (op.type === 'pageBackground' && op.image) {
-            this.imageForOp(this.pageBackgroundImageOp(op));
+            this.imageForOp(this.pageBackgroundImageOp(op), pending);
           }
         }
       }
+    } catch (error) {
+      this.releasePreparedImageBytes();
+      throw error;
     } finally {
       this.currentResources = previousResources;
       this.currentImageBytesResolver = previousResolver;
     }
-    const pending = [...this.pendingImageLoads.values()].map(load => load.promise);
-    return pending.length === 0 ? null : Promise.all(pending).then(() => {});
+    // Asynchronous preparations can be superseded or cancelled before replay.
+    if (pending.size) this.releasePreparedImageBytes();
+    return pending.size === 0 ? null : Promise.all(pending).then(() => {});
   }
 
   renderPage(
@@ -1026,11 +1055,14 @@ export class CanvasKitLayerRenderer {
     documentGeneration = 0,
     resolveImageBytes?: (key: string) => Uint8Array | null,
     marginGuides?: { edges: PageMarginGuideEdges; displayScale: number },
+    resourcesPrepared = false,
   ): HTMLCanvasElement {
     if (this.disposed) {
       throw new Error('CanvasKit renderer가 이미 dispose되었습니다');
     }
     this.syncDocumentGeneration(documentGeneration);
+    this.replayingPreparedPage = resourcesPrepared;
+    this.replaySawPendingImage = false;
     this.svgRasterScale = scale;
     this.unsupportedOps.clear();
     this.currentImageFailures.clear();
@@ -1066,7 +1098,11 @@ export class CanvasKitLayerRenderer {
       this.currentProfile = tree.profile ?? 'screen';
       this.currentRasterClipCoverage = tree.rasterClipCoverage ?? (this.currentProfile === 'print');
       this.currentRasterScale = scale;
-      this.currentImageBytesResolver = resolveImageBytes;
+      this.currentImageBytesResolver = resourcesPrepared && this.preparedImageTree?.deref() === inputTree
+        && resolveImageBytes ? key => {
+          const bytes = this.encodings.get(key);
+          return bytes instanceof Uint8Array ? bytes : resolveImageBytes(key);
+        } : resolveImageBytes;
       this.currentFontResources = tree.fontResources;
       this.glyphRunFonts.registerResources(
         tree.fontResources,
@@ -1082,7 +1118,8 @@ export class CanvasKitLayerRenderer {
       );
       this.selectedTextVariantOps = new WeakSet<LayerPaintOp>();
       const hasPageBackground = this.selectTextVariants(tree.root, canvas);
-      this.currentTreeFingerprint = replayFingerprint(tree);
+      // The only consumer of the page fingerprint is the picture cache.
+      this.currentTreeFingerprint = this.pictureSlots ? replayFingerprint(tree) : null;
       this.currentDeviceStrokeFloor = Number.isFinite(scale) && scale > 0 ? 1 / scale : 0;
       // The stroke floor follows the scale, so static pictures are recorded per scale.
       this.currentPictureContext = this.currentTreeFingerprint
@@ -1133,6 +1170,9 @@ export class CanvasKitLayerRenderer {
       this.recordRenderFailure(error);
       throw error;
     } finally {
+      this.replayingPreparedPage = false;
+      this.pictureSlots = null;
+      this.pictureCount = 0;
       this.currentTreeFingerprint = null;
       this.currentPictureContext = null;
       this.currentDeviceStrokeFloor = 0;
@@ -1145,6 +1185,7 @@ export class CanvasKitLayerRenderer {
       this.preferRasterDepth = 0;
       this.currentResources = undefined;
       this.currentImageBytesResolver = undefined;
+      this.releasePreparedImageBytes();
       this.currentFontResources = undefined;
       this.currentShowParagraphMarks = false;
       this.currentShowControlCodes = false;
@@ -1156,6 +1197,7 @@ export class CanvasKitLayerRenderer {
   }
 
   releaseLayerTree(tree: PageLayerTree | PageLayerTreeV2): void {
+    if (this.preparedImageTree?.deref() === tree) this.releasePreparedImageBytes();
     const fingerprints = this.treeFingerprints.get(tree as PageLayerTree);
     if (fingerprints) this.staticPictures.deleteWhere((_key, entry) => fingerprints.has(entry.treeFingerprint));
     this.treeFingerprints.delete(tree as PageLayerTree);
@@ -1182,6 +1224,7 @@ export class CanvasKitLayerRenderer {
     this.cancelDocumentPreparation();
     for (const entry of this.imageCache.values()) entry.image?.delete?.();
     this.imageCache.clear();
+    this.encodings.clear(true);
     this.imageRecoveryByKey.clear();
     this.resetImageEffectDiagnostics(); this.resetImageDiagnostics(); this.resetTextReplayDiagnostics(); this.resetEquationReplayDiagnostics(); this.resetPatternDiagnostics();
     this.textVariantReports.clear(); this.textVariantReportParts = 0; this.textV2ValidationIssues = []; this.imageRecoveries.clear();
@@ -1225,6 +1268,7 @@ export class CanvasKitLayerRenderer {
   }
 
   cancelDocumentPreparation(): void {
+    this.releasePreparedImageBytes();
     for (const load of this.pendingImageLoads.values()) load.cancel();
     this.pendingImageLoads.clear();
     for (const request of this.bundledFontRequests) {
@@ -1249,7 +1293,7 @@ export class CanvasKitLayerRenderer {
     if (lastUnexpectedUnsupportedOps.length > 0) readinessBlockers.push('unexpectedUnsupportedOps');
     if (this.currentImageFailures.size > 0) readinessBlockers.push('imageReplayFailure');
     if (this.localTypefacePending.size > 0) readinessBlockers.push('localFontsPending');
-    if (this.pendingImageLoads.size > 0) readinessBlockers.push('imageReplayFailure');
+    if (this.replaySawPendingImage) readinessBlockers.push('imageReplayFailure');
     return {
       surfaceCreated: this.surfaceCache.created,
       surfaceReused: this.surfaceCache.reused,
@@ -1617,6 +1661,11 @@ export class CanvasKitLayerRenderer {
   /** Select replay variants in every leaf and report whether the page supplies its own clear color. */
   private selectTextVariants(node: LayerNode, canvas: SkCanvas): boolean {
     if (node.kind === 'group') {
+      if (node.cacheHint === 'staticSubtree' || node.cacheHint === 'preferVectorRecording') {
+        // Use the existing ordered walk. A slot means the same group only
+        // within the same full page fingerprint, including all resources.
+        (this.pictureSlots ??= new WeakMap()).set(node, this.pictureCount++);
+      }
       let hasPageBackground = false;
       for (const child of node.children) {
         if (this.selectTextVariants(child, canvas)) hasPageBackground = true;
@@ -1864,14 +1913,16 @@ export class CanvasKitLayerRenderer {
   }
 
   private renderNodeContents(canvas: SkCanvas, node: LayerNode, profile: LayerRenderProfile,
-    replayPlane: CanvasKitReplayPlane, inheritedLayer: LayerInfo | null): void {
+    replayPlane: CanvasKitReplayPlane, inheritedLayer: LayerInfo | null,
+    pictureSlot?: number): void {
     const activeLayer = node.layer ?? inheritedLayer;
     if (node.kind === 'group' && Array.isArray(node.groupKind?.paintTransform)) {
       const [a,b,c,d,e,f] = node.groupKind.paintTransform as number[];
       canvas.save();
       try {
         canvas.concat([a,c,e,b,d,f,0,0,1]);
-        this.renderNodeContents(canvas, { ...node, groupKind: { ...node.groupKind, paintTransform: undefined } }, profile, replayPlane, inheritedLayer);
+        this.renderNodeContents(canvas, { ...node, groupKind: { ...node.groupKind, paintTransform: undefined } },
+          profile, replayPlane, inheritedLayer, this.pictureSlots?.get(node));
       } finally { canvas.restore(); }
       return;
     }
@@ -1885,7 +1936,13 @@ export class CanvasKitLayerRenderer {
       const deviceMatrix = profile === 'print' ? strokeDeviceMatrix : null;
       const inverseMatrix = deviceMatrix ? this.canvasKit.Matrix?.invert(deviceMatrix) : null;
       if (recordingBounds && (profile !== 'print' || inverseMatrix)) {
-        const nodeKey = replayFingerprint([node, activeLayer, strokeDeviceMatrix]);
+        // A group can be shared by two parents with different inherited layers.
+        // The external device matrix can also vary independently of the page.
+        pictureSlot ??= this.pictureSlots?.get(node);
+        const nodeKey = pictureSlot === undefined || (strokeDeviceMatrix && !strokeDeviceMatrix.every(Number.isFinite))
+          ? replayFingerprint([node, activeLayer, strokeDeviceMatrix])
+          : JSON.stringify([pictureSlot, activeLayer && [activeLayer.textWrap, activeLayer.zOrder,
+            activeLayer.stableIndex, activeLayer.masterPage], strokeDeviceMatrix && Array.from(strokeDeviceMatrix)]);
         if (nodeKey) {
           const key = `${this.currentPictureContext}:${profile}:${replayPlane}:${nodeKey}`;
           const cached = this.staticPictures.get(key);
@@ -1942,7 +1999,7 @@ export class CanvasKitLayerRenderer {
             const bytes = Math.ceil(picture.approximateBytesUsed() + this.imageCachePixels * 4
               + this.mipmapImages.bytes + this.preparedBitmapImages.bytes
               + this.glyphRunFonts.diagnostics().bytes + JSON.stringify(metadata).length * 2);
-            if (this.pendingImageLoads.size === 0 && this.localTypefacePending.size === 0
+            if (!this.replaySawPendingImage && this.localTypefacePending.size === 0
               && this.staticPictures.set(key, { picture, treeFingerprint: this.currentTreeFingerprint,
                 diagnostics: metadata, inverseMatrix }, bytes)) {
               picture = null;
@@ -2376,7 +2433,7 @@ export class CanvasKitLayerRenderer {
     if (this.renderPrintMetafile(canvas, op)) return;
     const image = this.imageForOp(op);
     if (!image) {
-      if (this.pendingImageLoads.size > 0) return;
+      if (this.replaySawPendingImage) return;
       this.unsupportedOps.add('image:decodeFailed');
       return;
     }
@@ -2450,11 +2507,8 @@ export class CanvasKitLayerRenderer {
       const effect = this.makeFillPaint(color); effects.push(effect); return effect;
     };
     try {
-      const size = style.fontSize ?? op.shapeKey.fontInstance.sizePx;
       if (style.emboss || style.engrave) {
-        const offset = Math.max(size / 20, 1);
-        draw(effectPaint(style.emboss ? '#ffffff' : '#808080'), -offset, -offset);
-        draw(effectPaint(style.emboss ? '#808080' : '#ffffff'), offset, offset);
+        for (const { offset, color } of textReliefPasses(style)) draw(effectPaint(color), offset, offset);
         draw(paint);
       } else {
         if ((style.shadowType ?? 0) > 0) {
@@ -2904,16 +2958,22 @@ export class CanvasKitLayerRenderer {
       op.originalSizeHu,
     );
     const opacity = Number.isFinite(op.opacity) ? Math.max(0, Math.min(1, op.opacity ?? 1)) : 1;
+    // Tiles share the image transform. Device-space reconstruction restores the canvas before returning.
+    let deviceMatrix: number[] | null | undefined;
+    const getDeviceMatrix = () => {
+      if (deviceMatrix === undefined) deviceMatrix = canvas.getTotalMatrix?.() ?? null;
+      return deviceMatrix;
+    };
     const drawImage = (dstX: number, dstY: number, dstW: number, dstH: number) => {
       if (this.currentProfile === 'print' && op.printImageCoverage === 'device') {
-        const mapped = printBitmapImage(canvas, { x: dstX, y: dstY, width: dstW, height: dstH });
+        const mapped = printBitmapImage(canvas, { x: dstX, y: dstY, width: dstW, height: dstH }, getDeviceMatrix());
         dstX = mapped.x; dstY = mapped.y; dstW = mapped.width; dstH = mapped.height;
       }
       if ((op.imageReconstruction === 'printArea' || op.imageReconstruction === 'printMaskedArea') && !crop && opacity === 1
         && this.currentProfile === 'print' && this.preferRasterDepth === 0 && this.currentPageExtent
         && drawPrintAreaImage(this.canvasKit, canvas, image,
           { x: dstX, y: dstY, width: dstW, height: dstH }, this.currentPageExtent, this.currentRasterScale,
-          op.imageReconstruction === 'printMaskedArea' ? this.printMaskedImageBytes(op) : undefined)) return;
+          op.imageReconstruction === 'printMaskedArea' ? this.printMaskedImageBytes(op) : undefined, getDeviceMatrix())) return;
       const src = crop
         ? this.canvasKit.XYWHRect(crop.x, crop.y, crop.width, crop.height)
         : this.canvasKit.XYWHRect(0, 0, imageWidth, imageHeight);
@@ -2922,9 +2982,14 @@ export class CanvasKitLayerRenderer {
       // grayscale and tone retain the profile's ordinary sampling policy.
       const binaryEffectWasApplied = !!canvasKitImageEffectKey(op)
         && (op.effect === 'blackWhite' || op.effect === 'pattern8x8');
-      const matrix = canvas.getTotalMatrix?.();
-      const sourceFiltering = magnificationFiltering(
-        op.imageInterpolation,
+      const canUseSourceFiltering = bitmapFiltering === undefined && !binaryEffectWasApplied;
+      const interpolation = canUseSourceFiltering && (op.imageInterpolation === 'nearest' || op.imageInterpolation === 'linear')
+        ? op.imageInterpolation : undefined;
+      const canPrepareRaster = canUseSourceFiltering && !crop && this.preferRasterDepth === 0
+        && (profile === 'print' || profile === 'highQuality');
+      const matrix = interpolation !== undefined || canPrepareRaster ? getDeviceMatrix() : null;
+      const sourceFiltering = interpolation === undefined ? undefined : magnificationFiltering(
+        interpolation,
         crop?.width ?? imageWidth, crop?.height ?? imageHeight,
         dstW * (matrix ? Math.hypot(matrix[0], matrix[3]) : 1),
         dstH * (matrix ? Math.hypot(matrix[1], matrix[4]) : 1),
@@ -2942,12 +3007,12 @@ export class CanvasKitLayerRenderer {
         && this.currentProfile !== 'fastPreview' && this.preferRasterDepth === 0
         && (this.renderMode === 'compat' || this.currentProfile === 'print' || this.currentProfile === 'highQuality')
         && ((crop?.width ?? imageWidth) > dstW * 1.2 || (crop?.height ?? imageHeight) > dstH * 1.2
-          || imageRectIsReduced(canvas, image, src, this.canvasKit.XYWHRect(dstX, dstY, dstW, dstH)));
+          || imageRectIsReduced(canvas, image, src, this.canvasKit.XYWHRect(dstX, dstY, dstW, dstH), getDeviceMatrix));
       this.drawImageRect(canvas, image, src, this.canvasKit.XYWHRect(dstX, dstY, dstW, dstH), opacity,
         explicitFiltering ?? (binaryEffectWasApplied ? 'nearest' : 'linear'), useMipmaps,
         op.imageReconstruction === 'catmullRom' && op.imageInterpolation === undefined,
         op.imageAnisotropicReduction === true && op.imageInterpolation === undefined,
-        op.imagePrintFrame);
+        op.imagePrintFrame, getDeviceMatrix);
     };
 
     const fillMode = op.fillMode ?? 'fitToSize';
@@ -3051,24 +3116,24 @@ export class CanvasKitLayerRenderer {
 
   private drawImageRect(canvas: SkCanvas, image: SkImage, source: Rect, dest: Rect, opacity = 1,
     filtering: 'nearest' | 'linear' = 'linear', useMipmaps = false, allowCubic = false,
-    allowAnisotropic = false, printFrame?: number[]): void {
+    allowAnisotropic = false, printFrame?: number[], getDeviceMatrix?: () => number[] | null): void {
     const paint = new this.canvasKit.Paint();
     paint.setAntiAlias?.(true);
     if (opacity < 1) {
       paint.setAlphaf(opacity);
     }
     if (filtering === 'linear' && this.currentProfile === 'print'
-      && drawPrintFrameImage(this.canvasKit, canvas, image, source, printFrame, paint)) {
+      && drawPrintFrameImage(this.canvasKit, canvas, image, source, printFrame, paint, getDeviceMatrix)) {
       paint.delete();
       return;
     }
     if (allowAnisotropic && filtering === 'linear' && useMipmaps
-      && drawAnisotropicPrintImage(this.canvasKit, canvas, image, source, dest, paint)) {
+      && drawAnisotropicPrintImage(this.canvasKit, canvas, image, source, dest, paint, getDeviceMatrix)) {
       paint.delete();
       return;
     }
     if (allowCubic && filtering === 'linear' && useMipmaps
-      && imageRectUsesCubic(canvas, image, source, dest)
+      && imageRectUsesCubic(canvas, image, source, dest, getDeviceMatrix)
       && typeof canvas.drawImageRectCubic === 'function') {
       try {
         canvas.drawImageRectCubic(image, source, dest, 0, 0.5, paint);
@@ -3211,6 +3276,49 @@ export class CanvasKitLayerRenderer {
       && Number.isFinite(bounds.height)
       && bounds.width > 0
       && bounds.height > 0;
+  }
+
+  /** 공통 엔진이 원문에서 선택한 잉크와 장평을 그대로 써서 표시용 글꼴의 영향을 피한다. */
+  private drawSymbolInk(canvas: SkCanvas, ink: NonNullable<LayerTextRunOp['symbolInk']>[number],
+    x: number, y: number, fill: SkPaint, stroke: SkPaint | null | undefined): void {
+    const [, shape, dx, dy, rx, ry, detail] = ink;
+    const cx = x + dx, cy = y + dy;
+    if (![cx, cy, rx, ry, detail].every(Number.isFinite) || rx < 0 || ry < 0) {
+      this.unsupportedOps.add('textRun:invalidSymbolInk');
+      return;
+    }
+    const bounds = (scale: number) => this.canvasKit.LTRBRect(cx - rx * scale, cy - ry * scale,
+      cx + rx * scale, cy + ry * scale);
+    const builder = new this.canvasKit.PathBuilder();
+    try {
+      switch (shape) {
+        case 'diamond':
+          builder.moveTo(cx - rx, cy);
+          builder.lineTo(cx, cy - ry);
+          builder.lineTo(cx + detail, cy);
+          builder.lineTo(cx, cy + ry);
+          builder.close();
+          break;
+        case 'ellipse':
+        case 'ring':
+          builder.addOval(bounds(1));
+          if (shape === 'ring') builder.addOval(bounds(detail), true);
+          break;
+        case 'rectangle':
+        case 'frame':
+          builder.addRect(bounds(1));
+          if (shape === 'frame') builder.addRect(bounds(detail), true);
+          break;
+        default:
+          this.unsupportedOps.add('textRun:invalidSymbolInk');
+          return;
+      }
+      const path = builder.detach();
+      try {
+        canvas.drawPath(path, fill);
+        if (stroke) canvas.drawPath(path, stroke);
+      } finally { path.delete(); }
+    } finally { builder.delete(); }
   }
 
   private renderTextRun(canvas: SkCanvas, op: LayerTextRunOp): void {
@@ -3371,8 +3479,14 @@ export class CanvasKitLayerRenderer {
             setScaleX?: (scale: number) => void;
           };
           const physical = selected?.record ? localFontFaceStyle(selected.record) : null;
-          adjustable.setEmbolden?.(selected?.syntheticStyle?.bold
-            ?? (style.bold === true && (selected?.hostFace?.weight ?? physical?.weight ?? 400) < 600));
+          const syntheticBold = selected?.syntheticStyle?.bold
+            ?? (style.bold === true && (selected?.hostFace?.weight ?? physical?.weight ?? 400) < 600);
+          // #10759: Skia의 mask 굵기와 한글의 외곽선을 겹쳐 적용하지 않는다.
+          if (syntheticBold && !style.textPaint && !outlineType && !style.emboss && !style.engrave) {
+            this.syntheticBoldFonts.add(target);
+          } else {
+            adjustable.setEmbolden?.(syntheticBold);
+          }
           const physicalItalic = selected?.hostFace
             ? ['italic', 'oblique'].includes(selected.hostFace.slant ?? '') : physical?.italic === true;
           adjustable.setSkewX?.((selected?.syntheticStyle?.italic ?? (style.italic === true && !physicalItalic)) ? syntheticItalicSkew(style) : 0);
@@ -3381,10 +3495,12 @@ export class CanvasKitLayerRenderer {
         font = this.makeFont(typeface, fontSize);
         adjustFont(font);
         const sourceGlyphIndices = new Set<number>();
+        let displayIndices: number[] | undefined;
         if (hasLayoutPositions && op.puaGlyphCandidates?.length && !op.isVertical) {
           const view = compatibilityGlyphView(codePoints, replayPositions!, op.puaGlyphCandidates, font);
           if (!view) {this.unsupportedOps.add('textRun:invalidCompatibilityGlyph'); return;}
           codePoints.splice(0, codePoints.length, ...view.points);
+          displayIndices = view.displayIndices;
           replayPositions = view.positions;
           glyphReplayText = view.text;
           for (const index of view.sourceIndices) sourceGlyphIndices.add(index);
@@ -3404,11 +3520,45 @@ export class CanvasKitLayerRenderer {
         let missingSignFont: number | undefined;
         const visibleMissingSigns = new Set<number>();
         const fallbackSpans: Array<{ start: number; end: number; fontIndex: number }> = [];
-        const wingdingsDiamond = -4;
+        const measuredSupplierIndices = new Map<number, number>();
+        const symbolProgram = -4;
+        const symbolInk = op.symbolInk?.length
+          ? new Map(op.symbolInk.map(ink => [ink[0], ink])) : undefined;
         let oldHangulTypeface: CanvasKitLocalTypeface | null = null;
         if (hasLayoutPositions) {
           const primaryGlyphIds = font.getGlyphIDs(glyphReplayText, codePoints.length);
           candidateGlyphIds = [primaryGlyphIds];
+          // Only the measured scalars may use these programs. Keep the
+          // primary face and ordinary glyph fallback for the rest of the run.
+          if (!op.puaGlyphCandidates?.length && !op.isVertical && op.glyphPaintFamilies?.length) {
+            const byFamily = new Map<string, number[]>();
+            for (const [index, family] of op.glyphPaintFamilies) {
+              if (!Number.isInteger(index) || index < 0 || index >= codePoints.length || !family) continue;
+              const indices = byFamily.get(family) ?? [];
+              indices.push(index);
+              byFamily.set(family, indices);
+            }
+            for (const [family, indices] of byFamily) {
+              const supplier = this.findPreparedTypeface(family, style);
+              if (!supplier?.typeface) continue;
+              const supplierFont = this.makeFont(supplier.typeface, fontSize);
+              adjustFont(supplierFont, supplier);
+              fallbackFonts.push(supplierFont);
+              const glyphIds = supplierFont.getGlyphIDs(glyphReplayText, codePoints.length);
+              const ownedGlyphIds = new Uint16Array(codePoints.length);
+              const fontIndex = candidateFonts.length;
+              for (const index of indices) {
+                if (!glyphIds[index]) continue;
+                ownedGlyphIds[index] = glyphIds[index];
+                measuredSupplierIndices.set(index, fontIndex);
+              }
+              candidateFonts.push(supplierFont);
+              candidateManagers.push(supplier.fontManager);
+              candidateFontSources.push('missingGlyphFamily');
+              candidateFontFamilies.push(supplier.fontFamily ?? family);
+              candidateGlyphIds.push(ownedGlyphIds);
+            }
+          }
           if (primaryGlyphIds.some(glyphId => glyphId === 0)) {
             // CSS의 선언 순서를 보존한다. 위치/전진은 공통 replayPositions를 사용하며
             // 기본·기호 대체 face보다 먼저 준비된 명시적 후보의 glyph coverage를 본다.
@@ -3482,18 +3632,18 @@ export class CanvasKitLayerRenderer {
             candidateGlyphIds.push(signFont.getGlyphIDs(glyphReplayText, codePoints.length)
               .map((id, i) => isPrintableSign(codePoints[i]) ? id : 0));
           }
-          const sourcePoints = op.text.includes('\uf077') ? Array.from(op.text) : null;
           const selectedFontIndices = codePoints.map((codePoint, index) => {
             // 위치/전진은 공통 positions가 소유한다. TAB·공백은 font가 visible gid를 갖고 있어도 글리프 잉크가 아니다.
             if (/^\s$/u.test(codePoint)) return -3;
-            if (sourcePoints?.length === codePoints.length && sourcePoints[index] === '\uf077'
-              && (codePoint === '⬥' || codePoint === '\uf077')) return wingdingsDiamond;
+            if (symbolInk?.has(displayIndices?.[index] ?? index)) return symbolProgram;
             const code = codePoint.codePointAt(0) ?? 0;
             if (!sourceGlyphIndices.has(index) && ((code >= 0x1100 && code <= 0x11ff)
               || (code >= 0xa960 && code <= 0xa97f)
               || (code >= 0xd7b0 && code <= 0xd7ff))) {
               return -2;
             }
+            const measuredSupplier = measuredSupplierIndices.get(index);
+            if (measuredSupplier !== undefined) return measuredSupplier;
             const candidateIndex = candidateGlyphIds.findIndex(ids => (ids[index] ?? 0) !== 0);
             if (candidateIndex >= 0) return candidateIndex;
             // A printable sign uses the first visible .notdef only after every
@@ -3531,7 +3681,7 @@ export class CanvasKitLayerRenderer {
           while (spanStart < codePoints.length) {
             const fontIndex = selectedFontIndices[spanStart];
             let spanEnd = spanStart + 1;
-            if (fontIndex !== -1 && fontIndex !== wingdingsDiamond) {
+            if (fontIndex !== -1 && fontIndex !== symbolProgram) {
               while (spanEnd < codePoints.length && selectedFontIndices[spanEnd] === fontIndex) {
                 spanEnd += 1;
               }
@@ -3678,23 +3828,14 @@ export class CanvasKitLayerRenderer {
           let hasMissingGlyph = false;
           for (const { start: runStart, end: runEnd, fontIndex } of fallbackSpans) {
             if (fontIndex === -3) continue;
-            if (fontIndex === wingdingsDiamond) {
-              // implicit_symbol.rs의 원 글꼴 좌표. 가로 장평과 paint pass의 이동만 적용한다.
-              const x = originX + replayPositions![runStart] + offsetX;
-              const y = originY + baselineShift + offsetY;
-              const sy = fontSize / 2048;
-              const sx = sy * ratio;
-              const path = this.createCommandPath([
-                { type: 'moveTo', x: x + 173 * sx, y: y - 740 * sy },
-                { type: 'lineTo', x: x + 592 * sx, y: y - 1159 * sy },
-                { type: 'lineTo', x: x + 1010 * sx, y: y - 740 * sy },
-                { type: 'lineTo', x: x + 592 * sx, y: y - 321 * sy },
-                { type: 'closePath' },
-              ]);
-              try {
-                canvas.drawPath(path, fillPaint);
-                if (strokePaint) canvas.drawPath(path, strokePaint);
-              } finally { path.delete(); }
+            if (fontIndex === symbolProgram) {
+              const ink = symbolInk?.get(displayIndices?.[runStart] ?? runStart);
+              if (!ink) {
+                this.unsupportedOps.add('textRun:invalidSymbolInk');
+                continue;
+              }
+              this.drawSymbolInk(canvas, ink, originX + replayPositions![runStart] + offsetX,
+                originY + baselineShift + offsetY, fillPaint, strokePaint);
               continue;
             }
             if (fontIndex === -2) {
@@ -3864,13 +4005,11 @@ export class CanvasKitLayerRenderer {
         }
 
         if (style.emboss || style.engrave) {
-          const offset = Math.max(fontSize / 20, 1);
-          const firstPaint = this.makeFillPaint(style.emboss ? '#ffffff' : '#808080');
-          effectPaints.push(firstPaint);
-          const secondPaint = this.makeFillPaint(style.emboss ? '#808080' : '#ffffff');
-          effectPaints.push(secondPaint);
-          drawPass(firstPaint, -offset, -offset);
-          drawPass(secondPaint, offset, offset);
+          for (const { offset, color } of textReliefPasses(style)) {
+            const reliefPaint = this.makeFillPaint(color);
+            effectPaints.push(reliefPaint);
+            drawPass(reliefPaint, offset, offset);
+          }
           drawPass(paint);
         } else {
           if (shadowType > 0) {
@@ -4763,7 +4902,24 @@ export class CanvasKitLayerRenderer {
       clusterLengthUtf16: range?.length ?? text?.length ?? null, reason: 'textBlobConstructionFailed', fallback };
   }
 
+  private drawTextStroke(font: Font, paint: SkPaint, draw: (stroke: SkPaint) => void): void {
+    if (!this.syntheticBoldFonts.has(font)) return;
+    const stroke = paint.copy();
+    try {
+      stroke.setStyle(this.canvasKit.PaintStyle.Stroke);
+      stroke.setStrokeWidth(font.getSize() * 0.02);
+      draw(stroke);
+    } finally {
+      stroke.delete();
+    }
+  }
+
   private drawCachedText(canvas: SkCanvas, text: string, x: number, y: number, paint: SkPaint, font: Font): void {
+    this.drawTextFill(canvas, text, x, y, paint, font);
+    this.drawTextStroke(font, paint, stroke => this.drawTextFill(canvas, text, x, y, stroke, font));
+  }
+
+  private drawTextFill(canvas: SkCanvas, text: string, x: number, y: number, paint: SkPaint, font: Font): void {
     const fontKey = this.textBlobFontKey(font);
     if (!fontKey || !this.canvasKit.TextBlob || typeof canvas.drawTextBlob !== 'function') {
       canvas.drawText(text, x, y, paint, font);
@@ -4789,6 +4945,16 @@ export class CanvasKitLayerRenderer {
   }
 
   private drawCachedGlyphs(canvas: SkCanvas, glyphs: Uint16Array, positions: Float32Array, x: number, y: number, font: Font, paint: SkPaint,
+    range?: { start: number; length: number }): void {
+    // Keep fractional glyph origins from the layout. Slight hinting aligns
+    // horizontal strokes while preserving their spacing along the baseline.
+    font.setSubpixel(true);
+    font.setHinting(this.canvasKit.FontHinting.Slight);
+    this.drawGlyphFill(canvas, glyphs, positions, x, y, font, paint, range);
+    this.drawTextStroke(font, paint, stroke => this.drawGlyphFill(canvas, glyphs, positions, x, y, font, stroke, range));
+  }
+
+  private drawGlyphFill(canvas: SkCanvas, glyphs: Uint16Array, positions: Float32Array, x: number, y: number, font: Font, paint: SkPaint,
     range?: { start: number; length: number }): void {
     // Keep fractional glyph origins from the layout. Slight hinting aligns
     // horizontal strokes while preserving their spacing along the baseline.
@@ -5244,14 +5410,16 @@ export class CanvasKitLayerRenderer {
       case 'bigOp': {
         const opSize = layout.kind.opFontSize ?? fontSize * 1.5;
         const supHeight = layout.kind.sup ? layout.kind.sup.height + fontSize * 0.05 : 0;
-        const symbolDrawn = layout.kind.integralGeometry
+        const sourceDrawn = layout.kind.sourceGlyph
+          ? child(layout.kind.sourceGlyph, fontSize, false, false) : false;
+        const symbolDrawn = sourceDrawn || (layout.kind.integralGeometry
           ? this.drawEquationIntegral(canvas, layout.kind.integralGeometry, x + (layout.kind.opX ?? 0), y + (layout.kind.opY ?? 0), color)
           : this.drawEquationText(
             canvas, layout.kind.symbol, x + (layout.kind.opX ?? 0),
             y + (layout.kind.opBaseline ?? (supHeight + opSize * 0.8)),
             opSize, color, false, false,
             layout.kind.opWidth ?? layout.width, false,
-          );
+          ));
         const supDrawn = layout.kind.sup
           ? child(layout.kind.sup, fontSize * 0.7, false, false)
           : true;
@@ -5856,8 +6024,14 @@ export class CanvasKitLayerRenderer {
       const [cx, cy] = gradient.conicalCenter;
       const half = positions.map(t => t / 2);
       const rgba = shaderColors.map(color => new Float32Array(color));
+      const sweepColors = [...rgba, ...rgba.slice().reverse()];
+      if (gradient.angle === 90) {
+        // Hancom Print starts above the center. Advance the clockwise ramp
+        // by a quarter turn, keeping both sides of each hard stop paired.
+        sweepColors.push(...sweepColors.splice(0, sweepColors.length / 4));
+      }
       return this.canvasKit.Shader.MakeSweepGradient(cx, cy,
-        [...rgba, ...rgba.slice().reverse()], [...half, ...half.slice().reverse().map(t => 1 - t)],
+        sweepColors, [...half, ...half.slice().reverse().map(t => 1 - t)],
         this.canvasKit.TileMode.Clamp);
     }
     if (gradientType === 4) {
@@ -6129,7 +6303,7 @@ export class CanvasKitLayerRenderer {
     return bytes;
   }
 
-  private imageForOp(op: LayerImageOp): SkImage | null {
+  private imageForOp(op: LayerImageOp, waiting?: Set<Promise<void>>): SkImage | null {
     const base64 = op.base64 ?? '';
     if (base64.length > CANVASKIT_MAX_ENCODED_IMAGE_BASE64_LENGTH) {
       this.recordImageFailure(op, 'encodedImageRejected', null);
@@ -6138,23 +6312,41 @@ export class CanvasKitLayerRenderer {
     const resourceIndex = this.layerResourceIndex(op.imageRef, this.currentResources?.imageKeys,
       this.currentResources?.images?.length ?? 0);
     const resourceKey = resourceIndex === null ? undefined : this.currentResources?.imageKeys?.[resourceIndex];
-    let sourceKey = canvasKitImageCacheKey(resourceKey ? { sourceImageKey: resourceKey } : op, this.documentGeneration);
+    // The payload digest below already identifies the encoded image. Avoid
+    // independently hashing its base64 spelling in canvasKitImageCacheKey.
+    const sourceKey = canvasKitImageCacheKey({
+      sourceImageKey: resourceKey ?? op.sourceImageKey, imageRef: op.imageRef,
+    }, this.documentGeneration);
     const resource = resourceIndex === null ? undefined : this.currentResources?.images?.[resourceIndex];
+    const supplied = resource ?? base64;
     let providedBytes: Uint8Array | null = null;
-    // Object transport owns copies, but callers can still mutate their replay input.
-    // Validate supplied bytes before a native cache hit; source keys alone are not proof.
+    let contentKey: string | undefined;
     if (resource !== undefined || base64) {
-      try { providedBytes = this.imageResourceBytes(resource ?? base64); }
-      catch { this.recordImageFailure(op, 'base64DecodeFailed', null); return null; }
-      if (!providedBytes || (resourceKey && !layerResourceKeyMatches('img', resourceKey, providedBytes))) {
+      if (typeof supplied === 'string') {
+        if (supplied.length > CANVASKIT_MAX_ENCODED_IMAGE_BASE64_LENGTH) {
+          this.recordImageFailure(op, 'encodedImageRejected', null); return null;
+        }
+        const digest = this.encodings.get(supplied);
+        if (typeof digest === 'string') contentKey = digest;
+      }
+      // Caller-owned arrays can change even on the same op and resource
+      // index. One hash both checks the producer key and identifies the bytes.
+      if (!contentKey) {
+        try { providedBytes = this.imageResourceBytes(supplied); }
+        catch { this.recordImageFailure(op, 'base64DecodeFailed', null); return null; }
+        if (!providedBytes) { this.recordImageFailure(op, 'encodedImageRejected', null); return null; }
+        try { contentKey = `img:blake3:${providedBytes.byteLength}:${bytesToHex(blake3(providedBytes))}`; }
+        catch { this.recordImageFailure(op, 'encodedImageRejected', null); return null; }
+        if (typeof supplied === 'string') {
+          this.encodings.set(supplied, contentKey, 2 * (supplied.length + contentKey.length));
+        }
+      }
+      if (resourceKey !== undefined && resourceKey !== contentKey) {
         this.recordImageFailure(op, 'encodedImageRejected', null); return null;
       }
-      const contentKey = replayFingerprint(providedBytes);
-      if (!contentKey) { this.recordImageFailure(op, 'encodedImageRejected', null); return null; }
-      sourceKey = `${sourceKey ?? 'provided'}:bytes:${contentKey}`;
     }
     const effectKey = canvasKitImageEffectKey(op);
-    if (!sourceKey) {
+    if (!sourceKey && !contentKey) {
       this.recordImageFailure(op, 'cacheKeyMissing', null);
       return null;
     }
@@ -6163,7 +6355,7 @@ export class CanvasKitLayerRenderer {
       return null;
     }
     const effectSourceKey = effectKey ? JSON.stringify([op.crop, op.originalSizeHu, op.fillMode]) : '';
-    const key = `${sourceKey}:effect:${effectKey}:crop:${effectSourceKey}`;
+    const key = JSON.stringify([this.documentGeneration, sourceKey, contentKey, effectKey, effectSourceKey]);
     const cached = this.imageCache.get(key);
     if (cached) {
       this.imageCache.delete(key);
@@ -6181,20 +6373,28 @@ export class CanvasKitLayerRenderer {
       this.recordImageFailure(op, cachedFailure, key);
       return null;
     }
-    if (this.pendingImageLoads.has(key)) { this.pendingImageAccesses++; return null; }
+    const existingLoad = this.pendingImageLoads.get(key);
+    if (existingLoad) {
+      if (this.replayingPreparedPage) throw new CanvasKitImageCapacityError();
+      if (waiting) waiting.add(existingLoad.promise);
+      else this.replaySawPendingImage = true;
+      this.pendingImageAccesses++;
+      return null;
+    }
     this.imageCacheMisses += 1;
     if (effectKey) this.imageEffectDiagnostics.cacheMisses++;
     let bytes: Uint8Array;
     try {
-      const sourceBytes = resource === undefined && !base64 && op.sourceImageKey
-        ? this.currentImageBytesResolver?.(op.sourceImageKey) : undefined;
-      const resolved = providedBytes ?? this.imageResourceBytes(sourceBytes ?? undefined);
+      // An evicted image or a new effect can still have a known content key.
+      // Decode that string again only if a fresh native image is needed.
+      const source = supplied || (op.sourceImageKey ? this.currentImageBytesResolver?.(op.sourceImageKey) : undefined);
+      const resolved = providedBytes ?? this.imageResourceBytes(source ?? undefined);
       if (!resolved) {
         this.recordImageFailure(op, 'dataMissing', key);
         return null;
       }
       bytes = resolved;
-      if (resourceKey && !layerResourceKeyMatches('img', resourceKey, bytes)) {
+      if (!contentKey && resourceKey && !layerResourceKeyMatches('img', resourceKey, bytes)) {
         this.recordImageFailure(op, 'encodedImageRejected', key);
         return null;
       }
@@ -6212,7 +6412,15 @@ export class CanvasKitLayerRenderer {
       try { image = this.canvasKit.MakeImageFromEncoded(bytes); } catch { /* bounded browser decode 시도 */ }
     }
     if (!image && encodedImageHasStableFrame(bytes, encodedHeader)) {
-      if (this.pendingImageLoads.size >= CanvasKitLayerRenderer.MAX_IMAGE_CACHE_ENTRIES) {
+      // A prepared replay must finish synchronously. Another page (or this page's
+      // earlier ops) may have evicted its decoded image since preparation.
+      if (this.replayingPreparedPage) throw new CanvasKitImageCapacityError();
+      const pixels = encodedHeader.width * encodedHeader.height;
+      let pendingPixels = pixels;
+      for (const load of this.pendingImageLoads.values()) pendingPixels += load.pixels;
+      if (this.pendingImageLoads.size >= CanvasKitLayerRenderer.MAX_IMAGE_CACHE_ENTRIES
+        || pendingPixels > CanvasKitLayerRenderer.MAX_IMAGE_CACHE_PIXELS) {
+        if (waiting) throw new CanvasKitImageCapacityError();
         this.recordImageFailure(op, 'encodedImageRejected', key);
         return null;
       }
@@ -6221,6 +6429,7 @@ export class CanvasKitLayerRenderer {
         originalSizeHu: op.originalSizeHu ? [...op.originalSizeHu] as [number, number] : undefined };
       const load = decodeBrowserImage(this.canvasKit, bytes, encodedHeader);
       const pending = {
+        pixels,
         cancel: load.cancel,
         promise: load.promise.then(decoded => {
           if (this.disposed || generation !== this.documentGeneration || this.pendingImageLoads.get(key) !== pending) {
@@ -6247,6 +6456,8 @@ export class CanvasKitLayerRenderer {
         }),
       };
       this.pendingImageLoads.set(key, pending);
+      if (waiting) waiting.add(pending.promise);
+      else this.replaySawPendingImage = true;
       return null;
     }
     if (!image) {
@@ -6274,6 +6485,14 @@ export class CanvasKitLayerRenderer {
       }
     }
     this.imagesDecoded++;
+    // Only a verified, successful source decode can be reused after pixel-cache
+    // eviction. A full bin key includes the epoch and variant. Its ':' cannot
+    // occur in a base64 cache key. Never retain a subarray of a larger buffer.
+    const source = op.sourceImageKey;
+    if (waiting && this.preparedImageTree && !supplied && source?.startsWith('bin:')
+      && bytes.buffer instanceof ArrayBuffer && bytes.buffer.byteLength === bytes.byteLength) {
+      this.encodings.set(source, bytes, bytes.byteLength + source.length * 2);
+    }
     return this.retainImage(key, image, effectKey ? image.width() * image.height() : decodedPixels);
   }
 
@@ -6303,7 +6522,10 @@ export class CanvasKitLayerRenderer {
       return base64ToBytes(value);
     }
     if (!value || value.length > CANVASKIT_MAX_ENCODED_IMAGE_BASE64_LENGTH * 3 / 4) return null;
-    if (value instanceof Uint8Array) return value;
+    if (value instanceof Uint8Array) {
+      // Another agent could change shared memory between validation and decode.
+      return value.buffer instanceof ArrayBuffer ? value : new Uint8Array(value);
+    }
     if (!value.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)) return null;
     return new Uint8Array(value);
   }

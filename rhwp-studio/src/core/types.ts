@@ -364,8 +364,9 @@ export interface CharProperties {
   charShapeId?: number;
   fontId?: number;
   fontIds?: number[];       // 언어별 개별 글꼴 ID (7개)
+  fontSlotIds?: (number | null)[]; // null인 언어 슬롯은 기존 값을 유지
   // 확장 속성
-  underlineType?: string;  // 'None' | 'Bottom' | 'Top'
+  underlineType?: string;  // 'None' | 'Bottom' | 'Center' | 'Top'
   underlineColor?: string;
   outlineType?: number;    // 0-6
   shadowType?: number;     // 0=없음, 1=비연속, 2=연속
@@ -459,7 +460,7 @@ export interface ParaProperties {
 export interface BorderLineInfo {
   /** 선 종류 (0=없음, 1=실선, 2=파선, 3=점선, ...) */
   type: number;
-  /** 선 굵기 (0-6) */
+  /** 선 굵기 번호 (0-15: 0.1mm-5.0mm) */
   width: number;
   /** 선 색상 (#rrggbb) */
   color: string;
@@ -526,6 +527,8 @@ export interface TableProperties {
   /** 표 전체 크기 (HWPUNIT) */
   tableWidth?: number;
   tableHeight?: number;
+  /** 표 개체 크기 보호 (셀 편집 보호와 별개) */
+  sizeProtect?: boolean;
   /** 바깥 여백 (HWP16) */
   outerLeft?: number;
   outerRight?: number;
@@ -1258,6 +1261,8 @@ export interface LayerTextStyle {
   shadowOffsets?: [number, number][];
   emboss?: boolean;
   engrave?: boolean;
+  /** 양각·음각일 때 본문보다 먼저 그릴 두 겹. 공통 paint가 정한 순서·간격(px)·색이다. */
+  reliefPasses?: { offset: number; color: string }[];
   /** producer가 확정한 첨자 크기와 본문 기준선에서의 이동이다. */
   scriptMetrics?: { fontSize: number; baselineShift: number };
   superscript?: boolean;
@@ -1311,6 +1316,11 @@ export interface LayerTextRunOp {
   /** 주소·전진은 원 표시 자소 기준이다. 실제 face에 가시 glyph가 있을 때만 선택한다. */
   puaGlyphCandidates?: Array<{start: number; end: number; glyph: string; fallbackGlyph?: string}>;
   puaGlyphCandidatesComplete?: boolean;
+  /** Scalar index in the visible run and its shared measurement-selected paint family. */
+  glyphPaintFamilies?: Array<[number, string]>;
+  /** 표시 문자열의 유니코드 스칼라 인덱스와 기준선 상대 좌표. 마지막 값은 안쪽 비율 또는 마름모 오른쪽 반폭. */
+  symbolInk?: Array<[index: number, shape: 'ellipse' | 'rectangle' | 'diamond' | 'ring' | 'frame',
+    cx: number, cy: number, rx: number, ry: number, detail: number]>;
   /** Run-local baseline offset from bbox.y when placement is absent. */
   baseline?: number;
   rotation?: number;
@@ -1602,7 +1612,7 @@ export type LayerEquationLayoutKind =
   | { type: 'superscript'; base: LayerEquationLayoutBox; sup: LayerEquationLayoutBox }
   | { type: 'subscript'; base: LayerEquationLayoutBox; sub: LayerEquationLayoutBox }
   | { type: 'subSup'; base: LayerEquationLayoutBox; sub: LayerEquationLayoutBox; sup: LayerEquationLayoutBox }
-  | { type: 'bigOp'; symbol: string; opFontSize?: number; opWidth?: number; opX?: number; opY?: number; opBaseline?: number; integralGeometry?: LayerIntegralGeometry; sub?: LayerEquationLayoutBox; sup?: LayerEquationLayoutBox }
+  | { type: 'bigOp'; symbol: string; opFontSize?: number; opWidth?: number; opX?: number; opY?: number; opBaseline?: number; sourceGlyph?: LayerEquationLayoutBox; integralGeometry?: LayerIntegralGeometry; sub?: LayerEquationLayoutBox; sup?: LayerEquationLayoutBox }
   | { type: 'limit'; isUpper: boolean; name?: LayerEquationLayoutBox; nameFontSize?: number; subFontSize?: number; sub?: LayerEquationLayoutBox }
   | { type: 'matrix'; style: LayerEquationMatrixStyle; cells: LayerEquationLayoutBox[][] }
   | { type: 'rel'; arrow: LayerEquationLayoutBox; over: LayerEquationLayoutBox; under?: LayerEquationLayoutBox }

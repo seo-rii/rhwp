@@ -164,33 +164,35 @@ impl DocumentCore {
         let pic = self.resolve_picture_control_ref(section_idx, parent_para_idx, control_idx)?;
         Self::format_picture_properties_json(pic)
     }
-    fn picture_crop_extent_hu(pic: &crate::model::image::Picture) -> (i32, i32) {
-        let width = if pic.shape_attr.original_width > 0 {
-            pic.shape_attr.original_width
-        } else {
-            pic.shape_attr.current_width
-        };
-        let height = if pic.shape_attr.original_height > 0 {
-            pic.shape_attr.original_height
-        } else {
-            pic.shape_attr.current_height
-        };
-        (
-            i32::try_from(width).unwrap_or(i32::MAX),
-            i32::try_from(height).unwrap_or(i32::MAX),
-        )
+    fn picture_crop_extent_hu(pic: &crate::model::image::Picture) -> (i64, i64) {
+        let (width, height) = pic.crop_reference_size().unwrap_or_else(|| {
+            // 원본 이미지 범위가 없는 구형 그림은 기존 개체 크기 기준을 유지한다.
+            let attr = &pic.shape_attr;
+            let width = if attr.original_width > 0 {
+                attr.original_width
+            } else {
+                attr.current_width
+            };
+            let height = if attr.original_height > 0 {
+                attr.original_height
+            } else {
+                attr.current_height
+            };
+            (width, height)
+        });
+        (i64::from(width), i64::from(height))
     }
     fn picture_crop_ui_amounts(pic: &crate::model::image::Picture) -> (i32, i32, i32, i32) {
         let (extent_w, extent_h) = Self::picture_crop_extent_hu(pic);
         let left = pic.crop.left.max(0);
         let top = pic.crop.top.max(0);
         let right = if extent_w > 0 && pic.crop.right > left {
-            (extent_w - pic.crop.right).max(0)
+            i32::try_from((extent_w - i64::from(pic.crop.right)).max(0)).unwrap_or(i32::MAX)
         } else {
             0
         };
         let bottom = if extent_h > 0 && pic.crop.bottom > top {
-            (extent_h - pic.crop.bottom).max(0)
+            i32::try_from((extent_h - i64::from(pic.crop.bottom)).max(0)).unwrap_or(i32::MAX)
         } else {
             0
         };
@@ -207,12 +209,16 @@ impl DocumentCore {
         pic.crop.left = left.max(0);
         pic.crop.top = top.max(0);
         if extent_w > 0 {
-            pic.crop.right = (extent_w - right.max(0)).max(pic.crop.left);
+            pic.crop.right =
+                i32::try_from((extent_w - i64::from(right.max(0))).max(i64::from(pic.crop.left)))
+                    .unwrap_or(i32::MAX);
         } else {
             pic.crop.right = right.max(0);
         }
         if extent_h > 0 {
-            pic.crop.bottom = (extent_h - bottom.max(0)).max(pic.crop.top);
+            pic.crop.bottom =
+                i32::try_from((extent_h - i64::from(bottom.max(0))).max(i64::from(pic.crop.top)))
+                    .unwrap_or(i32::MAX);
         } else {
             pic.crop.bottom = bottom.max(0);
         }
@@ -687,7 +693,11 @@ impl DocumentCore {
         // 리플로우
         let section = &mut self.document.sections[section_idx];
         section.raw_stream = None;
-        self.recompose_section(section_idx);
+        if caption_created || caption_removed {
+            self.recompose_section(section_idx);
+        } else {
+            self.recompose_edited_hosts(section_idx, [parent_para_idx]);
+        }
         self.paginate_if_needed();
         // [Task #1151 v5] page tree cache invalidate — 다른 picture/shape setter (셀 shape
         // by_path / 셀 picture by_path / header-footer picture / shape 등) 모두 호출하나
@@ -994,7 +1004,9 @@ impl DocumentCore {
         pic: &mut crate::model::image::Picture,
         props_json: &str,
     ) -> bool {
-        use crate::document_core::helpers::{json_bool, json_i16, json_i32, json_str, json_u32};
+        use crate::document_core::helpers::{
+            json_bool, json_i16, json_i32, json_i8, json_str, json_u32,
+        };
 
         let transform_before = Self::picture_transform_fingerprint(pic);
         let mut rotation_changed = false;
@@ -1112,11 +1124,11 @@ impl DocumentCore {
         Self::sync_common_obj_attr_known_bits(&mut pic.common);
 
         // 이미지 속성
-        if let Some(v) = json_i32(props_json, "brightness") {
-            pic.image_attr.brightness = v as i8;
+        if let Some(v) = json_i8(props_json, "brightness") {
+            pic.image_attr.brightness = v;
         }
-        if let Some(v) = json_i32(props_json, "contrast") {
-            pic.image_attr.contrast = v as i8;
+        if let Some(v) = json_i8(props_json, "contrast") {
+            pic.image_attr.contrast = v;
         }
         if let Some(v) = json_i32(props_json, "transparency") {
             pic.image_attr.transparency = v.clamp(0, 100) as u8;
@@ -1645,7 +1657,7 @@ impl DocumentCore {
         paragraph: &crate::model::paragraph::Paragraph,
         char_offset: usize,
     ) -> usize {
-        let positions = crate::document_core::helpers::find_control_text_positions(paragraph);
+        let positions = paragraph.control_edit_positions();
         positions
             .iter()
             .position(|&pos| pos > char_offset)
@@ -1698,6 +1710,7 @@ impl DocumentCore {
             paper_offset_x_hu,
             paper_offset_y_hu,
             false,
+            crate::model::shape::TextWrap::Square,
         )
     }
 
@@ -1744,6 +1757,43 @@ impl DocumentCore {
             offset_x_hu,
             offset_y_hu,
             true,
+            crate::model::shape::TextWrap::Square,
+        )
+    }
+
+    /// 용지 기준 그림을 글 앞으로 삽입해 원래 글자 흐름을 유지한다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_picture_overlay_native(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        char_offset: usize,
+        image_data: &[u8],
+        width: u32,
+        height: u32,
+        natural_width_px: u32,
+        natural_height_px: u32,
+        extension: &str,
+        description: &str,
+        x_hu: i32,
+        y_hu: i32,
+    ) -> Result<String, HwpError> {
+        self.insert_picture_native_anchored(
+            section_idx,
+            para_idx,
+            char_offset,
+            &[],
+            image_data,
+            width,
+            height,
+            natural_width_px,
+            natural_height_px,
+            extension,
+            description,
+            Some(x_hu),
+            Some(y_hu),
+            false,
+            crate::model::shape::TextWrap::InFrontOfText,
         )
     }
 
@@ -1764,6 +1814,7 @@ impl DocumentCore {
         paper_offset_x_hu: Option<i32>,
         paper_offset_y_hu: Option<i32>,
         anchor_in_cell: bool,
+        paper_wrap: crate::model::shape::TextWrap,
     ) -> Result<String, HwpError> {
         use crate::model::image::Picture;
         use crate::model::paragraph::{CharShapeRef, LineSeg};
@@ -1906,11 +1957,25 @@ impl DocumentCore {
                 };
 
                 if !cell_path_is_textbox {
+                    let cell_para_idx = cell_path.last().unwrap().2;
+                    self.reflow_cell_paragraph_by_path(
+                        section_idx,
+                        para_idx,
+                        cell_path,
+                        cell_para_idx,
+                    );
+                    self.recalculate_cell_paragraph_vpos_by_path(
+                        section_idx,
+                        para_idx,
+                        cell_path,
+                        cell_para_idx,
+                        None,
+                    );
                     // 셀 문단이 바뀌었으므로 최외곽 표 host 문단의 측정 revision도 무효화한다.
                     self.mark_cell_control_dirty(section_idx, para_idx, cell_path[0].0);
                 }
                 self.mark_section_dirty(section_idx);
-                self.recompose_section(section_idx);
+                self.recompose_edited_hosts(section_idx, [para_idx]);
                 self.paginate_if_needed();
                 self.invalidate_page_tree_cache();
 
@@ -2017,7 +2082,7 @@ impl DocumentCore {
         //   bits 3-4=vert_rel_to(0=Paper), bits 8-10=horz_rel_to(0=Paper),
         //   bits 15-17=width_criterion(4=Absolute), bits 18-20=height_criterion(2=Absolute),
         //   bits 21-23=text_wrap(0=Square)
-        let common_attr: u32 = (4 << 15) | (2 << 18) | (1 << 26);
+        let common_attr: u32 = (4 << 15) | (2 << 18) | (1 << 26) | ((paper_wrap as u32) << 21);
         let common = CommonObjAttr {
             ctrl_id: 0x67736F20, // "gso " — GenShape
             attr: common_attr,
@@ -2025,7 +2090,7 @@ impl DocumentCore {
             treat_as_char: false,
             vert_rel_to: VertRelTo::Paper,
             horz_rel_to: HorzRelTo::Paper,
-            text_wrap: crate::model::shape::TextWrap::Square,
+            text_wrap: paper_wrap,
             horizontal_offset: offset_x_hu.max(0) as u32,
             vertical_offset: offset_y_hu.max(0) as u32,
             width,
@@ -3160,7 +3225,7 @@ mod issue_1151_v2_tac_toggle_tests {
         core.set_picture_properties_native(0, table_para_idx, pic2_ctrl, r#"{"treatAsChar":true}"#)
             .expect("toggle pic2");
 
-        let tree = core.build_page_tree_cached(0).expect("build");
+        let tree = core.shared_page_tree_cached(0).expect("build");
         let mut images = vec![];
         collect_image_bboxes(&tree.root, &mut images);
         let pic_h_px = pic_h as f64 * 96.0 / 7200.0;
@@ -3257,7 +3322,7 @@ mod issue_1151_v2_tac_toggle_tests {
             .expect("toggle pic2");
 
         // render tree 의 image bbox 검증
-        let tree = core.build_page_tree_cached(0).expect("build page 0");
+        let tree = core.shared_page_tree_cached(0).expect("build page 0");
         let mut images = vec![];
         collect_image_bboxes(&tree.root, &mut images);
         assert_eq!(images.len(), 2, "두 picture 모두 render 되어야 함");
@@ -3446,10 +3511,10 @@ mod issue_1151_v2_tac_toggle_tests {
             .len()
             - 1;
 
-        // toggle 전: build_page_tree_cached 호출 → cache 채움.
+        // toggle 전: shared_page_tree_cached 호출 → cache 채움.
         let tree_before = core
-            .build_page_tree_cached(0)
-            .expect("build_page_tree_cached pre-toggle");
+            .shared_page_tree_cached(0)
+            .expect("shared_page_tree_cached pre-toggle");
         let mut image_before: Vec<(f64, f64, f64, f64)> = vec![];
         collect_image_bboxes(&tree_before.root, &mut image_before);
         assert_eq!(image_before.len(), 1, "toggle 전 ImageNode 1 개 필요");
@@ -3464,11 +3529,11 @@ mod issue_1151_v2_tac_toggle_tests {
         )
         .expect("toggle");
 
-        // toggle 후: build_page_tree_cached 다시 호출. fix 적용 시 invalidate_page_tree_cache
+        // toggle 후: shared_page_tree_cached 다시 호출. fix 적용 시 invalidate_page_tree_cache
         // 가 작동하여 새 tree 반환 (picture 위치 = 표 아래). fix 미적용 시 stale cache 반환.
         let tree_after = core
-            .build_page_tree_cached(0)
-            .expect("build_page_tree_cached post-toggle");
+            .shared_page_tree_cached(0)
+            .expect("shared_page_tree_cached post-toggle");
         let mut image_after: Vec<(f64, f64, f64, f64)> = vec![];
         collect_image_bboxes(&tree_after.root, &mut image_after);
         let mut table_after: Vec<(f64, f64, f64, f64)> = vec![];
@@ -3529,7 +3594,7 @@ mod issue_1151_v2_tac_toggle_tests {
         let doc = crate::parser::parse_hwp(&bytes).expect("parse scenario-a-after.hwp");
         let mut core = DocumentCore::new_empty();
         core.set_document(doc);
-        let tree = core.build_page_tree_cached(0).expect("build page 0");
+        let tree = core.shared_page_tree_cached(0).expect("build page 0");
         let mut images = vec![];
         let mut tables = vec![];
         collect_image(&tree.root, &mut images);
@@ -3639,7 +3704,7 @@ mod issue_1151_v2_tac_toggle_tests {
         .expect("toggle");
 
         // v6 fix 2: render tree 의 picture 가 표 box 아래에 배치되는지 확인.
-        let tree = core.build_page_tree_cached(0).expect("build page 0");
+        let tree = core.shared_page_tree_cached(0).expect("build page 0");
         let mut images = vec![];
         let mut tables = vec![];
         collect_image(&tree.root, &mut images);
