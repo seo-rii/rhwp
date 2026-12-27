@@ -308,3 +308,61 @@ test('external Studio caret and text selection sync without resetting a script c
   assert.equal(host.stats.transactions, 0);
   doc.free();
 });
+
+test('누름틀이 있는 줄의 DeleteLine은 캐럿과 문서를 보존한다 (#8992)', {
+  skip: !hasWasm && 'pkg WASM 없음',
+}, async () => {
+  const wasm = await loadWasm();
+  for (const file of ['누름틀-2024.hwp', 'field-01.hwp']) {
+    const doc = new wasm.HwpDocument(fs.readFileSync(path.join(repoRoot, 'samples', file)));
+    try {
+      const ctrl = createHwpCtrl({ wasm, doc });
+      const field = JSON.parse(doc.getFieldListForCursor()).find(f =>
+        !f.cellField && f.fieldType === 'clickhere' && f.listId === 0);
+      ctrl.SetPos(field.listId, field.paraInList, field.startPos);
+      const before = ctrl.GetPos();
+      const saved = doc.exportHwpx();
+      let result;
+      ctrl.Run('DeleteLine', (_sender, ok) => { result = ok; });
+      assert.equal(result, false, file);
+      assert.deepEqual(ctrl.GetPos(), before);
+      assert.deepEqual(doc.exportHwpx(), saved);
+    } finally {
+      doc.free();
+    }
+  }
+});
+
+test('표 블록의 종류에 따라 확장과 줄 삭제를 구분한다 (#8992)', {
+  skip: !hasWasm && 'pkg WASM 없음',
+}, async () => {
+  const wasm = await loadWasm();
+  const doc = new wasm.HwpDocument(sampleBytes());
+  try {
+    const ctrl = createHwpCtrl({ wasm, doc });
+    const cell = JSON.parse(doc.getCursorModel()).lists.find(c => c.row === 0 && c.col === 0);
+    ctrl.SetPos(cell.listId, 0, 0);
+    const run = action => {
+      let result;
+      ctrl.Run(action, (_sender, ok) => { result = ok; });
+      return result;
+    };
+    const initial = ctrl.GetPos();
+    const original = doc.exportHwpx();
+    assert.equal(run('TableCellBlockExtend'), false);
+    assert.deepEqual(ctrl.GetPos(), initial);
+    assert.equal(ctrl.getStudioCellBlock(), null);
+    assert.equal(run('TableCellBlockExtendAbs'), true);
+    ctrl.SetPos(cell.listId, 0, 0);
+    assert.equal(run('TableCellBlock'), true);
+    assert.equal(run('TableCellBlockExtend'), true);
+    ctrl.SetPos(cell.listId, 0, 0);
+    assert.equal(run('TableCellBlockRow'), true);
+    const selected = ctrl.getStudioCellBlock();
+    assert.equal(run('TableSubtractRow'), false);
+    assert.deepEqual(ctrl.getStudioCellBlock(), selected);
+    assert.deepEqual(doc.exportHwpx(), original);
+  } finally {
+    doc.free();
+  }
+});
