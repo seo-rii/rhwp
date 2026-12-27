@@ -44,7 +44,6 @@ import {
   pdfPrintTitle,
   printProgressText,
   printReadyText,
-  type PrintIntent,
   type PrintPage,
 } from '@/command/print-pages';
 import {
@@ -63,11 +62,13 @@ import {
   type FileSystemWindowLike,
 } from '@/command/file-system-access';
 import { openDocumentViaPicker } from '../file-open-picker';
+import { composePrintMemos, createPrintMemoOptions, type PrintMemoOptions } from '@/command/print-memo';
 import { PdfPrintDialog } from '@/ui/pdf-print-dialog';
 import { userSettings } from '@/core/user-settings';
 import { showToast } from '@/ui/toast';
 import { addRecentDoc, clearRecentDocs, listRecentDocs, removeRecentDoc } from '@/recent/recent-store';
 import { openRecentEntry } from '@/recent/recent-open';
+import { isDesktopFormat } from '@/desktop/desktop-host';
 
 import { t } from '../../i18n/index.ts';
 /**
@@ -75,6 +76,10 @@ import { t } from '../../i18n/index.ts';
  * 문서를 로드한다. `file:open` 커맨드와 "최근 문서" 메타-only 항목 재열기가 공유한다.
  */
 async function openFileViaPicker(services: CommandServices): Promise<void> {
+  if (services.desktopFiles) {
+    await services.desktopFiles.request('open');
+    return;
+  }
   await openDocumentViaPicker({
     pdfImportEnabled: services.wasm.hasPdfImportCapability?.() === true,
     canReplace: () => confirmSaveBeforeReplacingDocument(services),
@@ -117,7 +122,7 @@ function saveBaseNameFor(fileName: string, format: SaveFormat): string {
   return fileNameForFormat(fileName, format).replace(/\.(hwp|hwpx|hml)$/i, '');
 }
 
-function flushDeferredPaginationBeforeExplicitOutput(
+export function flushDeferredPaginationBeforeExplicitOutput(
   services: CommandServices,
   reason: string,
 ): void {
@@ -305,8 +310,8 @@ async function promptSaveAsOptions(
 
   if (protectedDoc && format === 'hml') {
     const confirmed = await showConfirm(
-      '보호 해제',
-      'HML 형식은 문서 암호를 지원하지 않습니다. 암호 없이 저장하면 보호가 해제됩니다. 계속할까요?',
+      t('command.file.removeProtectionTitle'),
+      t('command.file.removeProtectionConfirm'),
     );
     if (!confirmed) return null;
     return { fileName: selection.fileName, password: null };
@@ -330,6 +335,12 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
     const options = await promptSaveAsOptions(services, format);
     if (options === null) return;
     password = options.password;
+    if (services.desktopFiles && password === null && isDesktopFormat(format)
+      && isDesktopFormat(sourceFormat) && !services.wasm.requiresPasswordForSave) {
+      if (services.wasm.documentGeneration !== generation) throw new Error('DOCUMENT_CHANGED_DURING_SAVE');
+      await services.desktopFiles.request('saveAs', format, options.fileName);
+      return;
+    }
 
     flushDeferredPaginationBeforeExplicitOutput(services, 'save-as');
     const saveName = options.fileName;
@@ -404,6 +415,10 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
   let recoveryCipher: RecoveryCipher | null = null;
   const generation = services.wasm.documentGeneration;
   try {
+    if (services.desktopFiles && isDesktopFormat(services.wasm.getSourceFormat()) && !services.wasm.requiresPasswordForSave) {
+      const result = await services.desktopFiles.request('save');
+      return result === 'completed' ? 'failed' : result;
+    }
     flushDeferredPaginationBeforeExplicitOutput(services, 'save');
     const sourceFormat = services.wasm.getSourceFormat();
     let target = resolveSaveTarget(
@@ -508,7 +523,7 @@ export async function confirmSaveBeforeReplacingDocument(
     fileName: services.wasm.fileName,
     canSave: allowLocalSave, // full: HWPX 직접 저장 활성화로 모든 출처 저장 가능
     ...(allowLocalSave ? {} : {
-      saveUnavailableReason: '저장은 호스트 애플리케이션이 담당합니다.',
+      saveUnavailableReason: t('command.file.hostSaveUnavailable'),
     }),
   });
 
@@ -526,6 +541,7 @@ function setupPrintDocument(
   fileName: string,
   printPages: PrintPage[],
   previewWindow: Window | null = null,
+  updateMemos?: (options: PrintMemoOptions) => PrintPage[],
 ): void {
   doc.documentElement.lang = 'ko';
 
@@ -544,7 +560,7 @@ function setupPrintDocument(
   doc.body.replaceChildren();
   doc.body.className = previewWindow ? 'rhwp-print-preview' : '';
   if (previewWindow) {
-    appendPrintPreviewBar(doc, previewWindow, fileName, printPages.length);
+    appendPrintPreviewBar(doc, previewWindow, fileName, printPages.length, updateMemos);
   }
   for (const printPage of printPages) {
     appendSvgPage(doc, doc.body, printPage);
@@ -556,6 +572,7 @@ function appendPrintPreviewBar(
   printWindow: Window,
   fileName: string,
   pageCount: number,
+  updateMemos?: (options: PrintMemoOptions) => PrintPage[],
 ): void {
   const bar = doc.createElement('div');
   bar.className = 'print-preview-bar';
@@ -580,6 +597,33 @@ function appendPrintPreviewBar(
   title.textContent = t('command.file.title.text', { p1: fileName, p2: pageCount });
 
   bar.append(printButton, closeButton, title);
+  if (updateMemos) {
+    const options = createPrintMemoOptions(doc);
+    const disclosure = doc.createElement('details');
+    const summary = doc.createElement('summary');
+    summary.textContent = t('dialog.memo.printOptions');
+    disclosure.append(summary, options.fieldset);
+    const feedback = doc.createElement('span');
+    feedback.setAttribute('role', 'status');
+    options.fieldset.addEventListener('change', () => {
+      try {
+        const pages = updateMemos(options.value());
+        const replacement = doc.createDocumentFragment();
+        for (const page of pages) appendSvgPage(doc, replacement, page);
+        doc.querySelector('style')?.remove();
+        appendPrintStyle(doc, pages);
+        doc.body.querySelectorAll(':scope > .page').forEach(page => page.remove());
+        doc.body.append(replacement);
+        title.textContent = t('command.file.title.text', { p1: fileName, p2: pages.length });
+        feedback.textContent = '';
+        printButton.disabled = false;
+      } catch (error) {
+        feedback.textContent = String(error);
+        printButton.disabled = true;
+      }
+    });
+    bar.append(disclosure, feedback);
+  }
   doc.body.appendChild(bar);
 }
 
@@ -602,28 +646,31 @@ function setPrintPreviewLoading(
   if (loadingMessage) loadingMessage.textContent = message;
 }
 
-async function preparePrintPages(
-  services: CommandServices,
-  intent: PrintIntent,
-  onProgress: (currentPage: number, pageCount: number) => void,
-): Promise<PrintPage[]> {
+function capturePrintSource(services: CommandServices, captureMemos: boolean) {
   const wasm = services.wasm;
-  // Capture a portable pagination consistently; restore Canvas before yielding.
-  const pages = wasm.withPrintJobContext(() => wasm.withPortableMetrics(() =>
-    Array.from({ length: wasm.pageCount }, (_, i) => ({
+  // 기준 글자와 본문은 같은 portable print 쪽 배치에서 읽는다.
+  return wasm.withPrintJobContext(() => wasm.withPortableMetrics(() => ({
+    pages: Array.from({ length: wasm.pageCount }, (_, i) => ({
       svg: wasm.renderPageSvgWithProfile(i, 'print'),
       info: wasm.getPageInfo(i),
     })),
-  ));
-  const pageCount = pages.length;
-  const printPages: PrintPage[] = [];
-  for (let i = 0; i < pageCount; i++) {
-    onProgress(i + 1, pageCount);
-    const { svg, info: pageInfo } = pages[i];
-    printPages.push(createPrintPage(svg, pageInfo, i));
+    memos: captureMemos ? wasm.getMemos().map(memo => ({ memo, rect: wasm.getMemoTarget(memo)?.rect ?? null })) : [],
+  })));
+}
+
+function makePrintPages(source: ReturnType<typeof capturePrintSource>, options: PrintMemoOptions): PrintPage[] {
+  return composePrintMemos(source.pages, source.memos, options)
+    .map(({ svg, info }, index) => createPrintPage(svg, info, index));
+}
+
+async function reportPreparedPages(
+  pages: PrintPage[], onProgress: (current: number, total: number) => void,
+): Promise<PrintPage[]> {
+  for (let i = 0; i < pages.length; i++) {
+    onProgress(i + 1, pages.length);
     if (i % 5 === 0) await new Promise(resolve => setTimeout(resolve, 0));
   }
-  return printPages;
+  return pages;
 }
 
 let printJobActive = false;
@@ -655,7 +702,7 @@ async function runPdfPrint(services: CommandServices): Promise<void> {
     if (pageCount === 0) return;
 
     const showGuidance = userSettings.getShowPdfPrintGuidance();
-    dialog = new PdfPrintDialog(pageCount, showGuidance);
+    dialog = new PdfPrintDialog(pageCount, showGuidance, wasm.getMemos().length > 0);
     dialogVisible = true;
     const decision = await dialog.showAsync();
     if (!decision.confirmed) return;
@@ -673,9 +720,10 @@ async function runPdfPrint(services: CommandServices): Promise<void> {
     await waitForHostPaint();
 
     surface = await createPrintSurface();
-    const printPages = await preparePrintPages(services, 'pdf', (current, total) => {
+    const source = capturePrintSource(services, decision.memos.include);
+    const printPages = await reportPreparedPages(makePrintPages(source, decision.memos), (current, total) => {
       if (statusEl) statusEl.textContent = printProgressText('pdf', current, total);
-      dialog?.updateProgress(current);
+      dialog?.updateProgress(Math.min(current, source.pages.length));
     });
 
     setupPrintDocument(surface.document, wasm.fileName, printPages);
@@ -739,13 +787,15 @@ async function runPrintPreview(services: CommandServices): Promise<void> {
     if (!surface) return;
     setPrintPreviewLoading(surface, initialProgress);
 
-    const printPages = await preparePrintPages(services, 'print', (current, total) => {
+    const source = capturePrintSource(services, true);
+    const updateMemos = (options: PrintMemoOptions) => makePrintPages(source, options);
+    const printPages = await reportPreparedPages(updateMemos({ include: false, list: false }), (current, total) => {
       const progressText = printProgressText('print', current, total);
       if (statusEl) statusEl.textContent = progressText;
       if (surface) setPrintPreviewLoading(surface, progressText);
     });
-
-    setupPrintDocument(surface.document, wasm.fileName, printPages, surface.window);
+    setupPrintDocument(surface.document, wasm.fileName, printPages, surface.window,
+      source.memos.length ? updateMemos : undefined);
     await waitForPrintSurfaceReady(surface);
     if (statusEl) statusEl.textContent = printReadyText('print');
     keepPreviewOpen = true;
@@ -774,7 +824,7 @@ async function runPrintPreview(services: CommandServices): Promise<void> {
 export const fileCommands: CommandDef[] = [
   {
     id: 'file:new-doc',
-    label: t('command.file.newDoc.label'),
+    get label() { return t('command.file.newDoc.label'); },
     icon: 'icon-new-doc',
     shortcutLabel: 'Alt+N',
     canExecute: () => true,
@@ -784,7 +834,7 @@ export const fileCommands: CommandDef[] = [
   },
   {
     id: 'file:open',
-    label: t('command.file.open.label'),
+    get label() { return t('command.file.open.label'); },
     execute: openFileViaPicker,
   },
   {
@@ -793,7 +843,7 @@ export const fileCommands: CommandDef[] = [
     // 파일 이동/삭제(getFile 실패)는 항목 제거 + 안내. 결과 규칙은
     // recent-open.ts(openRecentEntry) — 테스트 가능한 순수 로직으로 분리.
     id: 'file:open-recent',
-    label: t('command.file.openRecent.registryLabel'),
+    get label() { return t('command.file.openRecent.registryLabel'); },
     async execute(services, params) {
       const id = typeof params?.id === 'string' ? params.id : undefined;
       if (!id) return;
@@ -818,7 +868,7 @@ export const fileCommands: CommandDef[] = [
   {
     // 최근 문서 목록 전체 삭제.
     id: 'file:clear-recent',
-    label: t('command.file.clearRecent.registryLabel'),
+    get label() { return t('command.file.clearRecent.registryLabel'); },
     async execute() {
       if (!confirm(t('command.file.execute.message.xb74439'))) return;
       await clearRecentDocs();
@@ -827,7 +877,7 @@ export const fileCommands: CommandDef[] = [
   },
   {
     id: 'file:save',
-    label: t('command.file.save.label'),
+    get label() { return t('command.file.save.label'); },
     icon: 'icon-save',
     shortcutLabel: 'Ctrl+S',
     canExecute: (ctx) => ctx.hasDocument,
@@ -839,7 +889,7 @@ export const fileCommands: CommandDef[] = [
     // [Task #833] 다른 이름으로 저장 — currentFileHandle 무시 + 항상 picker.
     // 출처 포맷 유지(HWPX→HWPX, HWP→HWP).
     id: 'file:save-as',
-    label: t('command.file.saveAs.registryLabel'),
+    get label() { return t('command.file.saveAs.registryLabel'); },
     shortcutLabel: 'Ctrl+Shift+S',
     canExecute: (ctx) => ctx.hasDocument,
     async execute(services) {
@@ -850,7 +900,7 @@ export const fileCommands: CommandDef[] = [
   {
     // [#1613] HWP 형식으로 저장 — 출처 무관 HWP 출력.
     id: 'file:save-as-hwp',
-    label: t('command.file.saveAsHwp.registryLabel'),
+    get label() { return t('command.file.saveAsHwp.registryLabel'); },
     canExecute: (ctx) => ctx.hasDocument,
     async execute(services) {
       await saveAsFormat(services, 'hwp');
@@ -859,7 +909,7 @@ export const fileCommands: CommandDef[] = [
   {
     // [#1613] HWPX 형식으로 저장 — 출처 무관 HWPX 출력.
     id: 'file:save-as-hwpx',
-    label: t('command.file.saveAsHwpx.registryLabel'),
+    get label() { return t('command.file.saveAsHwpx.registryLabel'); },
     canExecute: (ctx) => ctx.hasDocument,
     async execute(services) {
       await saveAsFormat(services, 'hwpx');
@@ -868,7 +918,7 @@ export const fileCommands: CommandDef[] = [
   {
     id: 'file:page-setup',
     opensDialog: true,
-    label: t('command.file.pageSetup.label'),
+    get label() { return t('command.file.pageSetup.label'); },
     icon: 'icon-page-setup',
     shortcutLabel: 'F7',
     canExecute: (ctx) => ctx.hasDocument,
@@ -879,7 +929,7 @@ export const fileCommands: CommandDef[] = [
   },
   {
     id: 'file:print-to-pdf',
-    label: t('command.file.printToPdf.label'),
+    get label() { return t('command.file.printToPdf.label'); },
     canExecute: (ctx) => ctx.hasDocument,
     async execute(services) {
       await runPdfPrint(services);
@@ -888,7 +938,7 @@ export const fileCommands: CommandDef[] = [
   {
     // 문서 전체를 selection HTML 조립 기반의 단일 HTML 파일로 내보낸다.
     id: 'file:export-html',
-    label: t('command.file.exportHtml.label'),
+    get label() { return t('command.file.exportHtml.label'); },
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       exportHtmlBasedFile(services, 'html');
@@ -897,7 +947,7 @@ export const fileCommands: CommandDef[] = [
   {
     // Word 가 여는 HTML 기반 .doc 문서로 내보낸다 (OOXML 아님).
     id: 'file:export-doc',
-    label: t('command.file.exportDoc.label'),
+    get label() { return t('command.file.exportDoc.label'); },
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       exportHtmlBasedFile(services, 'doc');
@@ -905,7 +955,7 @@ export const fileCommands: CommandDef[] = [
   },
   {
     id: 'file:print',
-    label: t('command.file.print.label'),
+    get label() { return t('command.file.print.label'); },
     icon: 'icon-print',
     shortcutLabel: 'Ctrl+P',
     canExecute: (ctx) => ctx.hasDocument,
@@ -916,7 +966,7 @@ export const fileCommands: CommandDef[] = [
   {
     id: 'file:about',
     opensDialog: true,
-    label: t('command.file.about.label'),
+    get label() { return t('command.file.about.label'); },
     icon: 'icon-help',
     execute() {
       new AboutDialog().show();
