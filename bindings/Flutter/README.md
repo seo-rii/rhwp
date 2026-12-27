@@ -121,6 +121,10 @@ Escape는 현재 조합을 취소한다. 조합 중 Undo도 조합만 취소한�
 Ctrl+화살표·Backspace·Delete는 낱말 단위로, Ctrl+Home/End는 문서 처음과 끝으로 움직인다.
 Tab은 셀 안에서 다음 셀로 가고 본문에서는 탭을 넣으며, Shift+Enter는 문단을 나누지 않고 줄을 바꾼다.
 두 번 누르면 낱말을, 세 번 누르면 문장을 고른다.
+표·그림·머리말·스타일처럼 화면이 따로 없는 편집은 `NativeDocument.request('executeCommand', …)`로 보내고,
+창에 채울 값은 `documentQuery`와 `textShape`로 읽는다. 명령과 조회의 목록은
+[바인딩 안내](../README.md)에 있다. 표와 그림이 든 글은 `copyFragment`와 `pasteFragment`로 옮기고, 다른 앱에서
+복사한 HTML은 `pasteHtmlObjects`로 넣는다. 시스템 클립보드에서 HTML을 읽는 일은 앱이 맡는다.
 AltGr를 Ctrl 단축키로 취급하지 않는다. 드래그 hit-test는 하나만 진행하고 다음 위치를 합친다.
 본문 편집 위치가 없는 개체·글상자를 누르면 원래 선택과 IME를 유지한다. 좌표는 그림 속성처럼
 개체를 처리하는 앱 기능에 전달한다. 텍스트를 누르거나 유효한 범위를 드래그하면 Native 선택을 갱신한다.

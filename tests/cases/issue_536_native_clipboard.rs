@@ -152,7 +152,7 @@ fn native_clipboard_cell_text_is_read_only_or_one_undoable_edit() {
 }
 
 #[test]
-fn native_clipboard_protected_cell_allows_copy_and_cell_controls_refuse_copy() {
+fn native_clipboard_protected_cell_refuses_edits_and_marked_cell_keeps_its_bookmark() {
     for (protected, bookmark) in [(true, false), (false, true)] {
         let (mut editor, range) = cell_editor(protected, bookmark);
         let before = document(&editor);

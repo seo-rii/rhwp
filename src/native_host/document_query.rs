@@ -21,6 +21,11 @@ pub const MAX_DOCUMENT_QUERY_BYTES: usize = 2 * 1024 * 1024;
     deny_unknown_fields
 )]
 pub enum NativeDocumentQuery {
+    /// 그 쪽에 적용되는 머리말 또는 꼬리말과 영역.
+    HeaderFooter {
+        page: u32,
+        is_header: bool,
+    },
     /// 그 쪽에서 감추는 것.
     PageHide {
         page: u32,
@@ -95,6 +100,9 @@ impl NativeDocumentSession {
     ) -> Result<String, NativeHostError> {
         use NativeDocumentQuery as Query;
         let value: Value = match query {
+            Query::HeaderFooter { page, is_header } => {
+                encode(&self.header_footer(revision, page, is_header)?)?
+            }
             Query::PageHide { page } => encode(&self.page_hide(revision, page)?)?,
             Query::HeaderFooterNeighbor {
                 page,
