@@ -268,6 +268,10 @@ pub struct DocInfo {
     /// ID_MAPPINGS의 변경 추적 정의·작성자 개수 (원본 보존).
     pub track_change_count: u32,
     pub track_change_author_count: u32,
+    /// 읽을 때 검토 이력을 사용했거나 이력을 포기하고 현행 본문을 선택한 HWP5 원본 구역 번호.
+    /// 저장할 수 없는 검토 이력을 보고하기 위한 정보다. 편집 후 구역 번호와는 별개이며
+    /// DocInfo 레코드로 내보내거나 검토 내용을 현행 본문으로 복원하는 데 쓰지 않는다.
+    pub source_viewtext_sections: Vec<u32>,
     /// HWPX 헤더 `<hh:refList>` 안의 `<hh:memoProperties>...</hh:memoProperties>`
     /// (또는 자기닫힘) 블록을 원본 그대로 보존한다. `extra_records`의
     /// HWPTAG_MEMO_SHAPE 바이너리는 hwpx→hwp5 변환 전용이라 hwpx→hwpx
@@ -405,6 +409,12 @@ pub fn hwp_page_num_type(value: u8) -> u8 {
 /// 구역 정의 (HWPTAG_CTRL_HEADER - 'secd')
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SectionDef {
+    /// 구역 자체의 hp:parameterset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hwpx_parameter_set: Option<Box<crate::model::hwpx_property::HwpxProperty>>,
+    /// 프레젠테이션 설정과 그 전용 배경. 일반 인쇄의 쪽 배경과 구별한다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hwpx_presentation: Option<Box<crate::model::hwpx_property::HwpxProperty>>,
     /// 속성 비트 플래그
     pub flags: u32,
     /// 단 간격
