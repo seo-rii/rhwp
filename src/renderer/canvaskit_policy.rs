@@ -1422,6 +1422,14 @@ impl PageFontFamilies {
                     self.record_required_font_family(&run.style.font_family);
                     let display_text =
                         expand_pua_render_text_in_style(run.display_or_text(), &run.style);
+                    if !run.is_vertical && run.char_overlap.is_none() {
+                        for (_, family) in crate::renderer::measured_glyph_supplier::layer_families(
+                            &run.style,
+                            &display_text,
+                        ) {
+                            self.record_required_font_family(family);
+                        }
+                    }
                     if crate::renderer::contains_old_hangul_jamo(&display_text) {
                         self.record_required_font_family(OLD_HANGUL_FONT_FAMILY);
                     }
@@ -2166,9 +2174,16 @@ fn canvaskit_equation_layout_is_supported(layout: &LayoutBox) -> bool {
                     && child(sup, remaining_nodes)
             }
             LayoutKind::BigOp {
-                symbol, sub, sup, ..
+                symbol,
+                source_glyph,
+                sub,
+                sup,
+                ..
             } => {
                 text_supported(symbol)
+                    && source_glyph
+                        .as_deref()
+                        .is_none_or(|item| child(item, remaining_nodes))
                     && sub
                         .as_deref()
                         .is_none_or(|item| child(item, remaining_nodes))
@@ -2375,6 +2390,8 @@ fn text_requires_complex_shaping(text: &str) -> bool {
                 | 0xfe10..=0xfe1f
                 | 0xfe30..=0xfe6f
                 | 0xff00..=0xffef
+                // Counting rods and tally marks are independent numeric glyphs.
+                | 0x1d360..=0x1d378
                 | 0x1d400..=0x1d7ff
                 // 독립 SFNT 글리프로 재생하는 두 그림자 원형 기호. M/Cf는 아래에서 보류한다.
                 | 0x1f53e..=0x1f53f

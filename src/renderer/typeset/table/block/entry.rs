@@ -151,6 +151,76 @@ impl TypesetEngine {
                 input.budget_para_start_height -= lift;
             }
         }
+        // 앞 빈 앵커 표의 확정 상자가 이 문단의 줄에서 닫혔으면 흐름은 문단 윗변보다 앞 간격만큼
+        // 아래에 있다. 확정 상자가 없을 때의 `HostSpacing::after` 와 같은 원점으로 맞춘다.
+        if !st.profile.session_edited() && input.ft.host_spacing.stacked_picture_frame.is_none() {
+            let lift = input.para_idx.checked_sub(1).and_then(|owner| {
+                let previous = input.paragraphs_all.get(owner)?;
+                let Some(PageItem::Table {
+                    para_index,
+                    control_index,
+                }) = st.current_items.last()
+                else {
+                    return None;
+                };
+                let Some(Control::Table(table)) = previous.controls.get(*control_index) else {
+                    return None;
+                };
+                let line = st
+                    .paragraph_float_placements
+                    .get(&(owner, *control_index))?
+                    .stored_successor_line_origin?;
+                (*para_index == owner && (line - st.current_height).abs() <= self.dpi / 7200.0)
+                    .then(|| {
+                        crate::renderer::stored_float_anchor::closed_stack_successor_lift_px(
+                            previous,
+                            input.para,
+                            table,
+                            input.styles,
+                            self.dpi,
+                        )
+                    })
+                    .flatten()
+            });
+            if let Some(lift) = lift {
+                st.align_flow_to(st.current_height - lift);
+                input.para_start_height -= lift;
+                input.budget_para_start_height -= lift;
+            }
+        }
+        // 앵커 줄이 이 쪽에 들어가지 않으면 문단과 표는 함께 새 쪽에서 시작한다. 앞 쪽 끝
+        // 원점으로 상자를 잡으면 통째 수용이 거부되고, 표만 새 쪽에 순차로 쌓여 표 위 틈에
+        // 저장된 뒤 문단이 표 높이를 한 번 더 더한다(결재문서 36425171 4쪽 문단 16~18).
+        let anchor_line_starts_next_page = input.is_first_placed
+            && st.col_count == 1
+            && !st.current_items.is_empty()
+            && !st.profile.session_edited()
+            && (st.profile.hwpx_stored_layout() || st.profile.hwp5_stored_pagination_layout())
+            && input.fmt.computed_host_lines.is_none()
+            && !st.pre_emitted_host_paras.contains(&input.para_idx)
+            && para_has_non_whitespace_text(input.para)
+            && crate::renderer::float_placement::ParagraphFloatPlacement::stored_host_lines_are_valid(
+                input.para,
+                input.table,
+                input.ctrl_idx,
+            )
+            // 저장 좌표가 앞 문단에서 되감긴 앵커 줄은 이미 새 쪽의 자리이고 그 안에 표
+            // 점유가 들어 있다(#9698: 표가 쪽을 열고 앵커 줄은 표 아래).
+            && input
+                .para_idx
+                .checked_sub(1)
+                .and_then(|index| input.paragraphs_all.get(index)?.line_segs.last())
+                .zip(input.para.line_segs.first())
+                .is_some_and(|(previous, host)| previous.vertical_pos < host.vertical_pos)
+            && input.fmt.line_heights.first().is_some_and(|height| {
+                input.para_start_height + input.fmt.spacing_before + height
+                    > st.available_height() + 0.5
+            });
+        if anchor_line_starts_next_page {
+            st.advance_column_or_new_page();
+            input.para_start_height = st.current_height;
+            input.budget_para_start_height = st.current_height;
+        }
         // A saved opening fragment can establish its column frame through
         // the independently known body boundary. The object-only anchor,
         // saved object height and closing outside margin must close that
@@ -238,7 +308,16 @@ impl TypesetEngine {
             composed_all,
             ..
         } = input;
-        if super::deferred_float::try_defer(st, input, self.dpi) {
+        // [#10691] 다른 표의 띠를 위에서 가로지르는 표는 띠 아래에서 시작한다. 이월과 예산이 같은
+        // 자리를 쓴다.
+        let below_crossed_band = st.crossed_table_band_bottom(
+            para_idx,
+            table,
+            hwpunit_to_px(signed_hwpunit(table.common.vertical_offset), self.dpi).max(0.0),
+            ft.effective_height,
+            paragraphs_all,
+        );
+        if super::deferred_float::try_defer(st, input, below_crossed_band, self.dpi) {
             return None;
         }
         // 원본 개체의 다음 쪽 상자와 본문 재시작은 같은 계획을 소비한다.
@@ -434,10 +513,13 @@ impl TypesetEngine {
             }
         }
         // [#6764] 다른 문단이 남긴 자리차지 밴드를 표 높이로 먼저 짚는다 — 예산은
-        // 밴드 아래에서 시작한다. HWPX 는 문단 프로브가 이미 같은 일을 하므로 제외.
+        // 밴드 아래에서 시작한다. HWPX 는 문단 프로브가 이미 같은 일을 하므로 제외. 다만 그 프로브는
+        // 표 문단을 높이 0 으로 짚어, 위에서 가로지르는 표의 밴드를 놓친다(#10691).
         let flow_before_float_band = st.current_height;
         if !st.profile.hwpx_stored_layout() {
             st.apply_float_band_before_block_table(para_idx, ft.effective_height);
+        } else if let Some(band_bottom) = below_crossed_band {
+            st.align_flow_to(band_bottom);
         }
         let float_band_clearance = st.current_height - flow_before_float_band;
         // 표 내 각주를 고려한 가용 높이 계산 (Paginator engine.rs:583-586 동일)
@@ -2288,10 +2370,7 @@ impl TypesetEngine {
                 }
                 // 다른 문단의 편집은 이 단의 유효한 원본 프레임을 폐기하지 않는다.
                 if st.profile.session_edited()
-                    && (host.cell_format_vpos_dirty
-                        || host.source_line_seg_vertical_pos.as_ref().is_some_and(|source| {
-                            !source.iter().copied().eq(host.line_segs.iter().map(|line| line.vertical_pos))
-                        })
+                    && (!crate::renderer::float_placement::stored_line_origins_are_current(host)
                         || host.controls.iter().any(|control| matches!(control,
                             Control::Table(source_table)
                             if self.render_normalization.table_text_reflowed(source_table)
@@ -3595,6 +3674,11 @@ impl TypesetEngine {
             && table_total <= available
         {
             st.advance_column_or_new_page();
+            // 통째 이월해도 fit에서 면제한 아래 바깥여백·뒤 간격은 뒤 흐름에
+            // 전달한다. 저장 줄 없는 1칸 중첩 표는 새 단에서 이 여백을 복원할
+            // 원본 줄이 없어 같은 쪽의 다음 표가 위로 밀린다(#8466).
+            let unreserved_flow_tail =
+                (ft.host_spacing.after - ft.host_spacing.after_for_fit).max(0.0);
             self.place_table_with_text(
                 st,
                 para_idx,
@@ -3603,12 +3687,15 @@ impl TypesetEngine {
                 table,
                 fmt,
                 para_start_height,
-                table_total,
+                table_total + unreserved_flow_tail,
                 is_first_placed,
                 is_last_placed,
                 ft.strict_following_plain_text_fit,
                 styles,
             );
+            if unreserved_flow_tail > 0.0 {
+                st.record_stored_paragraph_flow_end(para_idx, st.current_height);
+            }
             return None;
         }
 

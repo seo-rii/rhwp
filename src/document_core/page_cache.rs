@@ -20,6 +20,7 @@ pub(crate) struct PageCache<T> {
     newest: Cell<Option<usize>>,
     retained: usize,
     limit: usize,
+    max_pages: usize,
 }
 
 impl<T> PageCache<T> {
@@ -32,6 +33,7 @@ impl<T> PageCache<T> {
             newest: Cell::new(None),
             retained: 0,
             limit,
+            max_pages: 0,
         }
     }
 
@@ -84,6 +86,14 @@ impl<T> PageCache<T> {
         Some(slot.value)
     }
 
+    /// Return the estimated charge removed from this cache, not process RSS.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn evict_bytes(&mut self, page: usize) -> usize {
+        let before = self.retained;
+        self.remove(page);
+        before - self.retained
+    }
+
     pub(crate) fn remove_from(&mut self, from: usize) {
         while let Some((&page, _)) = self.slots.last_key_value() {
             if page < from {
@@ -100,6 +110,15 @@ impl<T> PageCache<T> {
         self.retained = 0;
     }
 
+    pub(crate) fn set_max_pages(&mut self, max_pages: usize) {
+        self.max_pages = max_pages;
+        if max_pages != 0 {
+            while self.slots.len() > max_pages {
+                self.remove(self.oldest.get().expect("cached page has an owner"));
+            }
+        }
+    }
+
     pub(crate) fn insert(&mut self, page: usize, value: T, payload: usize) {
         self.remove(page);
         let Some(bytes) = payload
@@ -108,7 +127,9 @@ impl<T> PageCache<T> {
         else {
             return;
         };
-        while self.retained > self.limit - bytes {
+        while self.retained > self.limit - bytes
+            || (self.max_pages != 0 && self.slots.len() >= self.max_pages)
+        {
             self.remove(self.oldest.get().expect("retained bytes have an owner"));
         }
         let slot = Slot {

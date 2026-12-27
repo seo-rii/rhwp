@@ -1,4 +1,4 @@
-/// 저장된 서로 다른 물리 줄을 소유한 빈/공백 캐리어 TAC 표의 흐름.
+/// 저장 물리 줄을 소유한 빈/공백 캐리어 TAC 표의 흐름.
 /// top/end는 첫 저장 줄 원점 기준 HU이며, 테두리가 아닌 바깥여백 포함 pen이다.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StoredTacLine {
@@ -255,7 +255,7 @@ pub(crate) fn stored_tac_lines(para: &Paragraph) -> Option<Vec<StoredTacLine>> {
             + caption_extent;
         // 여기서 높이가 같다는 것은 baseline 정렬된 객체의 전체 점유 줄을 뜻한다.
         // 텍스트와 같은 줄, 더 큰 이웃 객체, 쪽 리셋은 기존 분할/재조판이 처리한다.
-        if previous_owner.is_some_and(|previous| previous >= owner)
+        if previous_owner.is_some_and(|previous| previous > owner)
             || i64::from(seg.line_height) != outer_height
             || seg.vertical_pos < origin
         {
@@ -297,7 +297,9 @@ pub(crate) fn stored_tac_lines(para: &Paragraph) -> Option<Vec<StoredTacLine>> {
         let top = seg.vertical_pos.checked_sub(origin)?;
         if lines
             .last()
-            .is_some_and(|line: &StoredTacLine| line.top >= top)
+            .is_some_and(|line: &StoredTacLine| {
+                line.top > top || (line.top == top && previous_owner != Some(owner))
+            })
         {
             return None;
         }
@@ -319,15 +321,50 @@ pub(crate) fn stored_tac_lines(para: &Paragraph) -> Option<Vec<StoredTacLine>> {
     if lines.len() < 2 && !whitespace_carrier && !single_prefix_carrier {
         return None;
     }
-    // 글자가 있는 일반 문단이나 같은 줄의 여러 개체는 재조판 경로가 처리한다.
+    // 글자가 있는 일반 문단은 재조판 경로가 처리한다.
     // 공백 캐리어의 단축은 앞 공백 줄과 마지막 표 줄이 분리된 단일 표만 수용한다.
     if whitespace_carrier && (lines.len() != 1 || previous_owner != Some(para.line_segs.len() - 1))
     {
         return None;
     }
-    // 다음 표의 실제 소유 줄로 이동한다. 중간의 header/footer용 LineSeg는 표 줄이 아니다.
-    for i in 0..lines.len() - 1 {
-        lines[i].end = lines[i + 1].top;
+    // 같은 저장 줄의 여러 TAC 표는 한 줄의 점유를 함께 소유한다. 각 표의
+    // 외곽 높이가 저장 줄과 같은 것만 위에서 수용했으며, 그 줄의 물리 폭도 확인한다.
+    for group in lines.chunk_by(|left, right| left.top == right.top) {
+        if group.len() == 1 {
+            continue;
+        }
+        if whitespace_carrier || !para.text.is_empty() {
+            return None;
+        }
+        let owner = control_line_seg_index(para, group[0].control)?;
+        let seg = para.line_segs.get(owner)?;
+        let mut row_width = 0i64;
+        for line in group {
+            let Control::Table(table) = para.controls.get(line.control)? else {
+                return None;
+            };
+            if table.caption.is_some() || control_line_seg_index(para, line.control) != Some(owner) {
+                return None;
+            }
+            let outer_width = i64::from(table.common.width)
+                + i64::from(table.outer_margin_left)
+                + i64::from(table.outer_margin_right);
+            if outer_width <= 0 || table.common.width > i32::MAX as u32 {
+                return None;
+            }
+            row_width += outer_width;
+        }
+        if row_width <= 0 || row_width > i64::from(seg.segment_width) {
+            return None;
+        }
+    }
+    // 다음 소유 줄로 이동한다. 같은 줄의 앞 개체도 그 줄의 전진 끝을 공유한다.
+    for i in (0..lines.len() - 1).rev() {
+        lines[i].end = if lines[i].top == lines[i + 1].top {
+            lines[i + 1].end
+        } else {
+            lines[i + 1].top
+        };
     }
     Some(lines)
 }
@@ -392,7 +429,7 @@ pub(crate) fn caption_height_px_in_context_with_storage<S: crate::storage::Stora
 
     let mut line_seg_height = 0.0f64;
     let mut composed_height = 0.0f64;
-    for para in &caption.paragraphs {
+    for (para_index, para) in caption.paragraphs.iter().enumerate() {
         if let (Some(first), Some(last)) = (para.line_segs.first(), para.line_segs.last()) {
             let para_top = first.vertical_pos.min(0);
             let para_bottom = last.vertical_pos.saturating_add(last.line_height);
@@ -417,7 +454,11 @@ pub(crate) fn caption_height_px_in_context_with_storage<S: crate::storage::Stora
         } else {
             for (i, line) in composed.lines.iter().enumerate() {
                 let line_h = hwpunit_to_px(line.line_height, dpi);
-                let spacing = if i < composed.lines.len() - 1 {
+                // 저장 사다리가 없는 캡션은 다음 문단이 앞 문단의 줄 간격을 소비한다.
+                // 캡션 전체의 마지막 줄에서만 후행 간격을 제외한다 (#9356).
+                let next_caption_paragraph = para_index + 1 < caption.paragraphs.len()
+                    && crate::renderer::para_has_no_stored_line_segs(para);
+                let spacing = if i < composed.lines.len() - 1 || next_caption_paragraph {
                     hwpunit_to_px(line.line_spacing, dpi)
                 } else {
                     0.0 // 마지막 줄은 line_spacing 제외
@@ -612,6 +653,15 @@ fn try_convert_pua_display_text<S: crate::storage::Storage>(
             if !has_pua_display {
                 continue;
             }
+            // 옛한글 한 글자가 여러 자모가 되거나 제어 문자가 사라지면 원문과
+            // 표시 위치를 1:1로 묶을 수 없다. 이때는 확장된 위치에 기호 원 키를
+            // 남겨 두고 최종 그리기에서만 표시 문자로 투영한다 (#7153).
+            let mixed_symbols = chars.iter().any(|&ch| super::implicit_symbol::advance_em(ch).is_some())
+                && chars.iter().any(|&ch| {
+                    ch == '\u{00AD}'
+                        || map_pua_old_hangul(ch).is_some_and(|jamos| jamos.len() != 1)
+                        || pua_plain_text_display(ch).is_some_and(|text| text.chars().count() != 1)
+                });
             let mut display = storage.string("")?;
             let mut changed = false;
             for (index, ch) in chars.iter().copied().enumerate() {
@@ -628,6 +678,7 @@ fn try_convert_pua_display_text<S: crate::storage::Storage>(
                     .as_ref()
                     .is_some_and(|program| program.advance_em(ch).is_some())
                     || super::enclosed_pua(ch).is_some()
+                    || (mixed_symbols && super::implicit_symbol::advance_em(ch).is_some())
                 {
                     // 실제 공급한 원 glyph와 렌더러 합성 기호(#8201)는 Unicode 표시 대체보다
                     // 우선한다. 측정과 paint가 같은 원 키의 전진·표시를 소비한다.

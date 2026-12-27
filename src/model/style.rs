@@ -383,6 +383,10 @@ pub struct ParaShape {
     pub spacing_after: i32,
     /// 줄 간격
     pub line_spacing: i32,
+    /// HWPX HwpUnitChar 분기에서 줄 간격에 CHAR 단위를 명시했는지 보존한다.
+    /// default에서 복원한 간격 수치나 여백의 단위와 독립적인 저장 속성이다.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hwpx_case_line_spacing_char: bool,
     /// 정렬 방식
     pub alignment: Alignment,
     /// 줄 간격 종류
@@ -431,6 +435,9 @@ pub struct ParaShape {
 /// `0`=BREAK · `1`=SQUEEZE · `2`=KEEP. 한컴 변환본으로 1↔SQUEEZE 를 확인했다.
 pub const PARA_ATTR2_LINE_WRAP_MASK: u32 = 0x03;
 
+/// The per-paragraph checked state of a checkable bullet (HWP5 attr2 bit 7).
+pub const PARA_ATTR2_CHECKED_BULLET: u32 = 1 << 7;
+
 /// OWPML `lineWrap` 문자열 → `attr2` bits 0-1 값. 모르는 값은 BREAK(0).
 pub fn para_line_wrap_bits(value: &str) -> u32 {
     match value {
@@ -449,6 +456,17 @@ pub fn para_line_wrap_str(attr2: u32) -> &'static str {
     }
 }
 
+impl ParaShape {
+    /// 편집으로 줄 간격이 달라지면 원본 HwpUnitChar 분기의 단위를 새 값에 상속하지 않는다.
+    pub(crate) fn set_line_spacing(&mut self, value: i32, kind: LineSpacingType) {
+        if self.line_spacing != value || self.line_spacing_type != kind {
+            self.hwpx_case_line_spacing_char = false;
+            self.line_spacing = value;
+            self.line_spacing_type = kind;
+        }
+    }
+}
+
 /// ParaShape 비교: raw_data 필드 제외 (라운드트립용 원본 바이트는 논리적 동일성과 무관)
 impl PartialEq for ParaShape {
     fn eq(&self, other: &Self) -> bool {
@@ -459,6 +477,7 @@ impl PartialEq for ParaShape {
             && self.spacing_before == other.spacing_before
             && self.spacing_after == other.spacing_after
             && self.line_spacing == other.line_spacing
+            && self.hwpx_case_line_spacing_char == other.hwpx_case_line_spacing_char
             && self.alignment == other.alignment
             && self.line_spacing_type == other.line_spacing_type
             && self.tab_def_id == other.tab_def_id
@@ -601,6 +620,9 @@ pub struct TabDef {
 pub struct TabItem {
     /// 탭 위치
     pub position: HwpUnit,
+    /// HwpUnitChar 분기의 이 탭 위치에 CHAR가 명시된 경우에만 보존한다.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hwpx_case_position_char: bool,
     /// 탭 종류 (0: 왼쪽, 1: 오른쪽, 2: 가운데, 3: 소수점)
     pub tab_type: u8,
     /// 채움 종류
@@ -610,6 +632,7 @@ pub struct TabItem {
 impl PartialEq for TabItem {
     fn eq(&self, other: &Self) -> bool {
         self.position == other.position
+            && self.hwpx_case_position_char == other.hwpx_case_position_char
             && self.tab_type == other.tab_type
             && self.fill_type == other.fill_type
     }
@@ -1097,11 +1120,12 @@ pub struct CharShapeMods {
     pub engrave: Option<bool>,
     /// 언어별 개별 글꼴 ID (7개: 한글/영문/한자/일어/기타/기호/사용자)
     pub font_ids: Option<[u16; 7]>,
+    /// 변경하려는 언어 슬롯만 지정한다. None인 슬롯은 각 글자 모양의 기존 값을 유지한다.
+    pub font_slot_ids: Option<[Option<u16>; 7]>,
     /// 글꼴 이름 (`fontName`). 모양에 직접 적용하지 않고, `DocumentCore::resolve_font_name_mods` 가
     /// 적용 전에 문서 글꼴 목록에서 찾거나 등록해 `font_ids` 로 바꾼다.
     pub font_name: Option<String>,
     pub font_slot_names: Option<[Option<String>; 7]>,
-    pub font_slot_ids: Option<[Option<u16>; 7]>,
     /// 글자 테두리/배경 ID (1-based, 0=없음)
     pub border_fill_id: Option<u16>,
     /// 강조점 종류 (0~6)
@@ -1319,12 +1343,10 @@ impl ParaShapeMods {
         if let Some(v) = self.alignment {
             ps.alignment = v;
         }
-        if let Some(v) = self.line_spacing {
-            ps.line_spacing = v;
-        }
-        if let Some(v) = self.line_spacing_type {
-            ps.line_spacing_type = v;
-        }
+        ps.set_line_spacing(
+            self.line_spacing.unwrap_or(base.line_spacing),
+            self.line_spacing_type.unwrap_or(base.line_spacing_type),
+        );
         if let Some(v) = self.indent {
             ps.indent = v;
         }

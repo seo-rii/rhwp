@@ -65,6 +65,7 @@ impl TypesetState {
                 current_zone_layout: None,
                 on_first_multicolumn_page: false,
                 pending_body_wide_top_reserve: 0.0,
+                stored_square_section_flow: false,
                 visible_float_exclusions: Vec::new(),
                 page_anchored_bands: Vec::new(),
                 page_band_flow_starts: std::collections::HashMap::new(),
@@ -101,6 +102,7 @@ impl TypesetState {
                 prefilled_paras: std::collections::HashSet::new(),
                 prefilled_line_prefixes: std::collections::HashMap::new(),
                 pre_emitted_host_paras: std::collections::HashSet::new(),
+                offset_spent_hosts: std::collections::HashSet::new(),
                 pre_emitted_host_tails: std::collections::HashMap::new(),
                 restart_block_table_para: None,
                 pre_emitted_host_heights: std::collections::HashMap::new(),
@@ -605,6 +607,7 @@ impl TypesetState {
             .page_anchored_bands
             .push(crate::renderer::typeset::VisibleFloatExclusion {
                 para_index,
+                table_index: None,
                 top,
                 bottom,
             });
@@ -648,6 +651,7 @@ impl TypesetState {
             .page_anchored_bands
             .push(crate::renderer::typeset::VisibleFloatExclusion {
                 para_index,
+                table_index: None,
                 top,
                 bottom,
             });
@@ -697,6 +701,7 @@ impl TypesetState {
                 .page_anchored_bands
                 .push(crate::renderer::typeset::VisibleFloatExclusion {
                     para_index,
+                    table_index: None,
                     top,
                     bottom,
                 });
@@ -801,6 +806,7 @@ impl TypesetState {
                 .page_anchored_bands
                 .push(crate::renderer::typeset::VisibleFloatExclusion {
                     para_index: host_index,
+                    table_index: None,
                     top,
                     bottom,
                 });
@@ -1678,6 +1684,46 @@ impl TypesetState {
         }
     }
 
+    /// [#10691] 다른 문단의 자리차지 표가 남긴 띠를 이 표가 위에서 가로지르면, 내려갈 띠의 아래 끝.
+    ///
+    /// 띠 안에서 시작하는 표는 문단 흐름이 이미 내렸으므로 여기서 보지 않는다. 한 띠 아래로 내린
+    /// 자리가 다음 띠 안이면 그 띠도 지난다. 그리기의 표 자리 계산과 같은 판정을 쓴다.
+    pub(in crate::renderer::typeset) fn crossed_table_band_bottom(
+        &self,
+        para_index: usize,
+        table: &crate::model::table::Table,
+        table_offset: f64,
+        table_height: f64,
+        paragraphs: &[Paragraph],
+    ) -> Option<f64> {
+        let flow_top = self.data.current_height;
+        self.data
+            .visible_float_exclusions
+            .iter()
+            .filter(|zone| zone.para_index != para_index && flow_top < zone.bottom - 0.5)
+            .fold(None, |moved, zone| {
+                let owner = zone
+                    .table_index
+                    .and_then(|control| paragraphs.get(zone.para_index)?.controls.get(control));
+                let Some(Control::Table(owner)) = owner else {
+                    return moved;
+                };
+                let starts_inside = moved.is_some_and(|top| top >= zone.top && top < zone.bottom);
+                let crosses = crate::renderer::float_placement::float_table_crosses_band(
+                    table,
+                    owner,
+                    moved.unwrap_or(flow_top + table_offset),
+                    table_height,
+                    zone.top,
+                );
+                if starts_inside || crosses {
+                    Some(zone.bottom)
+                } else {
+                    moved
+                }
+            })
+    }
+
     pub(in crate::renderer::typeset) fn new_page_content(
         &self,
         column_contents: Vec<ColumnContent>,
@@ -1699,6 +1745,7 @@ impl TypesetState {
             page_index: self.data.pages.len() as u32,
             page_number: 0,
             page_number_restarted: false,
+            page_number_parity: None,
             section_index: self.data.section_index,
             layout: crate::storage::try_clone(&self.data.layout, storage)?,
             column_contents,

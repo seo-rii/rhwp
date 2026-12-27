@@ -59,7 +59,7 @@ pub mod hyperlinks;
 pub(crate) mod image_geometry;
 pub(crate) mod image_header;
 pub mod image_resolver;
-mod implicit_symbol;
+pub(crate) mod implicit_symbol;
 pub mod inline_flow;
 pub(crate) mod kerning;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
@@ -71,7 +71,7 @@ pub(crate) mod legacy_ascii_evidence;
 pub(crate) mod legacy_font_advances;
 pub(crate) mod legacy_font_outline;
 pub(crate) mod line_style;
-mod measured_glyph_supplier;
+pub(crate) mod measured_glyph_supplier;
 pub(crate) mod metafile_geometry;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_webfonts;
@@ -112,6 +112,7 @@ pub mod sixel;
 pub(crate) mod stored_frame_boundary;
 pub(crate) mod stored_picture_metrics;
 mod stroke_pattern;
+pub(crate) mod symbol_slot_supply;
 pub(crate) use stroke_pattern::char_outline_stroke;
 pub(crate) mod table_row_frame;
 pub(crate) mod text_font_coverage;
@@ -423,9 +424,17 @@ pub struct TextStyle {
     /// 표시용 대체 face와 구분한 원본 언어 슬롯의 HFT 선언이다.
     #[serde(skip_serializing)]
     pub source_font_is_hft: bool,
+    /// 원본 언어 슬롯에 선언한 HFT 프로그램의 기호 글리프 묶음(#8315).
+    #[serde(skip)]
+    pub hft_symbol_program: symbol_slot_supply::HftSymbolProgram,
     /// 유형 미상과 구별한 원본 언어 슬롯의 명시적 TTF 선언이다.
     #[serde(skip_serializing)]
     pub source_font_is_ttf: bool,
+    /// 한글과 영문 슬롯이 서로 다른 원본 프로그램을 명시한 글자 모양이다.
+    #[serde(skip)]
+    pub source_latin_slot_differs: bool,
+    #[serde(skip)]
+    pub fallback_heavy_face: bool,
     /// 실제 원본 주 프로그램 선택. 같은 글리프의 실제 공급자와 대조한다.
     #[serde(skip)]
     pub selected_primary_font_program: Option<font_environment::FontProgramIdentity>,
@@ -438,7 +447,8 @@ pub struct TextStyle {
     /// 휴먼명조의 전진에 적용할 세션의 한컴 2024 조판 여부다.
     #[serde(skip)]
     pub hangul2024_layout: bool,
-    /// 한컴 2020 이후 저장본에서 확인한 한양신명조 삼각 기호 대체 글리프의 전진폭.
+    /// 한컴 2018 이후 저장본에서 원본 프로그램이 지정되지 않은 기호 슬롯의
+    /// 한컴바탕 대체 전진 조건. 기존 삼각 기호와 굵은 en dash에 적용한다.
     #[serde(skip)]
     pub modern_hft_triangle_advance: bool,
     /// 저장 기호 슬롯의 한양신명조 U+2027에 적용하는 원본 반각 전진 계약.
@@ -449,6 +459,9 @@ pub struct TextStyle {
     /// 실제 공급 글꼴에서 확인한 합성 굵기 전진. 출력 세션 안에서만 사용한다.
     #[serde(skip_serializing)]
     pub h2gtrm_faux_bold_tracking: bool,
+    /// 저장 줄 재현에만 사용하는 한글 음절의 굵기 전진.
+    #[serde(skip)]
+    pub replay_hangul_bold: bool,
     /// 원본 글자 스타일에서 크기를 해소했는지. 명시적인 0과 미지정을 구별한다.
     #[serde(skip_serializing)]
     pub resolved_font_size: bool,
@@ -586,6 +599,9 @@ pub struct TextStyle {
     /// 기호 슬롯 HFT 에 없는 글머리표를 한컴이 그 굴림으로 그리는 환경을 구분한다.
     #[serde(skip_serializing)]
     pub latin_slot_gulim_supply: bool,
+    /// 한글 슬롯에 문서가 명시한 한컴바탕 대체 프로그램의 소유 여부.
+    #[serde(skip_serializing)]
+    pub hangul_declares_batang_substitute: bool,
     /// [#7391] 폭을 잴 때만 `font_family` 대신 쓸 face 이름.
     ///
     /// legacy-latin 폴백은 표시할 글꼴이 없는 환경을 위해 라틴 face 를 한글 face 로
@@ -668,7 +684,7 @@ pub struct TextStyle {
     #[serde(skip_serializing)]
     pub ascii_punct_latin: Option<Box<LatinSlotMetrics>>,
 }
-crate::storage::clone_fields!(TextStyle, {literal_soft_hyphen, text_paint, continuous_shadow, inherited_half_space_em, script_metrics, shadow_offset_percent, space_compression, literal_figure_space, literal_figure_space_em, unpaired_low_surrogate, native_pua_metrics, native_otf_metrics, bidi_layout, emphasis_skip_first_cluster, top_underline_font_size, top_underline_phase, underline_line_descent, supplemental_metrics, isolated_jamo_font, font_family, font_size, fixed_glyph_advances, source_font_is_hft, source_font_is_ttf, selected_primary_font_program, source_verified_hft_bold_tracking, source_hwp3_hft_bold, hangul2024_layout, modern_hft_triangle_advance, legacy_hft_symbol_point, preserve_hwp2007_hft_round_marker, h2gtrm_faux_bold_tracking, resolved_font_size, print_ink_font_size, font_position, hft_print_frame, print_text_device_frame, source_dc_frame, preserve_glyph_ink, natural_program_metrics, latin_decimal_halfwidth, color, bold, italic, underline, strikethrough, kerning, letter_spacing, ratio, default_tab_width, tab_stops, auto_tab_right, auto_left_tab_position, available_width, line_x_offset, text_start_offset, right_tab_block_width_override, tab_leaders, inline_tabs, extra_word_spacing, unjustified_leading_spaces, extra_char_spacing, cell_advance_scale, extra_dash_advance, outline_type, shadow_type, shadow_color, shadow_offset_x, shadow_offset_y, emboss, engrave, superscript, subscript, emphasis_dot, underline_shape, strike_shape, underline_color, strike_color, shade_color, font_metric_trusted, glyph_fallback_advance_explicit, latin_slot_gulim_supply, metric_font_family, original_glyph_metric_family, font_space_em, layout_half_space, layout_half_space_em, regenerated_font_metrics, hft_hangul_face, hft_font_face, hft_fullwidth_dot, ascii_punct_latin});
+crate::storage::clone_fields!(TextStyle, {hft_symbol_program, literal_soft_hyphen, text_paint, continuous_shadow, inherited_half_space_em, script_metrics, shadow_offset_percent, space_compression, literal_figure_space, literal_figure_space_em, unpaired_low_surrogate, native_pua_metrics, native_otf_metrics, bidi_layout, emphasis_skip_first_cluster, top_underline_font_size, top_underline_phase, underline_line_descent, supplemental_metrics, isolated_jamo_font, font_family, font_size, fixed_glyph_advances, source_font_is_hft, source_font_is_ttf, source_latin_slot_differs, fallback_heavy_face, selected_primary_font_program, source_verified_hft_bold_tracking, source_hwp3_hft_bold, hangul2024_layout, modern_hft_triangle_advance, legacy_hft_symbol_point, preserve_hwp2007_hft_round_marker, h2gtrm_faux_bold_tracking, replay_hangul_bold, resolved_font_size, print_ink_font_size, font_position, hft_print_frame, print_text_device_frame, source_dc_frame, preserve_glyph_ink, natural_program_metrics, latin_decimal_halfwidth, color, bold, italic, underline, strikethrough, kerning, letter_spacing, ratio, default_tab_width, tab_stops, auto_tab_right, auto_left_tab_position, available_width, line_x_offset, text_start_offset, right_tab_block_width_override, tab_leaders, inline_tabs, extra_word_spacing, unjustified_leading_spaces, extra_char_spacing, cell_advance_scale, extra_dash_advance, outline_type, shadow_type, shadow_color, shadow_offset_x, shadow_offset_y, emboss, engrave, superscript, subscript, emphasis_dot, underline_shape, strike_shape, underline_color, strike_color, shade_color, font_metric_trusted, glyph_fallback_advance_explicit, latin_slot_gulim_supply, hangul_declares_batang_substitute, metric_font_family, original_glyph_metric_family, font_space_em, layout_half_space, layout_half_space_em, regenerated_font_metrics, hft_hangul_face, hft_font_face, hft_fullwidth_dot, ascii_punct_latin});
 
 /// [#7418] 영문 슬롯의 기본 메트릭 — [`TextStyle::ascii_punct_latin`] 참조.
 #[derive(Debug, Clone, PartialEq)]
@@ -727,6 +743,45 @@ pub(crate) fn faux_bold_stroke_width(style: &TextStyle, font_size: f64) -> Optio
 }
 
 impl TextStyle {
+    /// 명시한 한컴바탕 대체가 기호 전진과 잉크에 함께 적용되는 경우다.
+    pub(crate) fn explicit_batang_symbol_supplier(&self) -> bool {
+        self.glyph_fallback_advance_explicit
+            && self.source_font_is_hft
+            && !self.source_hwp3_hft_bold
+            && !self.natural_program_metrics
+            && !self.italic
+            && !self.latin_slot_gulim_supply
+            && self
+                .original_glyph_metric_family
+                .as_deref()
+                .is_some_and(|face| face == "한양신명조")
+            && self
+                .font_family
+                .split(',')
+                .nth(1)
+                .is_some_and(|face| face.trim().trim_matches(['\'', '"']) == "Haansoft Batang")
+    }
+
+    /// 구형 원본이 한컴바탕 대체를 명시한 보통체 한양신명조 글머리표.
+    /// 조판 전진과 모든 출력 backend의 잉크가 같은 공급 계약을 소비한다.
+    pub(crate) fn legacy_batang_bullet(&self) -> bool {
+        self.legacy_hft_symbol_point
+            && self.source_font_is_hft
+            && !self.source_hwp3_hft_bold
+            && !self.natural_program_metrics
+            && !self.bold
+            && !self.italic
+            && self.ratio == 1.0
+            && self.letter_spacing == 0.0
+            && self.hangul_declares_batang_substitute
+            && !self.glyph_fallback_advance_explicit
+            && !self.latin_slot_gulim_supply
+            && self
+                .original_glyph_metric_family
+                .as_deref()
+                .is_some_and(|face| face == "한양신명조")
+    }
+
     /// 원본의 0 크기를 보존한다. 해소되지 않은 기본 스타일에만 기존 폴백을 쓴다.
     pub(crate) fn effective_font_size(&self) -> f64 {
         if let Some(size) = self.print_ink_font_size {
@@ -832,6 +887,7 @@ impl TextStyle {
     /// 사용된다.
     pub fn is_visually_bold(&self) -> bool {
         self.bold
+            || self.fallback_heavy_face
             || crate::renderer::style_resolver::is_heavy_display_face(&self.font_family)
             || crate::renderer::style_resolver::is_bold_weight_face(&self.font_family)
     }
@@ -885,8 +941,11 @@ impl Default for TextStyle {
             font_family: String::new(),
             font_size: 0.0,
             fixed_glyph_advances: false,
+            hft_symbol_program: Default::default(),
             source_font_is_hft: false,
             source_font_is_ttf: false,
+            source_latin_slot_differs: false,
+            fallback_heavy_face: false,
             selected_primary_font_program: None,
             source_verified_hft_bold_tracking: false,
             source_hwp3_hft_bold: false,
@@ -895,6 +954,7 @@ impl Default for TextStyle {
             legacy_hft_symbol_point: false,
             preserve_hwp2007_hft_round_marker: false,
             h2gtrm_faux_bold_tracking: false,
+            replay_hangul_bold: false,
             resolved_font_size: false,
             print_ink_font_size: None,
             font_position: None,
@@ -948,6 +1008,7 @@ impl Default for TextStyle {
             native_otf_metrics: None,
             glyph_fallback_advance_explicit: false,
             latin_slot_gulim_supply: false,
+            hangul_declares_batang_substitute: false,
             metric_font_family: None,
             original_glyph_metric_family: None,
             font_space_em: None,
@@ -2015,9 +2076,14 @@ pub(crate) use stored_line_ladder::stored_line_ladder_is_uniform_filler;
 /// 다시 뽑는다. 그러나 한/글이 저장한 줄이고 다음 줄이 정확히 `vpos + lh + ls` 에
 /// 놓였다면 그 줄 상자는 한/글 자신의 배치 기록이다(issue-docs #243 pi=250: 첫 줄
 /// lh 780·ls 548, 다음 줄 vpos 차 1328 — 한컴 2024 Print 의 줄 간격도 같다).
+///
+/// `composed_line_height` 는 지금 재는 조합 줄의 높이(HU)다. 저장 줄이 입증하는 것은 그 줄 상자뿐이므로
+/// 조합이 높이를 바꾼 줄에는 쓰지 않는다. 전폭 표가 혼자 차지한 줄에서 내려온 글줄은 높이를 다시 뽑으라는
+/// 자리표시(400HU)를 갖는데, 이것을 입증된 줄로 읽으면 다음 줄이 글자 높이보다 좁게 붙는다.
 pub(crate) fn stored_line_advance_attested(
     para: &crate::model::paragraph::Paragraph,
     line_idx: usize,
+    composed_line_height: i32,
 ) -> bool {
     use crate::model::paragraph::LineSeg;
     if para.stored_text_partition_is_dirty() || para.cell_format_vpos_dirty {
@@ -2032,6 +2098,7 @@ pub(crate) fn stored_line_advance_attested(
     let stored = |seg: &LineSeg| seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0;
     stored(line)
         && stored(next)
+        && line.line_height == composed_line_height
         && line.line_height > 0
         && line.line_spacing >= 0
         && next.text_start > line.text_start
@@ -2249,6 +2316,12 @@ pub(crate) fn cell_paragraph_spacing_before(
 #[inline]
 pub(crate) fn para_has_no_stored_line_segs(p: &crate::model::paragraph::Paragraph) -> bool {
     p.line_segs.is_empty() || p.line_segs.iter().all(|s| s.tag & 0x8000_0000 != 0)
+}
+
+/// 공백뿐이어도 강제 줄바꿈은 앞뒤 줄 상자를 만든다. 이때는 빈 문단의
+/// 한 줄 대체 메트릭으로 덮어쓰지 않고 재조판한 줄별 메트릭을 유지한다.
+pub(crate) fn is_single_blank_line_text(text: &str) -> bool {
+    text.trim().is_empty() && !text.contains('\n')
 }
 
 /// [#8810] 저장 줄 없는 **글** 문단 — 저장 뒤 글을 고치고 줄 정보를 지운 문단이다.
@@ -2872,20 +2945,31 @@ pub(crate) fn cell_vpos_ladder_is_intact(
 pub(crate) fn stored_cell_monotonic_flow_end_hu(
     paragraphs: &[crate::model::paragraph::Paragraph],
 ) -> Option<i32> {
-    let mut last: Option<(i32, i32)> = None; // (vpos, 그 vpos 줄들의 최대 끝)
+    // (vpos, 실제 줄 끝, 음수 줄간격이 허용하는 다음 줄 원점)
+    let mut last: Option<(i32, i32, i32)> = None;
     for seg in paragraphs.iter().flat_map(|para| para.line_segs.iter()) {
         if seg.vertical_pos < 0 || seg.line_height <= 0 {
             continue;
         }
         let end = seg.vertical_pos.saturating_add(seg.line_height);
+        let next_origin = end.saturating_add(seg.line_spacing.min(0));
         last = match last {
-            None => Some((seg.vertical_pos, end)),
-            Some((vpos, _)) if seg.vertical_pos > vpos => Some((seg.vertical_pos, end)),
-            Some((vpos, prev_end)) if seg.vertical_pos == vpos => Some((vpos, prev_end.max(end))),
+            None => Some((seg.vertical_pos, end, next_origin)),
+            Some((vpos, _, min_origin)) if seg.vertical_pos > vpos => {
+                // 단순히 시작 좌표가 증가한다는 이유로 큰 개체 줄의
+                // 점유를 버리지 않는다. 겹침은 저장 음수 간격이 설명해야 한다.
+                if seg.vertical_pos < min_origin {
+                    return None;
+                }
+                Some((seg.vertical_pos, end, next_origin))
+            }
+            Some((vpos, prev_end, min_origin)) if seg.vertical_pos == vpos => {
+                Some((vpos, prev_end.max(end), min_origin.max(next_origin)))
+            }
             Some(_) => return None,
         };
     }
-    last.map(|(_, end)| end)
+    last.map(|(_, end, _)| end)
 }
 
 /// [#6923] 이 칸의 저장 사다리가 **줄 상자를 계통적으로 겹쳐** 적었는가.
@@ -3038,6 +3122,150 @@ pub(crate) fn tac_object_stack_line_metrics_with_storage<S: crate::storage::Stor
     Ok((!lines.is_empty()).then_some(lines))
 }
 
+/// [#10774] 저장 줄 없는 칸의 빈 문단에 글자처럼 취급(TAC) 그림·도형만 있을 때의 문단 흐름 높이(px).
+///
+/// 한/글 출력(`samples/issue10774/nested_tac_picture_followed_by_text.hwpx`)에서 줄간격이 100%를
+/// 넘는 문단의 줄바꿈된 TAC 그림 줄 사이와 후속 문단 앞에는 각각 `leading`이 들어가고,
+/// 칸의 마지막 문단 마지막 줄에서만 한/글 셀 규약대로 꼬리 `leading`을 생략한다.
+/// 줄간격 100%(`leading = 0`)인 `#10114` 표본에서는 종전 줄 높이 합과 동일하다.
+/// 표가 함께 있는 문단은 중첩 표 회계가 소유하므로 제외한다.
+pub(crate) fn tac_object_stack_cell_para_height_px(
+    para: &crate::model::paragraph::Paragraph,
+    dpi: f64,
+    available_width_px: Option<f64>,
+    styles: &crate::renderer::style_resolver::ResolvedStyleSet,
+    para_style: Option<&crate::renderer::style_resolver::ResolvedParaStyle>,
+    is_last_para: bool,
+) -> Option<f64> {
+    match tac_object_stack_cell_para_height_px_with_storage(
+        para,
+        dpi,
+        available_width_px,
+        styles,
+        para_style,
+        is_last_para,
+        &crate::storage::Unbounded,
+    ) {
+        Ok(value) => value,
+        Err(never) => match never {},
+    }
+}
+
+/// 저장 줄 없는 TAC 그림·도형 전용 합성 줄 경로에 진입할 수 있는 문단인지.
+///
+/// 글자처럼 취급 그림·도형과 폭을 점유하지 않는 메타데이터(책갈피·단·구역·쪽번호·머리말/꼬리말)만
+/// 허용한다. 중첩 표(`Table`)·수식(`Equation`)·양식 개체(`FormObject`) 등 별도 폭·높이 회계가
+/// 필요한 컨트롤이 섞여 있으면 기존 경로를 유지한다.
+pub(crate) fn para_allows_unstored_tac_object_stack(
+    para: &crate::model::paragraph::Paragraph,
+) -> bool {
+    use crate::model::control::Control;
+    para.controls.iter().all(|c| match c {
+        Control::Picture(p) => p.common.treat_as_char,
+        Control::Shape(s) => s.common().treat_as_char,
+        Control::Bookmark(_)
+        | Control::ColumnDef(_)
+        | Control::SectionDef(_)
+        | Control::PageNumberPos(_)
+        | Control::NewNumber(_)
+        | Control::IndexMark(_)
+        | Control::PageNumCtrl(_)
+        | Control::PageHide(_)
+        | Control::HiddenComment(_)
+        | Control::Header(_)
+        | Control::Footer(_) => true,
+        _ => false,
+    })
+}
+
+/// [#7079/#10774] 저장 줄 없는 TAC 개체 문단의 폴백 `(line_height, line_spacing)` 쌍.
+///
+/// 양수/0 leading에서는 기존처럼 `(sum(lh), sum(ls))`를 반환하고,
+/// sub-100% 음수 leading에서는 줄 전진 하한 0과 잉크 하단 보호를 적용해
+/// 측정(`tac_object_stack_cell_para_height_px`)과 후속 문단 원점이 일치하게 한다.
+pub(crate) fn tac_object_stack_paragraph_fallback_metrics(metrics: &[(f64, f64)]) -> (f64, f64) {
+    if metrics.iter().all(|&(_, ls)| ls >= 0.0) {
+        let height: f64 = metrics.iter().map(|(h, _)| *h).sum();
+        let leading: f64 = metrics.iter().map(|(_, s)| *s).sum();
+        return (height, leading);
+    }
+    let mut flow_advance = 0.0f64;
+    let mut max_ink_bottom = 0.0f64;
+    for &(lh, ls) in metrics {
+        let row_top = flow_advance;
+        max_ink_bottom = max_ink_bottom.max(row_top + lh);
+        flow_advance += (lh + ls).max(0.0);
+    }
+    (max_ink_bottom, (flow_advance - max_ink_bottom).max(0.0))
+}
+
+pub(crate) fn tac_object_stack_cell_para_height_px_with_storage<S: crate::storage::Storage>(
+    para: &crate::model::paragraph::Paragraph,
+    dpi: f64,
+    available_width_px: Option<f64>,
+    styles: &crate::renderer::style_resolver::ResolvedStyleSet,
+    para_style: Option<&crate::renderer::style_resolver::ResolvedParaStyle>,
+    is_last_para: bool,
+    storage: &S,
+) -> Result<Option<f64>, S::Error> {
+    if para
+        .controls
+        .iter()
+        .any(|c| matches!(c, crate::model::control::Control::Table(_)))
+    {
+        return Ok(None);
+    }
+    let avail = available_width_px.map(|width| {
+        let margin_l = para_style.map_or(0.0, |s| s.margin_left);
+        let margin_r = para_style.map_or(0.0, |s| s.margin_right);
+        (width - margin_l - margin_r).max(0.0)
+    });
+    let Some(metrics) =
+        tac_object_stack_line_metrics_with_storage(para, dpi, avail, styles, para_style, storage)?
+    else {
+        return Ok(None);
+    };
+    let last_idx = metrics.len().saturating_sub(1);
+    let mut flow_advance = 0.0f64;
+    let mut max_ink_bottom = 0.0f64;
+    for (i, &(lh, ls)) in metrics.iter().enumerate() {
+        let row_top = flow_advance;
+        max_ink_bottom = max_ink_bottom.max(row_top + lh);
+        let advance = if is_last_para && i == last_idx {
+            lh
+        } else {
+            (lh + ls).max(0.0)
+        };
+        flow_advance += advance;
+    }
+    Ok(Some(flow_advance.max(max_ink_bottom)))
+}
+
+/// [#10114/#10774] 저장 줄 없는 TAC 개체 합성 줄별 시작 y(문단 원점 기준, px).
+///
+/// 앞 줄들의 `lh + ls`를 누적하되, sub-100% 음수 leading이 개체 높이보다 커도
+/// 다음 줄 원점이 앞 줄 위로 역전되지 않도록 줄 전진 하한을 0으로 유지한다.
+pub(crate) fn tac_object_stack_row_tops(
+    para: &crate::model::paragraph::Paragraph,
+    dpi: f64,
+    available_width_px: Option<f64>,
+    styles: &crate::renderer::style_resolver::ResolvedStyleSet,
+    para_style: Option<&crate::renderer::style_resolver::ResolvedParaStyle>,
+) -> Vec<f64> {
+    tac_object_stack_line_metrics(para, dpi, available_width_px, styles, para_style).map_or_else(
+        Vec::new,
+        |rows| {
+            rows.iter()
+                .scan(0.0, |top, &(h, ls)| {
+                    let start = *top;
+                    *top += (h + ls).max(0.0);
+                    Some(start)
+                })
+                .collect()
+        },
+    )
+}
+
 /// 저장 줄 없는 TAC 개체 줄 구성의 한 개체 자리.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TacObjectStackSlot {
@@ -3068,13 +3296,17 @@ pub(crate) fn for_each_tac_object_stack_slot(
     let mut row = 0usize;
     let mut line_w = 0.0f64;
     for (control, c) in para.controls.iter().enumerate() {
-        let common = match c {
-            Control::Picture(pic) if pic.common.treat_as_char => &pic.common,
-            Control::Shape(s) if s.common().treat_as_char => s.common(),
+        let (width_hu, height_hu) = match c {
+            Control::Picture(pic) if pic.common.treat_as_char => {
+                crate::renderer::composer::inline_picture_occupied_size_hu(pic)
+            }
+            Control::Shape(s) if s.common().treat_as_char => {
+                crate::renderer::composer::inline_shape_occupied_size_hu(s)
+            }
             _ => continue,
         };
-        let width = hwpunit_to_px(common.width as i32, dpi);
-        let height = hwpunit_to_px(common.height as i32, dpi);
+        let width = hwpunit_to_px(width_hu, dpi);
+        let height = hwpunit_to_px(height_hu, dpi);
         if height <= 0.5 {
             continue;
         }
@@ -3163,9 +3395,54 @@ pub(crate) fn tac_table_host_line_metrics(
         .fold(None, |acc: Option<f64>, h| {
             Some(acc.map_or(h, |a| a.max(h)))
         })?;
+    Some(
+        tac_table_affect_line_spacing_metrics(para, dpi, styles, para_style).unwrap_or((
+            height,
+            tac_object_stack_line_leading_px(para, styles, para_style),
+        )),
+    )
+}
+
+/// #8320: a single fresh TAC table with affectLSpacing uses the object frame
+/// instead of the host font for percentage leading. Shared by synthesis,
+/// measurement, and paint. Based on the public #8320 reproduction and patch.
+pub(crate) fn tac_table_affect_line_spacing_metrics(
+    para: &crate::model::paragraph::Paragraph,
+    dpi: f64,
+    styles: &crate::renderer::style_resolver::ResolvedStyleSet,
+    para_style: Option<&crate::renderer::style_resolver::ResolvedParaStyle>,
+) -> Option<(f64, f64)> {
+    use crate::model::control::Control;
+    if !para_has_no_stored_line_segs(para) || !para.text.is_empty() {
+        return None;
+    }
+    let [Control::Table(table)] = para.controls.as_slice() else {
+        return None;
+    };
+    if !table.common.treat_as_char || !table.common.affect_line_spacing {
+        return None;
+    }
+    let style = para_style?;
+    if style.line_spacing_type != LineSpacingType::Percent
+        || !style.line_spacing.is_finite()
+        || style.line_spacing <= 100.0
+    {
+        return None;
+    }
+    let char_shape_id = para
+        .char_shape_id_at(0)
+        .or_else(|| para.char_shapes.first().map(|shape| shape.char_shape_id))?;
+    let font_size = styles.char_styles.get(char_shape_id as usize)?.font_size;
+    let frame_hu = i64::from(table.common.height)
+        + i64::from(table.outer_margin_top)
+        + i64::from(table.outer_margin_bottom);
+    let frame = hwpunit_to_px(i32::try_from(frame_hu).ok()?, dpi);
+    if !font_size.is_finite() || font_size <= 0.0 || frame <= font_size {
+        return None;
+    }
     Some((
-        height,
-        tac_object_stack_line_leading_px(para, styles, para_style),
+        hwpunit_to_px(i32::try_from(table.common.height).ok()?, dpi),
+        frame * (style.line_spacing - 100.0) / 100.0,
     ))
 }
 
@@ -3454,6 +3731,29 @@ pub(crate) fn solo_zone_pad_px(
             1200
         });
     hwpunit_to_px(spacing, dpi)
+}
+
+/// 단일 단과 일반 다단이 같은 가로 간격을 공유하면 새 영역의 세로 간격은 구역 속성이다.
+/// #9312의 독립 한컴 출력에서 sameGap 변경은 y에 영향이 없고 spaceColumns만 영향이 있다.
+pub(crate) fn shared_column_transition_gap_px(
+    previous_single: bool,
+    previous_design_px: f64,
+    next: &crate::model::paragraph::Paragraph,
+    section_spacing_hu: Option<i32>,
+    dpi: f64,
+) -> Option<f64> {
+    let gap = section_spacing_hu.filter(|&gap| gap >= 0)?;
+    if !previous_single || previous_design_px <= 0.0 {
+        return None;
+    }
+    next.controls
+        .iter()
+        .any(|control| {
+            matches!(control, crate::model::control::Control::ColumnDef(cd) if cd.column_count > 1
+            && cd.column_type == crate::model::page::ColumnType::Normal
+            && (hwpunit_to_px(cd.spacing as i32, dpi) - previous_design_px).abs() < 1e-6)
+        })
+        .then(|| hwpunit_to_px(gap, dpi))
 }
 
 /// 명시 단나누기가 다단에서 다음 다단 밴드를 시작할 때 저장 한 줄 간격.
@@ -3763,7 +4063,10 @@ pub(crate) fn square_table_left_lane_end(host: &crate::model::paragraph::Paragra
     let table = tables.next()?;
     let first = host.line_segs.first()?;
     if tables.next().is_some()
-        || table.common.horz_rel_to != HorzRelTo::Para
+        || !matches!(
+            table.common.horz_rel_to,
+            HorzRelTo::Para | HorzRelTo::Column
+        )
         || table.common.horz_align != HorzAlign::Left
         || host.stored_text_partition_is_dirty()
         || host.cell_format_vpos_dirty
@@ -3771,12 +4074,17 @@ pub(crate) fn square_table_left_lane_end(host: &crate::model::paragraph::Paragra
     {
         return None;
     }
-    let end = first
-        .column_start
-        .checked_add(crate::renderer::float_placement::signed_hwpunit(
-            table.common.horizontal_offset,
-        ))?
-        .checked_sub(i32::from(table.outer_margin_left))?;
+    let offset = crate::renderer::float_placement::signed_hwpunit(table.common.horizontal_offset);
+    // 단 기준 오프셋은 단 시작에서 바깥 여백 상자의 왼쪽 변까지의 거리다.
+    // 문단 기준의 기존 저장 줄 계약은 host 시작 및 왼쪽 여백을 함께 소비한다.
+    let end = if table.common.horz_rel_to == HorzRelTo::Column {
+        offset
+    } else {
+        first
+            .column_start
+            .checked_add(offset)?
+            .checked_sub(i32::from(table.outer_margin_left))?
+    };
     (end > 0).then_some(end)
 }
 
@@ -5010,9 +5318,22 @@ pub(crate) fn empty_host_line_absorbed_by_topbottom_float(
     }
     let seg = &para.line_segs[0];
     let offset = crate::renderer::float_placement::signed_hwpunit(common.vertical_offset);
-    seg.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
-        && seg.segment_width == 0
-        && (0..seg.line_height.max(1)).contains(&offset)
+    let stored_absorbed = seg.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY
+        == 0
+        && seg.segment_width == 0;
+    // No-LINE_SEG HWPX reflow creates a nominal blank line even for a
+    // full-column, zero-offset picture that owns the complete line band.
+    // The blank cannot coexist with that picture in the same vertical slot.
+    let computed_absorbed = seg.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY
+        != 0
+        && offset == 0
+        && common.flow_with_text
+        && seg.segment_width > 0
+        && common.width >= seg.segment_width as u32
+        && common.height >= seg.line_height.max(1) as u32
+        && matches!(para.controls.as_slice(), [crate::model::control::Control::Picture(pic)]
+                if pic.caption.is_none());
+    (stored_absorbed || computed_absorbed) && (0..seg.line_height.max(1)).contains(&offset)
 }
 
 /// 글 없는 host 의 줄 상자가 자기 문단 기준 위아래 개체의 띠 **위에** 따로 놓이는가 — 세로
@@ -5187,6 +5508,66 @@ pub(crate) fn stored_gap_holds_own_topbottom_object(
         dpi,
     );
     gap >= object_height_px - PUSHDOWN_GAP_TOL_PX && band <= gap + PUSHDOWN_GAP_TOL_PX
+}
+
+/// 같은 문단에 함께 앵커된 문단 기준 자리차지 그림·도형이 저장 gap 을 함께 연다.
+/// 저장 줄은 `문단 원점 + 가장 큰 띠` 이므로 각 개체의 위끝은 문단 원점 + 자기 오프셋이다.
+/// 자기 띠가 가장 큰 띠보다 짧은 개체를 저장 줄 윗변에 바닥 맞추면 그 차이만큼 내려간다.
+/// 돌려주는 값은 저장 줄 윗변에서 문단 원점까지 더 올라가야 할 HU 이며, 앞 흐름 끝을
+/// 넘지 않는다(gap 이 담지 못한 형제 띠로 원점을 추정하지 않는다).
+pub(crate) fn coanchored_topbottom_band_excess_hu(
+    paragraphs: &[crate::model::paragraph::Paragraph],
+    para_index: usize,
+    control_index: usize,
+    dpi: f64,
+) -> i32 {
+    use crate::model::control::Control;
+    use crate::model::shape::{CommonObjAttr, TextWrap, VertRelTo};
+    let Some(para) = paragraphs.get(para_index) else {
+        return 0;
+    };
+    let band = |control: &Control| -> Option<i64> {
+        let (common, caption): (&CommonObjAttr, i64) = match control {
+            Control::Picture(picture) => (
+                &picture.common,
+                crate::renderer::layout::picture_vertical_caption_hu(picture, dpi),
+            ),
+            Control::Shape(shape) => (shape.common(), 0),
+            _ => return None,
+        };
+        (!common.treat_as_char
+            && common.vert_rel_to == VertRelTo::Para
+            && common.text_wrap == TextWrap::TopAndBottom)
+            .then(|| {
+                i64::from(
+                    crate::renderer::float_placement::signed_hwpunit(common.vertical_offset).max(0),
+                ) + i64::from(common.height)
+                    + i64::from(common.margin.top)
+                    + i64::from(common.margin.bottom)
+                    + caption
+            })
+    };
+    let Some(own) = para.controls.get(control_index).and_then(band) else {
+        return 0;
+    };
+    let widest = para
+        .controls
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != control_index)
+        .filter_map(|(_, control)| band(control))
+        .max()
+        .unwrap_or(own);
+    let (Some(line), Some(prev_end)) = (
+        para.line_segs
+            .first()
+            .map(|seg| i64::from(seg.vertical_pos)),
+        stored_previous_flow_end_hu(paragraphs, para_index).map(i64::from),
+    ) else {
+        return 0;
+    };
+    let room = line - prev_end - own;
+    i32::try_from((widest - own).clamp(0, room.max(0))).unwrap_or(0)
 }
 
 /// [#6888] **자기 앵커보다 아래로 떨어진 자리차지(TopAndBottom) 개체**인가.

@@ -169,3 +169,153 @@ fn single_column_pair_layout_round_trips() {
         "저장 후에도 bit 12 와 쌍 배치 보존"
     );
 }
+
+fn first_column(core: &DocumentCore) -> &ColumnDef {
+    core.document().sections[0]
+        .paragraphs
+        .iter()
+        .flat_map(|paragraph| &paragraph.controls)
+        .find_map(|control| match control {
+            Control::ColumnDef(column) => Some(column),
+            _ => None,
+        })
+        .expect("첫 구역의 단 정의")
+}
+
+#[test]
+fn legacy_compact_single_column_preserves_spacing_after_edit_and_save() {
+    let bytes =
+        include_bytes!("../../mydocs/pr/assets/issue_8406/inputs/short-editable-before.hwp");
+    let stream_path = "/BodyText/Section0";
+    let mut container = cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).unwrap();
+    let mut compressed = Vec::new();
+    container
+        .open_stream(stream_path)
+        .unwrap()
+        .read_to_end(&mut compressed)
+        .unwrap();
+    let mut decoded = Vec::new();
+    flate2::read::DeflateDecoder::new(compressed.as_slice())
+        .read_to_end(&mut decoded)
+        .unwrap();
+    let mut records = Record::read_all(&decoded).unwrap();
+    let column = records
+        .iter_mut()
+        .find(|record| record.tag_id == HWPTAG_CTRL_HEADER && record.data.starts_with(b"dloc"))
+        .expect("이전 rhwp의 1단 정의");
+    assert_eq!(
+        column.data.len(),
+        16,
+        "컨트롤 ID 4바이트와 단 정의 12바이트"
+    );
+    assert_eq!(column.data[4..6], [4, 0], "1단, bit 12 off");
+    column.data[6..8].copy_from_slice(&150_i16.to_le_bytes());
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&write_records(&records)).unwrap();
+    container
+        .create_stream(stream_path)
+        .unwrap()
+        .write_all(&encoder.finish().unwrap())
+        .unwrap();
+
+    let mut core = DocumentCore::from_bytes(&container.into_inner().into_inner()).unwrap();
+    let column = first_column(&core);
+    assert_eq!(column.spacing, 150);
+    assert!(column.widths.is_empty());
+    core.insert_text_native(0, 1, 0, "검토 ").unwrap();
+    let reopened = DocumentCore::from_bytes(&core.export_hwp_native().unwrap()).unwrap();
+    let column = first_column(&reopened);
+    assert_eq!(column.column_count, 1);
+    assert_eq!(column.spacing, 150);
+    assert!(column.same_width);
+    assert!(column.widths.is_empty());
+}
+
+#[test]
+fn default_column_marker_uses_spacing_layout_when_saved() {
+    let mut core = import_editable(SINGLE_PAGE_SOURCES[0]);
+    core.set_column_def_native(0, 0, 0, false, 150).unwrap();
+    let reopened = DocumentCore::from_bytes(&core.export_hwp_native().unwrap()).unwrap();
+    let column = first_column(&reopened);
+    assert_eq!(column.column_count, 0);
+    assert_eq!(column.spacing, 150);
+    assert!(column.widths.is_empty());
+}
+
+#[test]
+fn mixed_positioned_grid_and_body_pages_reopen_to_the_source_page_count() {
+    for (source, expected) in [
+        ("samples/hwpx/hwpx-h-02.pdf", 9),
+        ("samples/hwpx/form-002.pdf", 10),
+        ("samples/synam-001.pdf", 35),
+        ("samples/issue7688/reference/table-core-2020.pdf", 3),
+    ] {
+        let core = import_editable(source);
+        assert_eq!(core.page_count(), expected, "{source}: edited layout");
+        for saved in [
+            core.export_hwp_native().unwrap(),
+            core.export_hwpx_native().unwrap(),
+        ] {
+            let reopened = DocumentCore::from_bytes(&saved).unwrap();
+            assert_eq!(reopened.page_count(), expected, "{source}: reopened layout");
+        }
+    }
+}
+
+#[test]
+fn pdf_table_fields_do_not_become_document_columns() {
+    let core = import_editable("samples/hwpx/hwpx-h-02.pdf");
+    assert_eq!(core.page_count(), 9);
+    for section in &core.document().sections {
+        for control in section.paragraphs.iter().flat_map(|p| &p.controls) {
+            if let Control::ColumnDef(columns) = control {
+                assert!(
+                    columns.column_count <= 1,
+                    "numeric table fields are not body columns"
+                );
+            }
+        }
+    }
+    assert!(
+        core.document()
+            .sections
+            .iter()
+            .any(|s| s.paragraphs.iter().any(|p| !p.text.trim().is_empty())),
+        "ordinary prose remains editable body text"
+    );
+}
+
+#[test]
+fn pdf_known_postscript_faces_use_installed_family_names_and_weights() {
+    let core = import_editable("samples/synam-001.pdf");
+    let info = &core.document().doc_info;
+    let names = &info.font_faces[0];
+    for expected in ["맑은 고딕", "HY헤드라인M", "Wingdings", "휴먼명조"] {
+        assert!(
+            names.iter().any(|font| font.name == expected),
+            "missing {expected}"
+        );
+    }
+    for invalid in [
+        "MalgunGothic",
+        "MalgunGothicBold",
+        "H2hdrM",
+        "Wingdings-Regular",
+        "ÈÞ¸Õ¸íÁ¶",
+    ] {
+        assert!(
+            !names.iter().any(|font| font.name == invalid),
+            "unresolved {invalid}"
+        );
+    }
+    for bold in [false, true] {
+        assert!(
+            info.char_shapes.iter().any(|shape| shape.bold == bold
+                && names
+                    .get(shape.font_ids[0] as usize)
+                    .is_some_and(|font| font.name == "맑은 고딕")),
+            "missing Malgun Gothic weight {bold}"
+        );
+    }
+}

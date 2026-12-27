@@ -48,12 +48,17 @@ pub(super) fn operator_metrics(text: &str, fs: f64, dpi: f64) -> Option<(f64, f6
         "≤" | "≥" => (1024, 0.21),
         "≠" => (1024, 0.15),
         "×" => (831, 0.14),
+        // 독립 한컴 2020 Print: 점열은 양옆 0.21em, 작은 합집합/교집합은
+        // HYhwpEQ의 한 em 글리프만 전진한다. LDOTS는 한컴바탕 전진이다.
+        "⋯" => (1024, 0.21),
+        "…" => (850, 0.21),
+        "∩" | "∪" => (1024, 0.0),
         // 독립 6/9/12/18pt Print와 설치 HYhwpEQ의 UPM 1024 전진폭.
         "±" => (831, 0.14),
         "∓" => (1024, 0.14),
         // 독립 9/11/16/22pt Print: BULLET은 U+2219, CDOT은 U+22C5다.
         // 같은 논리 em 전진을 갖지만 CDOT에는 이항 자동 여백이 없다.
-        "∙" => (1024, 0.14),
+        "∙" | "∘" => (1024, 0.14),
         "⋅" => (1024, 0.0),
         // slash는 이항 연산자 여백이 없는 수학 구분자다.
         "/" => (512, 0.0),
@@ -124,7 +129,26 @@ pub(super) fn layout(text: &str, fs: f64, dpi: f64) -> Option<LayoutBox> {
             },
         });
     }
-    if matches!(text, "±" | "∓" | "∙" | "⋅") {
+    if text == "…" {
+        let (width, _) = operator_metrics(text, fs, dpi)?;
+        return Some(LayoutBox {
+            font_size: fs,
+            x: 0.0,
+            y: 0.0,
+            width,
+            height: fs * 1.35,
+            baseline: fs * 0.8,
+            kind: LayoutKind::HancomGlyphs(super::super::hancom_glyphs::GlyphRun {
+                font_family: "Haansoft Batang",
+                glyphs: text.to_owned(),
+                positions: vec![0.0],
+                shears: vec![0.0],
+                width,
+                baseline_shift: fs * 0.35,
+            }),
+        });
+    }
+    if matches!(text, "±" | "∓" | "∙" | "⋅" | "∘" | "⋯" | "∩" | "∪") {
         let (width, _) = operator_metrics(text, fs, dpi)?;
         return Some(LayoutBox {
             font_size: fs,
@@ -164,18 +188,27 @@ pub(super) fn layout(text: &str, fs: f64, dpi: f64) -> Option<LayoutBox> {
             },
         });
     }
-    if !matches!(text, "'" | "′") {
+    if !matches!(text, "'" | "′" | "″") {
         return None;
     }
+    let (glyph, width) = if text == "″" {
+        // 한컴 2024 11pt Print의 이중 prime 슬롯은 450HU다.
+        ("″", super::source_font_advance::double_prime(fs, dpi))
+    } else {
+        (
+            "′",
+            super::source_font_advance::measured(fs, dpi, 2).unwrap_or(fs * 276.0 / 1024.0),
+        )
+    };
     Some(LayoutBox {
         font_size: fs,
         x: 0.0,
         y: 0.0,
-        width: super::source_font_advance::measured(fs, dpi, 2).unwrap_or(fs * 276.0 / 1024.0),
+        width,
         height: fs,
         baseline: fs * 0.8,
         kind: LayoutKind::FontGlyph {
-            text: "′".to_string(),
+            text: glyph.to_string(),
             font_family: "Haansoft Batang, 한컴바탕, Batang, 바탕, serif",
             paint: None,
             outline: None,

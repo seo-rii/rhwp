@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 mod body_clip;
 mod page_square_order;
+mod print_gradient;
 
 #[derive(Clone, Copy)]
 struct ImagePaintFrame {
@@ -53,6 +54,7 @@ pub struct LayerBuilder {
     hancom2024_print_bitmap: bool,
     print_png_rgb555: Option<bool>,
     print_bmp_full_color: bool,
+    fill_only_hairline_picture_borders: bool,
     metafile_fonts: super::metafile_fonts::MetafileFonts,
     prior_print_solid_fill: bool,
     hangul2024_print: bool,
@@ -79,6 +81,7 @@ impl LayerBuilder {
             hancom2024_print_bitmap: false,
             print_png_rgb555: None,
             print_bmp_full_color: false,
+            fill_only_hairline_picture_borders: false,
             metafile_fonts: Default::default(),
             prior_print_solid_fill: false,
             hangul2024_print: false,
@@ -113,6 +116,11 @@ impl LayerBuilder {
 
     pub(crate) fn with_print_png_rgb555(mut self, enabled: Option<bool>) -> Self {
         self.print_png_rgb555 = enabled;
+        self
+    }
+
+    pub(crate) fn with_fill_only_hairline_picture_borders(mut self, enabled: bool) -> Self {
+        self.fill_only_hairline_picture_borders = enabled && self.profile == RenderProfile::Print;
         self
     }
 
@@ -370,6 +378,14 @@ impl LayerBuilder {
                 layer
             })
             .collect::<Vec<_>>();
+        if self.profile == RenderProfile::Print
+            && !self.hangul2024_print
+            && matches!(source.node_type, RenderNodeType::Column(_))
+        {
+            if let Some(context) = self.page_context {
+                print_gradient::insert_text_backdrops(source, context, &mut children);
+            }
+        }
         self.page_context = previous_context;
         self.shape_group_depth = previous_group_depth;
         if self.output_options.show_control_codes {
@@ -641,7 +657,11 @@ impl LayerBuilder {
                         &mut rect,
                         Some(self.layout_dpi / crate::renderer::print_picture_pen::DEVICE_DPI),
                         self.shape_group_depth > 0,
-                        image_owner.is_some_and(|owner| owner.device_alpha_bands),
+                        image_owner.is_some_and(|owner| {
+                            owner.device_alpha_bands
+                                || (self.fill_only_hairline_picture_borders
+                                    && self.shape_group_depth == 0)
+                        }),
                     );
                 }
                 let image_frame = image_owner.map(|frame| {
@@ -837,6 +857,7 @@ impl LayerBuilder {
                             self.layout_dpi,
                             self.print_png_rgb555,
                             device_frame,
+                            node.layer.as_ref().is_some_and(|layer| layer.master_page),
                         )
                     }) {
                         image_band_bounds = Some(frame);
@@ -1108,6 +1129,24 @@ impl LayerBuilder {
                                 resolved = soft_edge_payload;
                             }
                         }
+                        if let Some(transfer) = print_frame.and_then(|device| {
+                            crate::renderer::image_resolver::single_pixel_transfer_frame(
+                                &image,
+                                device,
+                                self.layout_dpi,
+                            )
+                            .or_else(|| {
+                                crate::renderer::image_resolver::window_transfer_frame(
+                                    &image,
+                                    resolved.as_ref(),
+                                    device,
+                                    self.layout_dpi,
+                                )
+                            })
+                        }) {
+                            image_fill_clip = Some(frame);
+                            frame = transfer;
+                        }
                         vec![PaintOp::image(frame, image, resolved)]
                     }
                 };
@@ -1133,6 +1172,7 @@ impl LayerBuilder {
                 node.bbox,
                 crate::paint::metafile::raw_svg(
                     raw,
+                    self.layout_dpi,
                     self.metafile_device_pixel_width,
                     self.profile == RenderProfile::Print,
                 ),

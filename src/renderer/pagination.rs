@@ -469,7 +469,7 @@ impl EndnoteParaSource {
 }
 
 /// 페이지 분할 결과: 페이지별 콘텐츠 참조
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PaginationResult {
     /// 페이지별 콘텐츠 목록
     pub pages: Vec<PageContent>,
@@ -481,6 +481,8 @@ pub struct PaginationResult {
     /// PartialParagraph 로 pre-emit 된 문단 집합 — layout 의 마지막 fragment 뒤
     /// host 렌더(`render_deferred_rowbreak_host_text_after`) 이중 렌더 억제용.
     pub pre_emitted_host_paras: std::collections::HashSet<usize>,
+    /// [#10555] 앞 쪽 host 글줄 상자가 그 쪽 안에서 닫혀 넘어온 표의 문단 오프셋을 쓴 문단.
+    pub offset_spent_hosts: std::collections::HashSet<usize>,
     /// [#2015] pre-emit 한 host 텍스트 높이(px). layout 이 vert_offset 이중계상을 보정할 때 사용.
     pub pre_emitted_host_heights: std::collections::HashMap<usize, f64>,
     /// [#7418] pre-emit 한 host 글의 내용 높이(px, 마지막 줄간격 제외).
@@ -525,6 +527,9 @@ pub struct PageContent {
     /// (Issue #6206 — 표 셀 안 `newNum` 이 carry 판정에서도 누락돼 재시작 값에 carry 가
     /// 얹혔다).
     pub page_number_restarted: bool,
+    /// 이 쪽에 걸린 홀/짝수 조정과, 구역 안 번호로 판정해 번호를 하나 건너뛰었는지.
+    /// 앞 구역의 번호를 이을 때 최종 번호로 다시 판정한다.
+    pub page_number_parity: Option<PageNumberParity>,
     /// 쪽 번호 위치 (None이면 쪽 번호 표시 안 함)
     pub page_number_pos: Option<crate::model::control::PageNumberPos>,
     /// 감추기 설정 (None이면 감추기 없음)
@@ -541,7 +546,16 @@ pub struct PageContent {
     /// 판정이 갈라지지 않도록 신호를 명시 전달한다(tac-img-02 비대칭 발동 실측).
     pub ladder_band_tables: Vec<(usize, usize)>,
 }
-crate::storage::clone_fields!(PageContent, {page_index, page_number, section_index, layout, column_contents, active_header, active_footer, page_number_restarted, page_number_pos, page_hide, footnotes, active_master_page, extra_master_pages, ladder_band_tables});
+/// 한 쪽에 걸린 홀/짝수 조정.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageNumberParity {
+    /// 요구하는 시작 쪽 홀짝.
+    pub want: crate::model::control::PageStartsOn,
+    /// 구역 안 번호로 판정해 번호를 하나 건너뛰었는지.
+    pub skipped: bool,
+}
+crate::storage::clone_copy!(PageNumberParity);
+crate::storage::clone_fields!(PageContent, {page_index, page_number, section_index, layout, column_contents, active_header, active_footer, page_number_restarted, page_number_parity, page_number_pos, page_hide, footnotes, active_master_page, extra_master_pages, ladder_band_tables});
 
 /// 바탕쪽 참조
 #[derive(Debug, Clone)]
@@ -1741,43 +1755,51 @@ pub(crate) fn find_inline_control_target_page_with_storage<S: crate::storage::St
             )?
         }?;
 
-        // 1) 현재(마지막) 페이지의 current_items 검사 — 박스 line 이 여기 있으면 None (= 현재)
-        let in_current = current_items.iter().any(|item| match item {
-            PageItem::FullParagraph { para_index } if *para_index == para_idx => true,
-            PageItem::PartialParagraph {
-                para_index,
-                start_line,
-                end_line,
-            } if *para_index == para_idx && (*start_line..*end_line).contains(&target_line) => true,
-            _ => false,
-        });
-        if in_current {
-            return None;
-        }
+        find_inline_line_target_page(pages, current_items, para_idx, target_line)
+    })
+}
 
-        // 2) 이전 페이지/단 검색
-        for (page_idx, page) in pages.iter().enumerate() {
-            for (col_idx, col) in page.column_contents.iter().enumerate() {
-                let hit = col.items.iter().any(|item| match item {
-                    PageItem::FullParagraph { para_index } if *para_index == para_idx => true,
-                    PageItem::PartialParagraph {
-                        para_index,
-                        start_line,
-                        end_line,
-                    } if *para_index == para_idx
-                        && (*start_line..*end_line).contains(&target_line) =>
-                    {
-                        true
-                    }
-                    _ => false,
-                });
-                if hit {
-                    return Some((page_idx, col_idx));
+/// 저장 줄이나 현재 조판 결과에서 확정한 줄의 쪽·단 소유자를 찾는다.
+pub(crate) fn find_inline_line_target_page(
+    pages: &[PageContent],
+    current_items: &[PageItem],
+    para_idx: usize,
+    target_line: usize,
+) -> Option<(usize, usize)> {
+    // 1) 현재(마지막) 페이지의 current_items 검사 — 박스 line 이 여기 있으면 None (= 현재)
+    let in_current = current_items.iter().any(|item| match item {
+        PageItem::FullParagraph { para_index } if *para_index == para_idx => true,
+        PageItem::PartialParagraph {
+            para_index,
+            start_line,
+            end_line,
+        } if *para_index == para_idx && (*start_line..*end_line).contains(&target_line) => true,
+        _ => false,
+    });
+    if in_current {
+        return None;
+    }
+
+    // 2) 이전 페이지/단 검색
+    for (page_idx, page) in pages.iter().enumerate() {
+        for (col_idx, col) in page.column_contents.iter().enumerate() {
+            let hit = col.items.iter().any(|item| match item {
+                PageItem::FullParagraph { para_index } if *para_index == para_idx => true,
+                PageItem::PartialParagraph {
+                    para_index,
+                    start_line,
+                    end_line,
+                } if *para_index == para_idx && (*start_line..*end_line).contains(&target_line) => {
+                    true
                 }
+                _ => false,
+            });
+            if hit {
+                return Some((page_idx, col_idx));
             }
         }
-        None
-    })
+    }
+    None
 }
 
 /// TAC 개체가 소유한 저장 줄을 **기하**로 짚는다 — 저장 `line_height` 가 개체의 흐름
@@ -2096,6 +2118,7 @@ impl PaginationResult {
                 page_index: old_page.page_index,
                 page_number: old_page.page_number,
                 page_number_restarted: old_page.page_number_restarted,
+                page_number_parity: old_page.page_number_parity,
                 section_index: old_page.section_index,
                 layout: old_page.layout.clone(),
                 column_contents: old_page

@@ -124,6 +124,7 @@ pub(crate) struct BorderEdge {
     line: BorderLine,
     underpaint_color: Option<u32>,
     horizontal_top: Option<bool>,
+    merged_bottom_span: Option<(u16, u16)>,
 }
 
 impl From<BorderLine> for BorderEdge {
@@ -132,6 +133,7 @@ impl From<BorderLine> for BorderEdge {
             line,
             underpaint_color: None,
             horizontal_top: None,
+            merged_bottom_span: None,
         }
     }
 }
@@ -154,7 +156,12 @@ enum BorderSide {
 
 /// 셀 배열 순서와 무관하게 위 셀 하단 → 아래 셀 상단의 paint 순서를 보존한다.
 /// 수직선과 굵기/종류 충돌에는 기존 우선순위를 적용한다.
-fn merge_edge_slot(slot: &mut Option<BorderEdge>, border: &BorderLine, side: BorderSide) {
+fn merge_edge_slot(
+    slot: &mut Option<BorderEdge>,
+    border: &BorderLine,
+    side: BorderSide,
+    merged_bottom_span: Option<(u16, u16)>,
+) {
     let horizontal_top = match side {
         BorderSide::Top => Some(true),
         BorderSide::Bottom => Some(false),
@@ -163,7 +170,8 @@ fn merge_edge_slot(slot: &mut Option<BorderEdge>, border: &BorderLine, side: Bor
     if border.line_type == BorderLineType::None {
         return;
     }
-    *slot = Some(match *slot {
+    let previous = *slot;
+    let mut edge = match previous {
         Some(existing) => {
             let line = merge_border(
                 &existing,
@@ -185,11 +193,12 @@ fn merge_edge_slot(slot: &mut Option<BorderEdge>, border: &BorderLine, side: Bor
                         border.color
                     }),
                     horizontal_top: Some(true),
+                    merged_bottom_span: None,
                 }
             } else if line == existing.line {
-                // 같은 색 획도 좌표 소유는 아래 셀 상단이다. 방문 순서가
-                // 달라도 같은 물리 행을 선택하며, 아래 획이 없으면 위 하단을 유지한다.
-                if horizontal_top == Some(true) {
+                // 두 획이 같을 때만 아래 셀 상단의 좌표를 우선한다.
+                // 굵기나 종류로 위 셀 하단이 이겼다면 그 행의 열 경계도 유지한다.
+                if horizontal_top == Some(true) && line == *border {
                     BorderEdge {
                         horizontal_top,
                         ..existing
@@ -208,7 +217,21 @@ fn merge_edge_slot(slot: &mut Option<BorderEdge>, border: &BorderLine, side: Bor
             horizontal_top,
             ..(*border).into()
         },
-    });
+    };
+    // The bottom edge of a merged cell is one physical stroke. Retain its
+    // span only where the chosen paint still agrees with that stroke.
+    edge.merged_bottom_span = if edge.underpaint_color.is_some() {
+        None
+    } else {
+        match side {
+            BorderSide::Bottom if edge.line == *border => merged_bottom_span,
+            BorderSide::Top => previous
+                .filter(|previous| previous.line == edge.line)
+                .and_then(|previous| previous.merged_bottom_span),
+            _ => None,
+        }
+    };
+    *slot = Some(edge);
 }
 
 #[path = "border_rendering/row_column_geometry.rs"]
@@ -638,25 +661,40 @@ pub(crate) fn collect_cell_borders(
     // 상 테두리
     if row < h_rows {
         for c in col..end_col {
-            merge_edge_slot(&mut h_edges[row][c], &borders[2], BorderSide::Top);
+            merge_edge_slot(&mut h_edges[row][c], &borders[2], BorderSide::Top, None);
         }
     }
     // 하 테두리
     if end_row < h_rows {
+        let merged_span = if end_col > col + 1 {
+            u16::try_from(col).ok().zip(u16::try_from(end_col).ok())
+        } else {
+            None
+        };
         for c in col..end_col {
-            merge_edge_slot(&mut h_edges[end_row][c], &borders[3], BorderSide::Bottom);
+            merge_edge_slot(
+                &mut h_edges[end_row][c],
+                &borders[3],
+                BorderSide::Bottom,
+                merged_span,
+            );
         }
     }
     // 좌 테두리
     if col < v_cols {
         for r in row..end_row {
-            merge_edge_slot(&mut v_edges[col][r], &borders[0], BorderSide::Left);
+            merge_edge_slot(&mut v_edges[col][r], &borders[0], BorderSide::Left, None);
         }
     }
     // 우 테두리
     if end_col < v_cols {
         for r in row..end_row {
-            merge_edge_slot(&mut v_edges[end_col][r], &borders[1], BorderSide::Right);
+            merge_edge_slot(
+                &mut v_edges[end_col][r],
+                &borders[1],
+                BorderSide::Right,
+                None,
+            );
         }
     }
 }
@@ -872,9 +910,37 @@ pub(crate) fn render_edge_borders(
         };
         let mut seg_start: Option<usize> = None;
         let mut seg_border: Option<BorderEdge> = None;
+        let mut merged_bottom_until = 0;
 
         for (ci, edge_opt) in h_row.iter().enumerate() {
-            let same_style = match (edge_opt, &seg_border) {
+            let mut edge_opt = *edge_opt;
+            if let Some(border) = &mut edge_opt {
+                if let Some((start, end)) = border.merged_bottom_span {
+                    let end = usize::from(end);
+                    if usize::from(start) == ci
+                        && end <= h_row.len()
+                        && h_row[ci..end].iter().all(|edge| {
+                            edge.is_some_and(|edge| {
+                                edge.merged_bottom_span == border.merged_bottom_span
+                                    && edge.line == border.line
+                                    && edge.underpaint_color.is_none()
+                            })
+                        })
+                        && h_row[ci..end]
+                            .iter()
+                            .any(|edge| edge.is_some_and(|edge| edge.horizontal_top == Some(false)))
+                    {
+                        // Equal lower edges can own individual logical slots, but
+                        // cannot cut a surviving merged-cell bottom stroke at
+                        // the unrelated virtual column coordinates of its row.
+                        merged_bottom_until = end;
+                    }
+                }
+                if ci < merged_bottom_until {
+                    border.horizontal_top = Some(false);
+                }
+            }
+            let same_style = match (&edge_opt, &seg_border) {
                 (Some(e), Some(s)) => {
                     e.line_type == s.line_type
                         && e.width == s.width
@@ -897,7 +963,7 @@ pub(crate) fn render_edge_borders(
                         nodes.extend(create_edge_border_line_nodes(tree, &sb, x1, y, x2, y));
                     }
                     seg_start = Some(ci);
-                    seg_border = Some(*border);
+                    seg_border = Some(border);
                 }
             } else {
                 if let (Some(start), Some(ref sb)) = (seg_start, seg_border) {

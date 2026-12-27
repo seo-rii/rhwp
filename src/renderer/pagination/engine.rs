@@ -1330,6 +1330,7 @@ impl Paginator {
             wrap_around_paras: all_wrap_around_paras,
             hidden_empty_paras,
             pre_emitted_host_paras: std::collections::HashSet::new(),
+            offset_spent_hosts: std::collections::HashSet::new(),
             pre_emitted_host_heights: std::collections::HashMap::new(),
             pre_emitted_host_content_heights: std::collections::HashMap::new(),
             endnotes: Vec::new(),
@@ -2134,14 +2135,30 @@ impl Paginator {
                         st.current_height += pic_h + margin_top + margin_bottom;
                     }
                 }
-                Control::Equation(_) => {
-                    storage.push(
-                        &mut st.current_items,
-                        PageItem::Shape {
-                            para_index: para_idx,
-                            control_index: ctrl_idx,
-                        },
-                    )?;
+                Control::Equation(eq) => {
+                    let routed = if eq.common.treat_as_char {
+                        super::find_inline_control_target_page_with_storage(
+                            &st.pages,
+                            &st.current_items,
+                            para_idx,
+                            ctrl_idx,
+                            para,
+                            storage,
+                        )?
+                    } else {
+                        None
+                    };
+                    let item = PageItem::Shape {
+                        para_index: para_idx,
+                        control_index: ctrl_idx,
+                    };
+                    if let Some(column) = routed.and_then(|(page_idx, col_idx)| {
+                        st.pages.get_mut(page_idx)?.column_contents.get_mut(col_idx)
+                    }) {
+                        storage.push(&mut column.items, item)?;
+                    } else {
+                        storage.push(&mut st.current_items, item)?;
+                    }
                 }
                 Control::Footnote(fn_ctrl) => {
                     if let Some(page) = st.pages.last_mut() {
@@ -3216,6 +3233,7 @@ impl Paginator {
             let page_num_u32 = assigner.assign_with_storage(page, storage)?;
             page.page_number = page_num_u32;
             page.page_number_restarted = assigner.last_restarted();
+            page.page_number_parity = assigner.last_parity();
 
             let (active_header, active_footer) =
                 active_hf.active_with_storage(page_num_u32, storage)?;
