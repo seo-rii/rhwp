@@ -19,13 +19,11 @@ import {
   type TableInsertRowColumnMode,
 } from '@/ui/table-row-column-dialog';
 import { t } from '../../i18n/index.ts';
-import { isSameNestedTablePath } from '@/engine/table-bbox-cache';
 import { clampedCellAfterDelete } from '@/engine/table-cell-clamp';
 import { positionInParentCell, withCellPathTarget } from '@/engine/cell-block-format';
 import { isSameNestedTablePath } from '@/engine/table-bbox-cache';
 import type { WasmBridge } from '@/core/wasm-bridge';
-import type { CellInfo, CellPathEntry, DocumentPosition, TableGridEdit } from '@/core/types';
-import type { CellBlockSelectionState } from '@/engine/cursor';
+import type { CellInfo, CellPathEntry, DocumentPosition } from '@/core/types';
 
 const inTable = (ctx: EditorContext) => ctx.inTable;
 const inTableOrCellSelection = (ctx: EditorContext) => ctx.inTable || ctx.inCellSelectionMode;
@@ -37,7 +35,6 @@ type TableCellCommandContext = {
   ih: NonNullable<ReturnType<CommandServices['getInputHandler']>>;
   pos: DocumentPosition;
   cellInfo: CellInfo;
-  block: CellBlockSelectionState | null;
 };
 
 function safeTableOp(fn: () => void, label: string): boolean {
@@ -247,6 +244,21 @@ function currentTableCellContext(services: CommandServices): TableCellCommandCon
   return { ih, pos, cellInfo };
 }
 
+// 대화상자를 열어 둔 동안 바뀐 문서나 다른 표에 이전 명령을 적용하지 않는다.
+function gridDialogTarget(services: CommandServices, ih: TableCellCommandContext['ih']): () => boolean {
+  const generation = services.wasm.documentGeneration;
+  const address = () => {
+    const pos = ih.getCursorPosition();
+    return JSON.stringify([
+      pos.sectionIndex, pos.parentParaIndex, pos.controlIndex, pos.cellIndex, pos.cellParaIndex,
+      pos.cellPath, ih.getSelectedCellRange(), hasNonRectangularCellSelection(ih),
+    ]);
+  };
+  const opened = address();
+  return () => generation === services.wasm.documentGeneration && ih === services.getInputHandler()
+    && opened === address();
+}
+
 function restoreEditorFocus(ih: TableCellCommandContext['ih']): void {
   const textarea = (ih as unknown as { textarea?: HTMLTextAreaElement }).textarea;
   textarea?.focus();
@@ -288,6 +300,7 @@ function applyTableInsertRowColumn(
       return pos;
     },
   }), '줄/칸 추가');
+  restoreEditorFocus(ih);
 }
 
 
@@ -631,9 +644,10 @@ export const tableCommands: CommandDef[] = [
     shortcutLabel: 'S',
     canExecute: inTable,
     execute(services) {
-      const ctx = currentTableCellContext(services);
-      if (!ctx) return;
-      const { ih, pos, cellInfo } = ctx;
+      const ih = services.getInputHandler();
+      if (!ih) return;
+      const pos = ih.getCursorPosition();
+      if (pos.parentParaIndex === undefined || pos.controlIndex === undefined || pos.cellIndex === undefined) return;
       const hasTarget = gridDialogTarget(services, ih);
 
       // F5 셀 선택 모드: 범위 선택 여부 확인
@@ -654,14 +668,6 @@ export const tableCommands: CommandDef[] = [
       dialog.onApply = (nRows, mCols, equalHeight, mergeFirst) => {
         const ih2 = services.getInputHandler();
         if (!ih2 || !hasTarget()) return;
-        if ((pos.cellPath?.length ?? 0) > 1) {
-          const target = isMultiCell ? range : {
-            startRow: cellInfo.row, startCol: cellInfo.col, endRow: cellInfo.row, endCol: cellInfo.col,
-          };
-          editNestedTableGrid(ctx, { kind: 'split', ...target, rows: nRows, columns: mCols, equalRowHeight: equalHeight, mergeFirst }, 'splitTableCell');
-          restoreEditorFocus(ih);
-          return;
-        }
         safeTableOp(() => ih2.executeOperation({
           kind: 'snapshot',
           operationType: 'splitTableCell',
