@@ -80,6 +80,7 @@ pub fn form_edit_selection(
                 section: section as u32,
                 paragraph: paragraph as u32,
                 scalar_offset: 0,
+                inline_affinity: 0,
                 cell_path: Vec::new(),
             };
             if let Some(selection) = first_caret(own, &mut position, &mut remaining, &caret) {

@@ -196,6 +196,7 @@ impl NativeEditor {
                     Some(placement),
                     (None, None),
                     None,
+                    None,
                 )?,
                 source,
             ));

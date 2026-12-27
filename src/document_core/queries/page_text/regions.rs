@@ -798,6 +798,7 @@ impl<'a> Regions<'a> {
             section: steps[0],
             paragraph: steps[1],
             scalar_offset: 0,
+            inline_affinity: 0,
             cell_path: steps[2..]
                 .chunks_exact(3)
                 .map(|step| NativeCellPathEntry {
@@ -1740,6 +1741,7 @@ fn address(section: usize, paragraph: usize, path: &[CellPathEntry]) -> Option<N
         section: u32::try_from(section).ok()?,
         paragraph: u32::try_from(paragraph).ok()?,
         scalar_offset: 0,
+        inline_affinity: 0,
         cell_path: path
             .iter()
             .map(|step| {
