@@ -154,10 +154,13 @@ internal sealed partial class NativeWorkerDispatcher
     {
         if (result.TryGetProperty("saveCleanup", out JsonElement cleanup))
         {
+            // This prepare reached Native and replaced any earlier token.
+            preparedCheckpoint = null;
             RequireSuccess(cleanup);
             GetCompleted(Poll(handle, cleanup.GetProperty("requestId").GetUInt64(), CancellationToken.None));
         }
         GetCompleted(result);
+        preparedCheckpoint = null;
 
         ulong? token = null;
         try

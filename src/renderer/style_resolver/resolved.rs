@@ -10,6 +10,8 @@ pub struct ResolvedCharStyle {
     pub font_family: String,
     /// 7개 언어 카테고리별 글꼴 이름
     pub font_families: Vec<String>,
+    /// 한글 슬롯 원본 FACE_NAME에 명시된 한컴바탕 TrueType 대체 프로그램.
+    pub(crate) hangul_declares_batang_substitute: bool,
     /// [#7092] 언어별로 메트릭 표를 **그 글꼴 자신의 폭**으로 믿을 수 있는지
     /// (`font_families` 와 같은 순서).
     ///
@@ -25,10 +27,15 @@ pub struct ResolvedCharStyle {
     pub font_families_hft_hangul: Vec<bool>,
     /// 대체 여부와 무관하게 보존하는 원본 프로그램 종류다.
     pub font_families_source_hft: Vec<bool>,
+    /// 원본 언어 슬롯에 선언한 HFT 프로그램의 기호 글리프 묶음이다(#8315).
+    pub(crate) font_families_hft_symbol_program:
+        Vec<crate::renderer::symbol_slot_supply::HftSymbolProgram>,
     /// 원본 FACE_NAME이 각 언어에 선언한 HFT 대체 글꼴이다.
     pub(crate) font_families_source_hft_substitute: Vec<bool>,
     /// 유형 미상과 구별한 원본 언어 슬롯의 명시적 TTF 선언이다.
     pub font_families_source_ttf: Vec<bool>,
+    /// Heavy display face replaced by a different program in this session.
+    pub(crate) fallback_heavy_faces: [bool; LANG_COUNT],
     /// 실제 원본 주 이름으로 선택한 프로그램. 대체 후보의 신원과 구분한다.
     pub font_families_primary_program:
         Vec<Option<crate::renderer::font_environment::FontProgramIdentity>>,
@@ -42,6 +49,12 @@ pub struct ResolvedCharStyle {
     pub font_families_preserve_glyph_ink: Vec<bool>,
     /// 언어 슬롯별 명시적인 자연 전진 선택. paint의 윤곽 보존과 구분한다.
     pub font_families_natural_program_metrics: Vec<bool>,
+    /// 한글 슬롯에 명시적으로 선택한 실제 TrueType 프로그램의 전진을 요청한다.
+    pub(crate) selected_natural_hangul_truetype: bool,
+    /// 구형 HWP5의 저장 줄을 검증할 수 있는 원본 한글 슬롯.
+    pub(crate) legacy_bold_candidate: bool,
+    /// 저장 줄 재현용 스타일 사본에서만 굵기 전진을 사용한다.
+    pub(crate) replay_hangul_bold: bool,
     /// 검증된 대체 잉크를 쓰면서도 원본 숫자의 반각 전진을 유지한다.
     pub latin_decimal_halfwidth: bool,
     /// 언어 슬롯이 대체되지 않은 원본 HFT 기호 전각 폭을 갖는지.
@@ -144,6 +157,9 @@ pub struct ResolvedCharStyle {
     pub kerning: bool,
     /// 음영 색 (형광펜, 0xFFFFFF = 없음)
     pub shade_color: ColorRef,
+    /// [#10093] 저장된 기준 크기가 스펙 범위(0~4096pt) 밖이다. 조판은 크기 0 으로 다루고,
+    /// 이 글자가 놓인 줄은 그리지 않는다([`crate::model::style::CharShape::layout_base_size`]).
+    pub size_out_of_range: bool,
 }
 
 impl Default for ResolvedCharStyle {
@@ -151,12 +167,15 @@ impl Default for ResolvedCharStyle {
         Self {
             font_family: String::new(),
             font_families: Vec::new(),
+            hangul_declares_batang_substitute: false,
             font_families_metric_trusted: Vec::new(),
             font_families_glyph_fallback_advance_explicit: Vec::new(),
             font_families_hft_hangul: Vec::new(),
             font_families_source_hft: Vec::new(),
+            font_families_hft_symbol_program: Vec::new(),
             font_families_source_hft_substitute: Vec::new(),
             font_families_source_ttf: Vec::new(),
+            fallback_heavy_faces: [false; LANG_COUNT],
             font_families_primary_program: Vec::new(),
             font_families_verified_hft_bold_tracking: Vec::new(),
             font_families_hft_print_frame: Vec::new(),
@@ -164,6 +183,9 @@ impl Default for ResolvedCharStyle {
             font_families_source_dc_frame: [false; LANG_COUNT],
             font_families_preserve_glyph_ink: Vec::new(),
             font_families_natural_program_metrics: Vec::new(),
+            selected_natural_hangul_truetype: false,
+            legacy_bold_candidate: false,
+            replay_hangul_bold: false,
             latin_decimal_halfwidth: false,
             font_families_hft_fullwidth_dot: Vec::new(),
             ascii_punct_latin_slot: false,
@@ -201,6 +223,7 @@ impl Default for ResolvedCharStyle {
             strike_shape: 0,
             kerning: false,
             shade_color: 0x00FFFFFF,
+            size_out_of_range: false,
         }
     }
 }
@@ -454,6 +477,8 @@ pub struct ResolvedParaStyle {
     pub spacing_after: f64,
     /// 문단 머리 모양 종류
     pub head_type: HeadType,
+    /// Per-paragraph checkable bullet state; the definition supplies the glyph.
+    pub checked_bullet: bool,
     /// 문단 수준 (0~6)
     pub para_level: u8,
     /// 번호/글머리표 ID 참조
@@ -495,6 +520,9 @@ pub struct ResolvedParaStyle {
     /// 문단 "한 줄로 입력"(HWPX `lineWrap="SQUEEZE"`, ParaShape attr2 bits 0..1 == 1).
     /// 글이 폭을 넘어도 줄을 나누지 않고 한 줄에 둔다.
     pub line_wrap_squeeze: bool,
+    /// 문단 모양 속성 2의 한글과 영문·숫자 사이 자동 간격.
+    pub auto_space_kr_en: bool,
+    pub auto_space_kr_num: bool,
 }
 
 impl Default for ResolvedParaStyle {
@@ -510,6 +538,7 @@ impl Default for ResolvedParaStyle {
             spacing_before: 0.0,
             spacing_after: 0.0,
             head_type: HeadType::None,
+            checked_bullet: false,
             para_level: 0,
             numbering_id: 0,
             border_fill_id: 0,
@@ -528,6 +557,8 @@ impl Default for ResolvedParaStyle {
             keep_lines: false,
             page_break_before: false,
             line_wrap_squeeze: false,
+            auto_space_kr_en: false,
+            auto_space_kr_num: false,
         }
     }
 }
@@ -612,6 +643,8 @@ pub struct ResolvedStyleSet {
     /// 문서의 호환 대상이 MS 워드인가(HWP5 `HWPTAG_COMPATIBLE_DOCUMENT` 값 2, HWPX
     /// `targetProgram="MS_WORD"`). 한/글 문서와 다른 흐름 규칙을 고른다.
     pub(crate) word_compat_target: bool,
+    /// MS 워드 호환 문서의 칸 높이에 저장된 마지막 줄의 줄 간격(부호 그대로)을 포함하는가.
+    pub(crate) word_cell_trailing_spacing: bool,
     pub(crate) word_spacing: super::word_compat::WordSpacing,
     /// 검증된 원본 프로그램의 줄 소유와 저장 fallback 재현 계약을 구분한다.
     /// 명시적 HWPX TTF의 동적 줄 정책도 전체 글리프·프레임 검증 뒤에만 소비한다.
@@ -619,6 +652,16 @@ pub struct ResolvedStyleSet {
         std::sync::Arc<std::collections::HashMap<(u32, usize), SourceProgramRowOwner>>,
     /// 측정과 paint에 함께 전파하는 세션의 첨자 계약이다.
     pub script_metrics: crate::renderer::script_metrics::ScriptMetricsContract,
+    /// 글꼴 전진의 출력 호환 세대.
+    pub(crate) hangul2024_layout: bool,
+    pub(crate) modern_hft_triangle_advance: bool,
+    /// 구형 HWP5 저장본에서 원본 기호 슬롯의 한양신명조 점은 반각을 점유한다.
+    pub(crate) legacy_hft_symbol_point: bool,
+    pub(crate) preserve_hwp2007_hft_round_marker: bool,
+    /// 마지막 저장 제품이 한/글 2024(13.x) 보다 앞선다고 문서 메타데이터가 밝힌다.
+    /// 그 저장 줄은 한/글 2024 가 다른 프로그램으로 공급하는 글리프의 옛 전진으로 나뉘었다.
+    /// 저장 버전을 읽을 수 없으면 `false` 다.
+    pub(crate) stored_rows_before_hancom_2024: bool,
     pub(crate) native_pua_fonts: std::sync::Arc<crate::renderer::native_pua_fonts::NativePuaFonts>,
     /// 표시용 대체는 같은 family의 다른 원본 슬롯이 등록한 폭도 소비하지 않는다.
     /// 공급 요청과 실제 측정이 같은 스타일·언어별 소유 판정을 읽는다.
@@ -728,6 +771,7 @@ impl ResolvedStyleSet {
             .get(char_style_id as usize)
             .is_some_and(|style| {
                 style.source_ttf_for_lang(lang)
+                    || (lang == 0 && style.selected_natural_hangul_truetype)
                     || ((!self.inferred_ttf_requires_selection
                         || style
                             .font_families_natural_program_metrics
@@ -825,12 +869,12 @@ impl Drop for SectionTabScope {
     }
 }
 
-crate::storage::clone_fields!(ResolvedCharStyle, {text_paint, font_family, font_families, font_families_metric_trusted, font_families_glyph_fallback_advance_explicit, font_families_hft_hangul, font_families_source_hft, font_families_source_hft_substitute, font_families_source_ttf, font_families_primary_program, font_families_verified_hft_bold_tracking, font_families_hft_print_frame, font_families_print_text_device_frame, font_families_source_dc_frame, font_families_preserve_glyph_ink, font_families_natural_program_metrics, latin_decimal_halfwidth, font_families_hft_fullwidth_dot, ascii_punct_latin_slot, explicit_latin_slot, font_families_metric_face, font_families_original_glyph_metric_face, font_space_em, font_size, font_sizes, font_positions, bold, italic, text_color, underline, underline_color, strike_color, strikethrough, letter_spacing, letter_spacings, ratio, ratios, border_fill_id, outline_type, shadow_type, shadow_color, shadow_offset_x, shadow_offset_y, emboss, engrave, superscript, subscript, emphasis_dot, underline_shape, strike_shape, kerning, shade_color});
+crate::storage::clone_fields!(ResolvedCharStyle, {text_paint, font_family, font_families, hangul_declares_batang_substitute, font_families_metric_trusted, font_families_glyph_fallback_advance_explicit, font_families_hft_hangul, font_families_source_hft, font_families_hft_symbol_program, font_families_source_hft_substitute, font_families_source_ttf, fallback_heavy_faces, font_families_primary_program, font_families_verified_hft_bold_tracking, font_families_hft_print_frame, font_families_print_text_device_frame, font_families_source_dc_frame, font_families_preserve_glyph_ink, font_families_natural_program_metrics, selected_natural_hangul_truetype, legacy_bold_candidate, replay_hangul_bold, latin_decimal_halfwidth, font_families_hft_fullwidth_dot, ascii_punct_latin_slot, explicit_latin_slot, font_families_metric_face, font_families_original_glyph_metric_face, font_space_em, font_size, font_sizes, font_positions, bold, italic, text_color, underline, underline_color, strike_color, strikethrough, letter_spacing, letter_spacings, ratio, ratios, border_fill_id, outline_type, shadow_type, shadow_color, shadow_offset_x, shadow_offset_y, emboss, engrave, superscript, subscript, emphasis_dot, underline_shape, strike_shape, kerning, shade_color, size_out_of_range});
 
-crate::storage::clone_fields!(ResolvedParaStyle, {alignment, vertical_alignment, line_spacing, line_spacing_type, margin_left, margin_right, indent, spacing_before, spacing_after, head_type, para_level, numbering_id, border_fill_id, border_spacing, border_connect, border_ignore_margin, default_tab_width, tab_stops, auto_tab_left, auto_tab_right, condense_min_space, english_break_unit, korean_break_unit, widow_orphan, keep_with_next, keep_lines, page_break_before, line_wrap_squeeze});
+crate::storage::clone_fields!(ResolvedParaStyle, {alignment, vertical_alignment, line_spacing, line_spacing_type, margin_left, margin_right, indent, spacing_before, spacing_after, head_type, para_level, numbering_id, checked_bullet, border_fill_id, border_spacing, border_connect, border_ignore_margin, default_tab_width, tab_stops, auto_tab_left, auto_tab_right, condense_min_space, english_break_unit, korean_break_unit, widow_orphan, keep_with_next, keep_lines, page_break_before, line_wrap_squeeze, auto_space_kr_en, auto_space_kr_num});
 
 crate::storage::clone_fields!(ResolvedBorderStyle, {borders, fill_color, pattern, gradient, image_fill, diagonal_attr, break_cell_separate_line, diagonal, center_line});
 
-crate::storage::clone_fields!(ResolvedStyleSet, {composed_run_widths, section_tab_width_bits, script_metrics, source_hwp3_native, legacy_body_symbols, word_compat_target, word_spacing, source_program_projection_slots, native_pua_fonts, display_only_otf_slots, inferred_ttf_requires_selection, unsubstituted_font_slots, char_overlap_size_bounds, source_char_shapes, resolved_dpi, isolated_jamo_font, page_number_char_style_id, page_number_font_is_hft, supplemental_metrics, style_char_shapes, char_styles, para_styles, border_styles, numberings, bullets, hwp3_variant, hft_ascii_halfwidth, kerning_measurement_context, horizontal_shaping_context, word_line_factors});
+crate::storage::clone_fields!(ResolvedStyleSet, {word_cell_trailing_spacing, section_tab_width_bits, script_metrics, hangul2024_layout, modern_hft_triangle_advance, stored_rows_before_hancom_2024, legacy_hft_symbol_point, preserve_hwp2007_hft_round_marker, source_hwp3_native, legacy_body_symbols, word_compat_target, word_spacing, source_program_projection_slots, native_pua_fonts, display_only_otf_slots, inferred_ttf_requires_selection, unsubstituted_font_slots, char_overlap_size_bounds, source_char_shapes, resolved_dpi, isolated_jamo_font, page_number_char_style_id, page_number_font_is_hft, supplemental_metrics, style_char_shapes, char_styles, para_styles, border_styles, numberings, bullets, hwp3_variant, hft_ascii_halfwidth, kerning_measurement_context, horizontal_shaping_context, word_line_factors});
 
 crate::storage::clone_fields!(ResolvedImageFill, {bin_data_id, fill_mode, brightness, contrast, effect});
