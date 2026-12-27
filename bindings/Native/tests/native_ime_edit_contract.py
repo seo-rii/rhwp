@@ -150,4 +150,7 @@ def main(library):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", required=True)
-    main(parser.parse_args().library)
+    library = parser.parse_args().library
+    main(library)
+    check_structured_input(library, False)
+    check_structured_input(library, True)
