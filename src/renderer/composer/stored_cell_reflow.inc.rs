@@ -109,7 +109,17 @@ pub(crate) fn recompose_stored_lines_in_frame_with_known_square_band_with_storag
         // 여기서 사양하면 45자 합성 줄바꿈이 그대로 남아 감폭된 상자 폭을 넘는다
         // (아이콘 옆 설명 한 줄이 열 밖까지 이어지는 형상). 저장 행이 있는 문단의
         // 소유권 계약은 종전대로 본문 게이트만 통과한다.
-        let has_kopub_face = hwpx_stored_layout
+        // 글꼴 이름 검색은 문단의 글자 모양마다 글꼴 이름 문자열을 훑는다. 값싼 조건을
+        // 먼저 보아 글자처럼 취급 그림이 없는 문단에서는 검색하지 않는다.
+        let justified_kopub_picture = hwpx_stored_layout
+            && para.controls.iter().any(|control| {
+                matches!(control, crate::model::control::Control::Picture(picture)
+                if picture.common.treat_as_char)
+            })
+            && styles
+                .para_styles
+                .get(para.para_shape_id as usize)
+                .is_some_and(|style| style.alignment == crate::model::style::Alignment::Justify)
             && para.char_shapes.iter().any(|reference| {
                 styles
                     .char_styles
@@ -122,17 +132,6 @@ pub(crate) fn recompose_stored_lines_in_frame_with_known_square_band_with_storag
                                 || face.to_lowercase().contains("kopub batang")
                         })
                     })
-            });
-        let justified_kopub = hwpx_stored_layout
-            && has_kopub_face
-            && styles
-                .para_styles
-                .get(para.para_shape_id as usize)
-                .is_some_and(|style| style.alignment == crate::model::style::Alignment::Justify);
-        let justified_kopub_picture = justified_kopub
-            && para.controls.iter().any(|control| {
-                matches!(control, crate::model::control::Control::Picture(picture)
-                if picture.common.treat_as_char)
             });
         let single_tac_table_with_text = para.text.chars().any(|c| !c.is_whitespace())
         && para
@@ -201,7 +200,10 @@ pub(crate) fn recompose_stored_lines_in_frame_with_known_square_band_with_storag
         // 명시적 물리 경계·외부 어울림·원문 축은 can_rejoin/project 경로에서
         // 보존하며, 저장 세대나 셀의 일반 miss 정책만으로 이 계약을 끄지 않는다.
         let refreshes_marker_metrics =
-            stored_word_tail::projects_current_marker_geometry(para, &paragraph_box, styles);
+            stored_word_tail::projects_current_marker_geometry(para, &paragraph_box, styles)
+                // [#8480] 본문 정규화와 같은 고정 글머리표 칸은 이미 저장 줄이
+                // 소유한다. 마커의 존재만으로 마지막 어절을 앞 줄에 합치지 않는다.
+                && !stored_word_tail::stored_fixed_bullet_keeps_rows(para, &paragraph_box, styles, dpi);
         let rejoinable_word_tail = !stored_geometry_policy.preserve_hwp3_origins
             && (regenerated_spaces_change_metrics || refreshes_marker_metrics)
             && stored_word_tail::can_rejoin_stored_word_tail_with_storage(
@@ -225,6 +227,7 @@ pub(crate) fn recompose_stored_lines_in_frame_with_known_square_band_with_storag
                 inner_width_px,
                 styles,
                 &frame,
+                hwpx_stored_layout,
                 storage,
             )?
             || line_breaking::remeasured_equation_start_row(para).is_some()
@@ -431,6 +434,12 @@ pub(crate) fn fresh_rows_absorb_stored_tail_with_storage<S: crate::storage::Stor
     storage: &S,
 ) -> Result<bool, S::Error> {
     Ok({
+        // 구형 저장본의 어절 흡수 판정도 현재 칸과 같은 고정 글머리표의
+        // 줄 소속을 보존한다. 폭이나 마커 높이가 바뀐 경우에는 다시 측정한다.
+        let box_ = crate::renderer::layout_frame::ParagraphBox::content(frame.horizontal.clone());
+        if stored_word_tail::stored_fixed_bullet_keeps_rows(para, &box_, styles, dpi) {
+            return Ok(false);
+        }
         let mut trial = crate::storage::try_clone(frame, storage)?;
         matches!(
             line_breaking::resolve_stored_line_segs_in_frame_with_storage(
@@ -803,6 +812,63 @@ pub(crate) fn recompose_cell_lines_in_frame_with_storage<S: crate::storage::Stor
         }
 
         let inner_width_px = cell_box.width_px(dpi);
+        // 양식은 가시 글자와 별개로 실제 인라인 폭을 소비한다. 라벨 폭을
+        // 다시 채워 저장 줄의 수용 범위를 벗어나면 현재 프레임이 줄의
+        // 소유권을 결정한다. 같은 줄 수에서 저장 경계가 늦은 경우에는
+        // 줄의 높이와 원점은 유지하고 실제 문자 분할만 보정한다.
+        if has_authoritative_line_segs
+            && !cell_box.line_wrap_squeeze()
+            && line_breaking::supports_inline_form_frame_controls(para)
+            && para.line_segs.len() <= 2
+            && !stored_row_fragments::crosses_physical_frame(para)
+        {
+            let mut fresh = storage.clone_paragraph(para)?;
+            fresh.replace_line_segs(Vec::new());
+            if let Some(mut rebuilt) = recompose_stored_lines_in_frame_with_storage(
+                composed,
+                &fresh,
+                cell_box.clone(),
+                inner_width_px,
+                styles,
+                dpi,
+                stored_geometry_policy,
+                line_breaking::StoredRowMissPolicy::Reflow,
+                &[],
+                storage,
+            )? {
+                if para.controls.len() > 1 && rebuilt.lines.len() > composed.lines.len() {
+                    *composed = rebuilt;
+                    return Ok(());
+                }
+                if rebuilt.lines.len() == composed.lines.len()
+                    && rebuilt.lines.len() == 2
+                    && rebuilt.lines[1].char_start < composed.lines[1].char_start
+                    && rebuilt.frame_geometry.is_some()
+                {
+                    if let Some(frame) = rebuilt.frame_geometry.as_mut().and_then(std::sync::Arc::get_mut) {
+                        for ((line, projected), stored) in rebuilt.lines.iter_mut()
+                            .zip(&mut frame.line_segs)
+                            .zip(&para.line_segs)
+                        {
+                            line.line_height = stored.line_height;
+                            line.baseline_distance = stored.baseline_distance;
+                            line.segment_width = stored.segment_width;
+                            line.column_start = stored.column_start;
+                            line.line_spacing = stored.line_spacing;
+                            projected.vertical_pos = stored.vertical_pos;
+                            projected.line_height = stored.line_height;
+                            projected.text_height = stored.text_height;
+                            projected.baseline_distance = stored.baseline_distance;
+                            projected.segment_width = stored.segment_width;
+                            projected.column_start = stored.column_start;
+                            projected.line_spacing = stored.line_spacing;
+                        }
+                        *composed = rebuilt;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let rebuilt = if has_authoritative_line_segs {
             // OWPML 셀은 현재 속성의 내용 프레임으로 저장 키의 불일치를 해소한다.
             // 원 HWP5의 clean miss는 아직 이 프레임이 소유하지 않는 저장 기하다.
@@ -934,7 +1000,54 @@ pub(crate) fn missing_lineseg_indented_cell_has_uniform_metrics_with_tracking(
 /// | 1440 초과 | 83,127 | 0.8% |
 ///
 /// 근거·재현: `mydocs/report/2026-08-28-cell-min-line-width.md`
-const HANGUL_MIN_CELL_LINE_WIDTH_HWPUNIT: f64 = 1440.0;
+pub(crate) const HANGUL_MIN_CELL_LINE_WIDTH_HWPUNIT: i32 = 1440;
+
+/// 문단 여백으로 하한보다 좁아진 칸에서 원본이 기록한 줄 상자다.
+///
+/// #9709 원본 31쪽의 7pt 숫자·라벨 칸은 안쪽 폭이 약 1740HU이고
+/// 문단 왼쪽 여백은 1500HU다. 한/글은 안쪽 왼끝부터 1440HU로 줄을
+/// 저장하고 그 상자에 가운데 정렬한다. 여백을 다시 적용하면 700도
+/// 세 줄로 잘린다. 편집된 줄은 제외한다. #8123의 HWP3 원본은 첫 줄
+/// 들여쓰기를 기록한 경우에도 이 상자를 사용한다.
+pub(crate) fn stored_minimum_cell_row_width(
+    policy: crate::model::provenance::StoredGeometryPolicy,
+    paragraph: &Paragraph,
+    content_width: f64,
+    style: Option<&crate::renderer::style_resolver::ResolvedParaStyle>,
+    dpi: f64,
+) -> Option<i32> {
+    let style = style?;
+    let minimum = HANGUL_MIN_CELL_LINE_WIDTH_HWPUNIT;
+    // 문서 #1293: HWP5에서 내보낸 HWPX도 같은 저장 행의 시작점과 폭을 가진다.
+    let narrowed_by_margin = (policy.hwp5_stored_rows || policy.hwp3_native)
+        && style.margin_left > 0.0
+        && crate::renderer::px_to_hwpunit(content_width, dpi) >= minimum
+        && ParagraphBox::content_for_style(content_width, Some(style), dpi).width_hwp() < minimum;
+    // HWPX의 좁은 칸에서는 안 여백을 뺀 폭을 이미 최소 폭까지 넓혔다.
+    // 여러 줄 모두 그 폭으로 저장됐으면 음수 오른쪽 여백으로 다시 넓히지 않는다.
+    // 여유가 있는 칸은 음수 여백을 포함한 문단 폭을 그대로 쓴다.
+    let floored_before_margin = policy.hwpx_cell_geometry
+        && style.margin_left == 0.0
+        && style.margin_right < 0.0
+        && style.indent == 0.0
+        && !paragraph.cell_format_vpos_dirty
+        && paragraph.line_segs.len() > 1
+        && crate::renderer::px_to_hwpunit(content_width, dpi) == minimum;
+    ((narrowed_by_margin || floored_before_margin)
+        && !policy.requires_realign
+        && (style.indent == 0.0 || (policy.hwp3_native && style.indent > 0.0))
+        && matches!(style.head_type, crate::model::style::HeadType::None)
+        && paragraph.controls.is_empty()
+        && !paragraph.stored_text_partition_is_dirty()
+        && !paragraph.line_segs.is_empty()
+        && paragraph.line_segs.iter().all(|line| {
+            line.column_start == 0
+                && line.segment_width == minimum
+                && line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                && (policy.hwp3_native || line.tag & LineSeg::TAG_INDENTATION == 0)
+        }))
+    .then_some(minimum)
+}
 
 /// 남는 폭이 하한선보다 좁으면 **오른쪽** 안 여백을 깎아 하한선을 확보한다.
 ///
@@ -950,7 +1063,7 @@ pub(crate) fn floored_cell_line_width_padding(
     cell_w: f64,
     dpi: f64,
 ) -> (f64, f64) {
-    let min_width = HANGUL_MIN_CELL_LINE_WIDTH_HWPUNIT / 7200.0 * dpi;
+    let min_width = crate::renderer::hwpunit_to_px(HANGUL_MIN_CELL_LINE_WIDTH_HWPUNIT, dpi);
     let available = cell_w - pad_left - pad_right;
 
     // 폭이 없는 셀(선언 없음 → 0)에는 적용하지 않는다. 하한선은 실제 셀에 대한 규칙이고,

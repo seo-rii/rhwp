@@ -1,27 +1,31 @@
-//! HYhwpEQ에 없는 미분 기호의 독립 Print 대체 face를 소비한다.
+//! HYhwpEQ에 없는 수학 기호의 독립 Print 대체 face를 소비한다.
 //! 원본 11월 Print의 Haansoft Batang subset과 설치 HBATANG.TTF는
 //! U+2032의 hmtx 전진폭 276, UPM 1024가 같다. 글꼴 바이트·윤곽은 포함하지 않는다.
 
 use super::{LayoutBox, LayoutKind};
 
 /// 현대 한컴 수학 명령의 표시 기호를 실제 대체 face와 함께 전달한다.
-/// literal △와 Delta 변수는 이 명령 경로에 투영하지 않는다.
+/// 원문 기호와 LEFT·RIGHT 구분자를 바꾸지 않고 표시 글리프만 선택한다.
 pub(super) fn layout_command(text: &str, fs: f64, dpi: f64) -> Option<LayoutBox> {
-    if text != "△" {
-        return None;
-    }
+    let display = match text {
+        "△" => "∆",
+        // Vert·VERT는 AST에서 이중 세로선이다. 한컴 2020·2024 Print는
+        // U+2225를 사용하지만, 관계 기호의 양옆 여백은 붙이지 않는다.
+        "‖" => "∥",
+        _ => return None,
+    };
     let em = super::source_roman_advance::em_advance(fs, dpi).unwrap_or(fs);
     Some(LayoutBox {
         font_size: fs,
         x: 0.0,
         y: 0.0,
-        // 독립 여섯 크기의 Print와 Haansoft Batang Delta의 1024/1024
-        // 전진이다. 현재 표시 glyph의 자연 폭으로 뒤 ABC를 앞당기지 않는다.
+        // Haansoft Batang의 ∆와 ∥는 모두 1024/1024 전진이다.
+        // 표시에는 원래 크기를, 다음 글자의 원점에는 논리 em을 사용한다.
         width: super::source_font_text::logical_advance(1024, em, dpi),
         height: fs,
         baseline: fs * 0.8,
         kind: LayoutKind::FontGlyph {
-            text: "∆".to_string(),
+            text: display.to_string(),
             font_family: "Haansoft Batang, 한컴바탕, Batang, 바탕, serif",
             paint: None,
             outline: None,
@@ -44,12 +48,17 @@ pub(super) fn operator_metrics(text: &str, fs: f64, dpi: f64) -> Option<(f64, f6
         "≤" | "≥" => (1024, 0.21),
         "≠" => (1024, 0.15),
         "×" => (831, 0.14),
+        // 독립 한컴 2020 Print: 점열은 양옆 0.21em, 작은 합집합/교집합은
+        // HYhwpEQ의 한 em 글리프만 전진한다. LDOTS는 한컴바탕 전진이다.
+        "⋯" => (1024, 0.21),
+        "…" => (850, 0.21),
+        "∩" | "∪" => (1024, 0.0),
         // 독립 6/9/12/18pt Print와 설치 HYhwpEQ의 UPM 1024 전진폭.
         "±" => (831, 0.14),
         "∓" => (1024, 0.14),
         // 독립 9/11/16/22pt Print: BULLET은 U+2219, CDOT은 U+22C5다.
         // 같은 논리 em 전진을 갖지만 CDOT에는 이항 자동 여백이 없다.
-        "∙" => (1024, 0.14),
+        "∙" | "∘" => (1024, 0.14),
         "⋅" => (1024, 0.0),
         // slash는 이항 연산자 여백이 없는 수학 구분자다.
         "/" => (512, 0.0),
@@ -120,7 +129,26 @@ pub(super) fn layout(text: &str, fs: f64, dpi: f64) -> Option<LayoutBox> {
             },
         });
     }
-    if matches!(text, "±" | "∓" | "∙" | "⋅") {
+    if text == "…" {
+        let (width, _) = operator_metrics(text, fs, dpi)?;
+        return Some(LayoutBox {
+            font_size: fs,
+            x: 0.0,
+            y: 0.0,
+            width,
+            height: fs * 1.35,
+            baseline: fs * 0.8,
+            kind: LayoutKind::HancomGlyphs(super::super::hancom_glyphs::GlyphRun {
+                font_family: "Haansoft Batang",
+                glyphs: text.to_owned(),
+                positions: vec![0.0],
+                shears: vec![0.0],
+                width,
+                baseline_shift: fs * 0.35,
+            }),
+        });
+    }
+    if matches!(text, "±" | "∓" | "∙" | "⋅" | "∘" | "⋯" | "∩" | "∪") {
         let (width, _) = operator_metrics(text, fs, dpi)?;
         return Some(LayoutBox {
             font_size: fs,
@@ -160,18 +188,27 @@ pub(super) fn layout(text: &str, fs: f64, dpi: f64) -> Option<LayoutBox> {
             },
         });
     }
-    if !matches!(text, "'" | "′") {
+    if !matches!(text, "'" | "′" | "″") {
         return None;
     }
+    let (glyph, width) = if text == "″" {
+        // 한컴 2024 11pt Print의 이중 prime 슬롯은 450HU다.
+        ("″", super::source_font_advance::double_prime(fs, dpi))
+    } else {
+        (
+            "′",
+            super::source_font_advance::measured(fs, dpi, 2).unwrap_or(fs * 276.0 / 1024.0),
+        )
+    };
     Some(LayoutBox {
         font_size: fs,
         x: 0.0,
         y: 0.0,
-        width: super::source_font_advance::measured(fs, dpi, 2).unwrap_or(fs * 276.0 / 1024.0),
+        width,
         height: fs,
         baseline: fs * 0.8,
         kind: LayoutKind::FontGlyph {
-            text: "′".to_string(),
+            text: glyph.to_string(),
             font_family: "Haansoft Batang, 한컴바탕, Batang, 바탕, serif",
             paint: None,
             outline: None,
