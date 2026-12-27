@@ -97,6 +97,7 @@ function hancomEquationFamilies(root: LayerEquationLayoutBox | undefined): Set<s
       case 'subscript': stack.push(kind.base, kind.sub); break;
       case 'subSup': stack.push(kind.base, kind.sub, kind.sup); break;
       case 'bigOp':
+        if (kind.sourceGlyph) stack.push(kind.sourceGlyph);
         if (kind.sub) stack.push(kind.sub);
         if (kind.sup) stack.push(kind.sup);
         break;
@@ -170,6 +171,11 @@ export function collectHostFontRequests(tree: PageLayerTree): LocalFontRecord[] 
         const family = style?.fontFamily;
         if (!family) continue;
         selectTextFaces(family, style);
+      }
+      if (op.type === 'textRun') {
+        for (const [, family] of op.glyphPaintFamilies ?? []) {
+          selectTextFaces(family, op.style);
+        }
       }
       if (!checkedEnclosedFace && [...op.text].some(character => {
         const glyph = enclosedPua(character.codePointAt(0) ?? 0);
