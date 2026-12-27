@@ -46,7 +46,7 @@ public sealed partial class DocumentEditor
             PageLayers.Children.Clear();
             automationRequest?.Cancel();
             automationDocument = null;
-            PageCanvas.SetAutomationDocument(null);
+            PageCanvas.SetAutomationPages([]);
             await UpdateDirectGeometryAsync(followCaret: false);
             QueueRender(priorityPage: current.Page);
         });

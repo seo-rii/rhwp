@@ -59,7 +59,7 @@ internal sealed partial class NativeWorkerDispatcher
         uint firstPage = document ? 0 : page.Page;
         uint pageCount = document ? page.PageCount : 1;
         if (!limits.Background)
-            return Task.FromResult(ExportLegacyPdf(page, document, maxOutputBytes, cancellation, progress));
+            return Task.FromResult(ExportLegacyPdf(page, document, maxOutputBytes, cancellation, progress, limits.Tagged));
 
         // The range worker reserves the live-PDF budget (32 MiB), even for
         // all pages. The streaming document command supports up to 128 MiB.
@@ -68,8 +68,7 @@ internal sealed partial class NativeWorkerDispatcher
         {
             op = "workerSubmit",
             worker = EnsureWorker(),
-            command = new { op = "exportPdfBackground", target = page.Target, page.FontGeneration,
-                firstPage, pageCount, maxOutputBytes = budget },
+            command = RangePdfCommand("exportPdfBackground", page, firstPage, pageCount, budget, limits.Tagged),
         });
         pendingPdf = new PendingPdf(submitted.RootElement.GetProperty("requestId").GetUInt64(),
             page, firstPage, pageCount, budget, document && budget < maxOutputBytes ? maxOutputBytes : null,
@@ -77,13 +76,25 @@ internal sealed partial class NativeWorkerDispatcher
         return pendingPdf.Completion.Task;
     }
 
+    private static object RangePdfCommand(string op, PageInfo page, uint firstPage, uint pageCount,
+        int maxOutputBytes, bool tagged)
+    {
+        var command = new Dictionary<string, object>
+        {
+            ["op"] = op, ["target"] = page.Target, ["fontGeneration"] = page.FontGeneration,
+            ["firstPage"] = firstPage, ["pageCount"] = pageCount, ["maxOutputBytes"] = maxOutputBytes,
+        };
+        if (tagged)
+            command["tagged"] = true;
+        return command;
+    }
+
     private byte[] ExportLegacyPdf(PageInfo page, bool document, int maxOutputBytes,
-        CancellationToken cancellation, PdfPageProgress? progress)
+        CancellationToken cancellation, PdfPageProgress? progress, bool tagged = false)
     {
         object command = document
             ? new { op = "exportDocumentPdf", target = page.Target, page.FontGeneration, maxOutputBytes }
-            : new { op = "exportPdf", target = page.Target, page.FontGeneration, firstPage = page.Page,
-                pageCount = 1, maxOutputBytes };
+            : RangePdfCommand("exportPdf", page, page.Page, 1, maxOutputBytes, tagged);
         JsonElement receipt = Submit(EnsureWorker(), command, cancellation, pageProgress: progress);
         return ReadPdf(receipt, page, document ? 0 : page.Page, document ? page.PageCount : 1,
             maxOutputBytes, cancellation, progress);

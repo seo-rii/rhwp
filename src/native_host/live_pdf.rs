@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::render_snapshot::{NativeRenderSnapshotLimits, MAX_SNAPSHOT_PAYLOAD_BYTES};
 use super::{NativeDocumentSession, NativeHostError};
+use crate::document_core::queries::page_text::PdfStructureBuilder;
 use crate::paint::{PageLayerTree, RenderProfile};
 use crate::renderer::hyperlinks::{PdfLink, PdfNamedDestination};
 use crate::renderer::pdf::{
@@ -14,6 +15,7 @@ use crate::renderer::pdf::{
     DirectPdfExportOptions, DirectPdfFailure, DirectPdfFailureStage, DirectPdfNavigation,
     PdfOutlineEntry,
 };
+use crate::renderer::pdf_outline::structure::PdfStructure;
 
 /// All document queries run on the session owner. The export thread only
 /// receives immutable print inputs and creates its own Skia objects.
@@ -23,6 +25,7 @@ pub(super) struct PdfSnapshot {
     destinations: Vec<Vec<PdfNamedDestination>>,
     source_pages: Vec<u32>,
     outline: Vec<PdfOutlineEntry>,
+    structure: Option<PdfStructure>,
     font_data: Arc<[Vec<u8>]>,
 }
 
@@ -38,10 +41,16 @@ impl NativeDocumentSession {
         &self,
         first_page: u32,
         page_count: u32,
+        tagged: bool,
         max_output_bytes: usize,
         is_active: impl Fn() -> bool,
         mut progress: impl FnMut(u32, u32),
     ) -> Result<Option<Box<[u8]>>, NativeHostError> {
+        if tagged {
+            return self
+                .pdf_snapshot(first_page, page_count, true, &is_active)?
+                .export(max_output_bytes, is_active, progress);
+        }
         let end = first_page
             .checked_add(page_count)
             .filter(|end| page_count > 0 && *end <= self.document().page_count())
@@ -138,6 +147,7 @@ impl NativeDocumentSession {
         &self,
         first_page: u32,
         page_count: u32,
+        tagged: bool,
         is_active: impl Fn() -> bool,
     ) -> Result<PdfSnapshot, NativeHostError> {
         let end = first_page
@@ -179,6 +189,8 @@ impl NativeDocumentSession {
         let mut trees = Vec::with_capacity(source_pages.len());
         let mut links = Vec::with_capacity(source_pages.len());
         let mut destinations = Vec::with_capacity(source_pages.len());
+        let mut tags =
+            tagged.then(|| PdfStructureBuilder::new(self.document(), RenderProfile::Print));
         for &page in &source_pages {
             if !is_active() {
                 // The owner converts a cancelled phase into a cancelled completion.
@@ -189,9 +201,22 @@ impl NativeDocumentSession {
             let ((tree, page_links, page_destinations), next_budget) =
                 self.prepare_pdf_page(page, remaining_payload)?;
             remaining_payload = next_budget;
+            if let Some(tags) = &mut tags {
+                tags.page(page, &page_links)?;
+            }
             links.push(page_links);
             destinations.push(page_destinations);
             trees.push(tree);
+        }
+
+        let structure = tags.map(|tags| tags.finish(&outline, &destinations));
+        if structure
+            .as_ref()
+            .is_some_and(|structure| structure.estimated_bytes() > remaining_payload)
+        {
+            return Err(NativeHostError::LimitExceeded(
+                "PDF structure tags exceed the retained print input limit".into(),
+            ));
         }
 
         Ok(PdfSnapshot {
@@ -200,6 +225,7 @@ impl NativeDocumentSession {
             destinations,
             source_pages,
             outline,
+            structure,
             font_data: Arc::clone(&self.font_data),
         })
     }
@@ -226,6 +252,7 @@ impl PdfSnapshot {
             destinations,
             source_pages,
             outline,
+            structure,
             font_data,
         } = self;
         let total = source_pages.len() as u32;
@@ -252,7 +279,7 @@ impl PdfSnapshot {
                 destinations: &destinations,
                 outline: &outline,
                 source_pages: &source_pages,
-                figure_alt: None,
+                structure: structure.as_ref(),
             },
             &DirectPdfExportOptions::default(),
             &mut output,

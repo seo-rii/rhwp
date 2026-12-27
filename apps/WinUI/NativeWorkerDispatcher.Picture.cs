@@ -16,7 +16,7 @@ internal sealed record NativePictureProperties(uint Width, uint Height, uint Ori
     bool TreatAsChar, bool SizeProtect, bool Locked, NativeObjectPlacement? Placement = null,
     NativePictureCaption? Caption = null, NativePictureTransform? Transform = null,
     int CropExtentWidth = 0, int CropExtentHeight = 0,
-    NativePictureCaptionParagraph[]? CaptionParagraphs = null);
+    NativePictureCaptionParagraph[]? CaptionParagraphs = null, string? Description = null);
 internal sealed record NativePictureTransform(short RotationAngle, bool HorzFlip, bool VertFlip,
     int CropLeft, int CropTop, int CropRight, int CropBottom);
 internal sealed record NativePictureCaption(string Text, bool Exists);
@@ -24,7 +24,7 @@ internal sealed record NativePictureCaptionParagraph(string Text, bool Editable)
 internal sealed record NativeObjectPlacement(bool TreatAsChar, string HorzRelTo, string HorzAlign, int HorzOffset,
     string VertRelTo, string VertAlign, int VertOffset, string TextWrap, bool AllowOverlap);
 internal sealed record NativePictureObject(NativePictureAddress Address, CaretBounds Bounds,
-    NativePictureProperties Properties, bool CanResize, bool? CanDelete = null)
+    NativePictureProperties Properties, bool CanResize, bool? CanDelete = null, bool CanDescribe = false)
 {
     public bool DeletionAllowed => !Properties.Locked && CanDelete != false;
 }
@@ -124,11 +124,19 @@ internal sealed partial class NativeWorkerDispatcher
 
     public Task<EditResult> UpdatePictureObjectAsync(DocumentTarget expected, NativePictureAddress picture,
         uint? width, uint? height, NativeObjectPlacement? placement, string? captionText, CancellationToken cancellation,
-        IReadOnlyDictionary<int, string>? captionParagraphEdits = null)
+        IReadOnlyDictionary<int, string>? captionParagraphEdits = null, string? description = null)
     {
-        object update = captionParagraphEdits is null
-            ? new { command = "updatePictureObject", picture, width, height, placement, captionText }
-            : new { command = "updatePictureObject", picture, width, height, placement, captionParagraphEdits };
+        var update = new Dictionary<string, object?>
+        {
+            ["command"] = "updatePictureObject", ["picture"] = picture,
+            ["width"] = width, ["height"] = height, ["placement"] = placement,
+        };
+        if (captionParagraphEdits is null)
+            update["captionText"] = captionText;
+        else
+            update["captionParagraphEdits"] = captionParagraphEdits;
+        if (description is not null)
+            update["description"] = description;
         return ApplyFormattingCommand(expected, update, cancellation);
     }
 }

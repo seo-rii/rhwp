@@ -7,7 +7,7 @@ use crate::file_store::SourceFile;
 use crate::viewport::{MAX_FRAME_DIMENSION, Viewport};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use editing::SelectionRect;
-pub use editing::accessibility::PageText;
+pub use editing::accessibility::{FormState, FormType, PageText};
 pub use editing::actions::{ActionForm, ActionRequest, ActionStart, ObjectTarget};
 pub use editing::clipboard::MAX_FRAGMENT_BYTES;
 pub use editing::features::{FormattingValue, ParagraphAlignment, SearchOptions, SearchResult};

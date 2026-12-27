@@ -1,6 +1,7 @@
 //! Native worker가 소유하는 문서·명령 실행과 completion 수명 처리.
 
 use super::*;
+use crate::native_host::form_control::form_edit_selection;
 
 #[path = "background.rs"]
 mod background;
@@ -15,6 +16,39 @@ struct OwnedDocument {
     owner: DocumentOwner,
     snapshot_origin: Option<NativeSnapshotOrigin>,
 }
+/// Turns the viewer into an editor. The document stays as it was on failure.
+fn begin_edit(
+    owner: &mut Option<OwnedDocument>,
+    selection: NativeTextSelection,
+) -> Result<(), NativeHostError> {
+    let doc = document(owner)?;
+    if matches!(&doc.owner, DocumentOwner::Editor(_)) {
+        return Err(invalid("editor already active"));
+    }
+    doc.finish_layout();
+    let OwnedDocument {
+        id,
+        owner: viewer,
+        snapshot_origin,
+    } = owner.take().expect("validated document");
+    let DocumentOwner::Viewer(session) = viewer else {
+        unreachable!("validated viewer");
+    };
+    let (next, result) = match NativeEditor::try_new(*session, selection) {
+        Ok(editor) => (DocumentOwner::Editor(Box::new(editor)), Ok(())),
+        Err(failed) => {
+            let (session, error) = *failed;
+            (DocumentOwner::Viewer(Box::new(session)), Err(error))
+        }
+    };
+    *owner = Some(OwnedDocument {
+        id,
+        owner: next,
+        snapshot_origin,
+    });
+    result
+}
+
 impl OwnedDocument {
     fn session(&self) -> &NativeDocumentSession {
         match &self.owner {
@@ -347,7 +381,15 @@ fn execute(
         C::ExecuteCommand { target, command } => {
             let doc = document(owner)?;
             doc.check(target)?;
-            let (result, moved) = doc
+            // A form control is changed without a caret, so it may be the first edit.
+            if let NativeEditCommand::SetFormControl { form, .. } = &command {
+                if matches!(&doc.owner, DocumentOwner::Viewer(_)) {
+                    doc.finish_layout();
+                    let selection = form_edit_selection(doc.session(), form)?;
+                    begin_edit(owner, selection)?;
+                }
+            }
+            let (result, moved) = document(owner)?
                 .editor()?
                 .execute_command_with_picture(target.revision, command)?;
             Ok(match moved {
@@ -986,19 +1028,21 @@ fn execute(
                     ));
                 }
                 let session = doc.session();
-                let (first_page, page_count) = if let C::ExportPdf {
+                let (first_page, page_count, tagged) = if let C::ExportPdf {
                     first_page,
                     page_count,
+                    tagged,
                     ..
                 } = command
                 {
-                    (first_page, page_count)
+                    (first_page, page_count, tagged)
                 } else {
-                    (0, session.document().page_count())
+                    (0, session.document().page_count(), false)
                 };
                 let bytes = session.export_pdf(
                     first_page,
                     page_count,
+                    tagged,
                     max_output_bytes,
                     || !phase.is_cancelled() && shared.lifecycle.load(Ordering::Acquire) == RUNNING,
                     |completed, total| {
@@ -1192,35 +1236,9 @@ fn execute(
             Ok(O::Info(doc.info()))
         }
         C::BeginEdit { target, selection } => {
-            let doc = document(owner)?;
-            doc.check(target)?;
-            if matches!(&doc.owner, DocumentOwner::Editor(_)) {
-                return Err(invalid("editor already active"));
-            }
-            doc.finish_layout();
-            let doc = owner.take().expect("validated document");
-            let DocumentOwner::Viewer(session) = doc.owner else {
-                unreachable!("validated viewer");
-            };
-            match NativeEditor::try_new(*session, selection) {
-                Ok(editor) => {
-                    *owner = Some(OwnedDocument {
-                        id: doc.id,
-                        owner: DocumentOwner::Editor(Box::new(editor)),
-                        snapshot_origin: doc.snapshot_origin,
-                    });
-                    Ok(O::Info(document(owner)?.info()))
-                }
-                Err(failed) => {
-                    let (session, error) = *failed;
-                    *owner = Some(OwnedDocument {
-                        id: doc.id,
-                        owner: DocumentOwner::Viewer(Box::new(session)),
-                        snapshot_origin: doc.snapshot_origin,
-                    });
-                    Err(error)
-                }
-            }
+            document(owner)?.check(target)?;
+            begin_edit(owner, selection)?;
+            Ok(O::Info(document(owner)?.info()))
         }
         C::SetSelection { target, selection } => {
             let doc = document(owner)?;
@@ -1412,18 +1430,9 @@ fn accessibility_retained_bytes(snapshot: &NativeAccessibilitySnapshot) -> usize
             .saturating_add(node.text.capacity())
             .saturating_add(position_bytes(&node.start))
             .saturating_add(position_bytes(&node.end))
-            .saturating_add(
-                node.page_bounds
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<
-                        crate::document_core::native_interaction::NativeInteractionBounds,
-                    >()),
-            )
+            .saturating_add(std::mem::size_of_val(node.page_bounds.as_slice()))
             .saturating_add(node.page_fragment.as_ref().map_or(0, |fragment| {
-                fragment
-                    .inline_offsets
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<u32>())
+                std::mem::size_of_val(fragment.inline_offsets.as_slice())
             }));
     }
     if let Some(selection) = &snapshot.selection {

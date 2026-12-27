@@ -317,11 +317,12 @@ final class NativeViewer {
     }
 
     func exportedPDF(_ document: ViewerDocument, firstPage: Int, count: Int, limit: Int,
-                     whole: Bool = false) throws -> Data {
+                     whole: Bool = false, tagged: Bool = false) throws -> Data {
         var fields: [String: Any] = ["fontGeneration": document.fontGeneration, "maxOutputBytes": limit]
         if !whole {
             fields["firstPage"] = firstPage
             fields["pageCount"] = count
+            if tagged { fields["tagged"] = true }
         }
         fields["target"] = document.target
         fields["op"] = whole ? "exportDocumentPdf" : "exportPdf"

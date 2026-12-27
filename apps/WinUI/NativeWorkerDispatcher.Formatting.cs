@@ -145,35 +145,6 @@ internal sealed partial class NativeWorkerDispatcher
             return Read<string[]>(reply.GetProperty("families"));
         }, cancellation);
 
-    public Task<EditResult> FormatCharacterAppearanceAsync(DocumentTarget expected, string? fontName, string? textColor,
-        CancellationToken cancellation) =>
-        ApplyFormattingCommand(expected, new { command = "formatCharacters", fontName, textColor }, cancellation);
-
-    public Task<EditResult> SetCharacterHighlightAsync(DocumentTarget expected, string shadeColor,
-        CancellationToken cancellation) =>
-        ApplyFormattingCommand(expected, new { command = "formatCharacters", shadeColor }, cancellation);
-
-    public Task<EditResult> FormatCharacterDecorationAsync(DocumentTarget expected, NativeCharacterDecoration decoration,
-        bool enabled, CancellationToken cancellation) =>
-        ApplyFormattingCommand(expected, new
-        {
-            command = "formatCharacters",
-            italic = decoration == NativeCharacterDecoration.Italic ? enabled : (bool?)null,
-            underline = decoration == NativeCharacterDecoration.Underline ? enabled : (bool?)null,
-            strikethrough = decoration == NativeCharacterDecoration.Strikethrough ? enabled : (bool?)null,
-        }, cancellation);
-
-    public Task<string[]> GetSystemFontFamiliesAsync(DocumentTarget expected, CancellationToken cancellation) =>
-        Dispatch(token =>
-        {
-            JsonElement reply = Submit(EnsureWorker(), new { op = "systemFontFamilies", target = expected }, token);
-            if (reply.GetProperty("kind").GetString() != "systemFontFamilies" ||
-                Read<DocumentTarget>(reply.GetProperty("target")) != expected)
-                throw new InvalidDataException("Native 글꼴 목록의 문서가 일치하지 않습니다.");
-
-            return Read<string[]>(reply.GetProperty("families"));
-        }, cancellation);
-
     public Task<EditResult> SetParagraphAlignmentAsync(DocumentTarget expected, NativeParagraphAlignment alignment,
         CancellationToken cancellation, CellFormatTarget? cells = null) =>
         ApplyFormattingCommand(expected,
@@ -195,22 +166,6 @@ internal sealed partial class NativeWorkerDispatcher
     public Task<EditResult> ApplyParagraphStyleAsync(DocumentTarget expected, byte styleId,
         CancellationToken cancellation, CellFormatTarget? cells = null) =>
         ApplyFormattingCommand(expected, new { command = "applyParagraphStyle", styleId }, cancellation, cells);
-
-    public Task<NativeParagraphStyleCatalog> GetParagraphStylesAsync(DocumentTarget expected, TextSelection selection,
-        CancellationToken cancellation) => Dispatch(token =>
-    {
-        JsonElement reply = Submit(EnsureWorker(), new { op = "paragraphStyles", target = expected, selection }, token);
-        if (reply.GetProperty("kind").GetString() != "paragraphStyles" ||
-            Read<DocumentTarget>(reply.GetProperty("target")) != expected ||
-            !JsonElement.DeepEquals(reply.GetProperty("selection"), JsonSerializer.SerializeToElement(selection, WireJson)))
-            throw new InvalidDataException("Native 문단 양식의 문서 위치가 일치하지 않습니다.");
-
-        return Read<NativeParagraphStyleCatalog>(reply);
-    }, cancellation);
-
-    public Task<EditResult> ApplyParagraphStyleAsync(DocumentTarget expected, byte styleId,
-        CancellationToken cancellation) =>
-        ApplyFormattingCommand(expected, new { command = "applyParagraphStyle", styleId }, cancellation);
 
     private Task<EditResult> ApplyFormattingCommand(DocumentTarget expected, object command,
         CancellationToken cancellation, CellFormatTarget? cells = null)

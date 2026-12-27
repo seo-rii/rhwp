@@ -206,6 +206,7 @@ impl Worker {
         let mut edit_start = None;
         if info.selection.is_none()
             && (picture.can_resize
+                || picture.can_describe
                 || (limits.delete_table_and_picture_objects && picture.can_delete))
         {
             // The original bytes are readable even when the section has no editable paragraph.
@@ -215,6 +216,7 @@ impl Worker {
                 .flatten();
             if edit_start.is_none() {
                 picture.can_resize = false;
+                picture.can_describe = false;
                 picture.can_delete = false;
             }
         }

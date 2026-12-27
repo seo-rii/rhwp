@@ -1187,16 +1187,38 @@ public sealed partial class DocumentEditor
         Canvas.SetTop(DirectInput, y * zoom);
     }
 
+    private readonly Windows.UI.ViewManagement.AccessibilitySettings accessibilitySettings = new();
+
     private void DrawMark(double x, double y, double width, double height, Brush brush, double opacity,
         Canvas? overlay = null)
     {
         if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(width) || !double.IsFinite(height))
             return;
 
-        var mark = new Rectangle { Width = width, Height = height, Fill = brush, Opacity = opacity };
-        Canvas.SetLeft(mark, x * zoom);
-        Canvas.SetTop(mark, y * zoom);
-        (overlay ?? DirectEditOverlay).Children.Add(mark);
+        Add(new Rectangle { Width = width, Height = height, Fill = brush, Opacity = opacity });
+        // Pages keep the colors of the document in every contrast theme. A black
+        // and white pair stands out from any of them. It is drawn outside the
+        // area to leave its text whole.
+        if (accessibilitySettings.HighContrast)
+        {
+            Outline(Microsoft.UI.Colors.White, 3);
+            Outline(Microsoft.UI.Colors.Black, 2);
+        }
+
+        void Outline(Windows.UI.Color color, double thickness) => Add(new Rectangle
+        {
+            Width = width + 2 * thickness,
+            Height = height + 2 * thickness,
+            Stroke = new SolidColorBrush(color),
+            StrokeThickness = thickness,
+        }, thickness);
+
+        void Add(Rectangle mark, double outset = 0)
+        {
+            Canvas.SetLeft(mark, x * zoom - outset);
+            Canvas.SetTop(mark, y * zoom - outset);
+            (overlay ?? DirectEditOverlay).Children.Add(mark);
+        }
     }
 
     private void ClearDirectGeometry()

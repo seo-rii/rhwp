@@ -473,6 +473,9 @@ pub enum NativeRuntimeCommand {
         first_page: u32,
         page_count: u32,
         max_output_bytes: usize,
+        /// Include structure tags and the reading order.
+        #[serde(default)]
+        tagged: bool,
     },
     /// Synchronous compatibility export. Limited to MAX_LIVE_PDF_PAGES.
     ExportPdf {
@@ -481,6 +484,9 @@ pub enum NativeRuntimeCommand {
         first_page: u32,
         page_count: u32,
         max_output_bytes: usize,
+        /// Include structure tags and the reading order.
+        #[serde(default)]
+        tagged: bool,
     },
     /// Print all pages of the designated live revision into one PDF.
     ExportDocumentPdf {
@@ -908,6 +914,7 @@ impl NativeRuntimeCommand {
                     NativeEditCommand::UpdatePictureObject {
                         caption_text,
                         caption_paragraph_edits,
+                        description,
                         ..
                     },
                 ..
@@ -922,8 +929,19 @@ impl NativeRuntimeCommand {
                                 .saturating_add(text.capacity())
                         })
                     })
-                    .saturating_add(caption_text.as_ref().map_or(0, String::capacity)),
+                    .saturating_add(caption_text.as_ref().map_or(0, String::capacity))
+                    .saturating_add(description.as_ref().map_or(0, String::capacity)),
             ),
+            Self::ExecuteCommand {
+                command: NativeEditCommand::ResizePictureObject { description, .. },
+                ..
+            } => Some(description.as_ref().map_or(0, String::capacity)),
+            Self::ExecuteCommand {
+                command: NativeEditCommand::SetFormControl { form, change },
+                ..
+            } => form
+                .retained_bytes()
+                .checked_add(change.text.as_ref().map_or(0, String::capacity)),
             Self::Replace { text, .. }
             | Self::UpdateComposition { text, .. }
             | Self::PasteText { text, .. } => Some(text.capacity()),

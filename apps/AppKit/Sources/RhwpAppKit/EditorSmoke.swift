@@ -297,10 +297,10 @@ func runPicturePropertySmoke(_ viewer: NativeViewer, directory: URL) throws {
     guard let scaledHeight = ratio.matching(7200, editingWidth: true, limit: context.limit), scaledHeight == 3600,
           ratio.matching(scaledHeight, editingWidth: false, limit: context.limit) == 7200,
           ratio.matching(context.limit, editingWidth: false, limit: context.limit) == nil else { throw ViewerError.invalidReply }
-    let changed = try viewer.resizePicture(context, width: 7200, height: scaledHeight)
+    let changed = try viewer.changePicture(context, size: (width: 7200, height: scaledHeight))
     guard changed.document.revision == context.page.document.revision + 1 else { throw ViewerError.invalidReply }
     do {
-        _ = try viewer.resizePicture(context, width: 100, height: 100)
+        _ = try viewer.changePicture(context, size: (width: 100, height: 100))
         throw ViewerError.invalidReply
     } catch ViewerError.native(_) {}
     for ext in ["hwp", "hwpx"] {
@@ -313,7 +313,7 @@ func runPicturePropertySmoke(_ viewer: NativeViewer, directory: URL) throws {
     let resized = try pictureAtCenter()
     guard let reset = resized.picture.properties.originalSize(limit: resized.limit),
           reset == originalSize else { throw ViewerError.invalidReply }
-    _ = try viewer.resizePicture(resized, width: reset.width, height: reset.height)
+    _ = try viewer.changePicture(resized, size: (width: reset.width, height: reset.height))
     for ext in ["hwp", "hwpx"] {
         let path = directory.appendingPathComponent("picture-reset.\(ext)")
         _ = try viewer.save(to: path)

@@ -210,6 +210,7 @@ impl WordContext {
 #[derive(Clone)]
 pub enum Edit {
     Accessible(Page, Selection),
+    Form(Page, accessibility::FormEdit),
     Point {
         x: f64,
         y: f64,
@@ -331,6 +332,14 @@ impl Worker {
         }
         if matches!(edit, Edit::ToggleOverwrite) {
             self.overwrite = !self.overwrite;
+            return Ok(None);
+        }
+        if let Edit::Form(snapshot, form) = edit {
+            ensure!(
+                info.document.target == snapshot.document.target && info.composition_id.is_none(),
+                "문서가 변경되어 양식 값을 바꿀 수 없습니다."
+            );
+            self.edit_command(form.command(), stop)?;
             return Ok(None);
         }
         if let Edit::Accessible(snapshot, selection) = edit {
@@ -468,6 +477,7 @@ impl Worker {
                 return self.copy_selection(cut, stop);
             }
             Edit::Accessible(..)
+            | Edit::Form(..)
             | Edit::FinishComposition { .. }
             | Edit::Point { .. }
             | Edit::Paste { .. }

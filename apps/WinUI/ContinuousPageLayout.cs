@@ -260,13 +260,6 @@ internal sealed class ContinuousPageLayout
             Math.Max(0, (sheet.Top + Math.Min(sheet.Height, anchor.Y)) * scale - anchor.ScreenY));
     }
 
-    public PagePlacement NearestPage(double y)
-    {
-        PagePlacement above = AtOffset(y);
-        return y >= above.Bottom && TryGet(above.Index + 1, out PagePlacement below) &&
-            below.Top - y <= y - above.Bottom ? below : above;
-    }
-
     public IEnumerable<PagePlacement> Intersecting(double top, double bottom)
     {
         if (rows.Count == 0 || top >= bottom)

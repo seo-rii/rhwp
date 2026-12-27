@@ -83,7 +83,12 @@ public sealed partial class DocumentEditor
         bool samePage = navigationCaretPage == pageIndex;
         navigationCaretPage = pageIndex;
         navigationCaret.Visibility = Visibility.Visible;
-        navigationCaret.Width = 1.5 / pinchZoom.Scale;
+        bool contrast = accessibilitySettings.HighContrast;
+        navigationCaret.Width = (contrast ? 4 : 1.5) / pinchZoom.Scale;
+        navigationCaret.Fill = contrast ? new SolidColorBrush(Microsoft.UI.Colors.Black)
+            : (Brush)DirectEditOverlay.Resources["DirectCaretBrush"];
+        navigationCaret.Stroke = contrast ? new SolidColorBrush(Microsoft.UI.Colors.White) : null;
+        navigationCaret.StrokeThickness = contrast ? 1 / pinchZoom.Scale : 0;
         navigationCaret.Height = height;
         if (samePage && oldLeft == left && oldTop == top)
             return;

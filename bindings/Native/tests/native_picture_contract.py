@@ -92,6 +92,7 @@ def run(library):
         assert capabilities["insertPicture"] and capabilities["pictureObjectProperties"]
         assert capabilities["maxPictureBytes"] == 16 * 1024 * 1024
         assert capabilities["maxPictureObjectSize"] == 200_000
+        assert capabilities["pictureObjectDescription"]
         opened = accepted(op="new", replace=None)["info"]
         target = {"documentId": opened["documentId"], "revision": opened["revision"]}
         assert accepted(op="pictureObjectAt", target=target, page=0, x=0, y=0)["picture"] is None
@@ -222,9 +223,13 @@ def run(library):
             if capabilities.get("picturePlacement"):
                 settings = {**resized_picture["properties"]["placement"], "allowOverlap": True}
                 command = {"command": "updatePictureObject", "picture": address, "placement": settings,
-                           "captionText": "그림 설명"}
+                           "captionText": "그림 설명", "description": "가로로 놓인 작은 점"}
+                invalid = {**command, "description": "그림입니다."}
+                assert not call(op="executeCommand", target=target, command=invalid)["ok"]
+                assert query() == resized_picture
                 advance(accepted(op="executeCommand", target=target, command=command)["outcome"])
                 assert query()["properties"]["caption"] == {"exists": True, "text": "그림 설명"}
+                assert query()["properties"]["description"] == "가로로 놓인 작은 점"
                 caption_document = save()
                 with ZipFile(BytesIO(caption_document)) as package:
                     section = ElementTree.fromstring(package.read("Contents/section0.xml"))
@@ -257,6 +262,19 @@ def run(library):
 
             advance(accepted(op="undo", target=target)["outcome"])
             inspect(save(), ["앞", "", "뒤"], image, (300, 150))
+
+            assert query()["canDescribe"] and "description" not in query()["properties"]
+            assert not resize(description="그림입니다.")["ok"] and "description" not in query()["properties"]
+            too_long = "가" * (capabilities["maxPictureDescriptionUtf16"] + 1)
+            assert not resize(description=too_long)["ok"]
+            described = resize(width=600, height=300, description="작은 점")
+            assert described["ok"] and described["kind"] == "command", described
+            advance(described["outcome"])
+            assert query()["properties"]["description"] == "작은 점" and query()["properties"]["width"] == 600
+            assert not resize(description="작은 점")["outcome"]["documentChanged"]
+            assert "작은 점".encode() in ZipFile(BytesIO(save())).read("Contents/section0.xml")
+            advance(accepted(op="undo", target=target)["outcome"])
+            assert "description" not in query()["properties"] and query()["properties"]["width"] == 300
             outcome = advance(accepted(op="undo", target=target)["outcome"])
             assert outcome["selection"] == insertion
             assert query() is None

@@ -25,6 +25,7 @@ def run(library, native_skia, proof=None):
         assert capabilities["documentPdfExport"] is native_skia
         assert capabilities["documentPdfProgress"] is native_skia
         assert worker.host.host_request(op="workerPoll", worker=worker.worker) == {"ok": True, "completion": None}
+        assert capabilities["taggedPdf"] is native_skia
         info = worker.wait(worker.submit({"op": "new"}))["info"]
         target = {"documentId": info["documentId"], "revision": info["revision"]}
         command = {
@@ -93,6 +94,7 @@ def run(library, native_skia, proof=None):
         worker.wait_closed()
         data = worker.copy_buffer(exported)
         assert data.startswith(b"%PDF-") and data.rstrip().endswith(b"%%EOF")
+        assert b"/StructTreeRoot" not in data
         try:
             worker.copy_buffer(exported)
         except NativeCallError:
@@ -312,6 +314,28 @@ def check_large_jpeg_report(library, report, proof=None):
     print(f"Exported 140 pages, all four original 4961 x 7015 JPEGs, {len(pdf)} bytes; truncated image rejected.")
 
 
+def run_tagged(library):
+    with NativeWorker(library, {"maxPendingBytes": 1024 * 1024}) as worker:
+        info = worker.wait(worker.submit({"op": "new"}))["info"]
+        target = {"documentId": info["documentId"], "revision": info["revision"]}
+        position = {"section": 0, "paragraph": 0, "scalarOffset": 0, "cellPath": []}
+        selection = {"anchor": position, "focus": position}
+        worker.wait(worker.submit({"op": "beginEdit", "target": target, "selection": selection}))
+        worker.wait(worker.submit({"op": "replace", "target": target, "text": "Tagged"}))
+        live = worker.wait(worker.submit({"op": "info"}))["info"]
+        exported = worker.wait(worker.submit({
+            "op": "exportPdf",
+            "target": {"documentId": live["documentId"], "revision": live["revision"]},
+            "fontGeneration": live["fontGeneration"],
+            "firstPage": 0,
+            "pageCount": 1,
+            "maxOutputBytes": 1024 * 1024,
+            "tagged": True,
+        }))
+        data = worker.copy_buffer(exported)
+        assert b"/StructTreeRoot" in data and b"/StructElem" in data
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True)
@@ -325,4 +349,6 @@ if __name__ == "__main__":
         check_large_jpeg_report(args.library, args.large_jpeg_report, args.document_proof)
     else:
         run(args.library, args.native_skia == "enabled", args.document_proof)
+        if args.native_skia == "enabled":
+            run_tagged(args.library)
     print("Native live PDF worker contract passed")

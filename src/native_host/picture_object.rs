@@ -12,6 +12,8 @@ use crate::document_core::native_interaction::{
     legacy_cell_path, NativeCellPathEntry, NativeInteractionBounds, NativeTextPosition,
     NativeTextSelection, NATIVE_CELL_PATH_MAX_DEPTH,
 };
+use crate::document_core::queries::object_description::DescribedObjectAddress;
+use crate::document_core::queries::page_text::author_description;
 use crate::model::{
     control::Control,
     image::Picture,
@@ -84,6 +86,9 @@ pub struct NativePictureObjectProperties {
     pub treat_as_char: bool,
     pub size_protect: bool,
     pub locked: bool,
+    /// Author-written alternative text. Generated type names and file details are left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub placement: Option<NativePicturePlacement>,
     pub caption: Option<NativePictureCaption>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,6 +284,7 @@ pub struct NativePictureObject {
     pub bounds: NativeInteractionBounds,
     pub properties: NativePictureObjectProperties,
     pub can_resize: bool,
+    pub can_describe: bool,
 }
 
 impl NativePictureObject {
@@ -300,7 +306,12 @@ impl NativePictureObject {
                     |bytes, paragraph| bytes.saturating_add(paragraph.text.capacity()),
                 )
             });
-        caption_bytes.saturating_add(paragraphs)
+        caption_bytes.saturating_add(paragraphs).saturating_add(
+            self.properties
+                .description
+                .as_ref()
+                .map_or(0, String::capacity),
+        )
     }
 }
 
@@ -633,6 +644,7 @@ fn picture_from_node(
             treat_as_char: picture.common.treat_as_char,
             size_protect: picture.common.size_protect,
             locked: picture.common.locked || picture.lock || !owner_editable,
+            description: author_description(&picture.common),
             placement,
             caption,
             caption_paragraphs,
@@ -642,6 +654,7 @@ fn picture_from_node(
             crop_extent_width: i32::try_from(crop_extent_width).unwrap_or(i32::MAX),
             crop_extent_height: i32::try_from(crop_extent_height).unwrap_or(i32::MAX),
         },
+        can_describe: owner_editable && !is_locked(picture),
         can_resize: owner_editable && can_resize(picture),
     })
 }
@@ -835,9 +848,12 @@ fn drawing_shape(
     })
 }
 
+fn is_locked(picture: &Picture) -> bool {
+    picture.common.locked || picture.lock
+}
+
 fn can_resize(picture: &Picture) -> bool {
-    !picture.common.locked
-        && !picture.lock
+    !is_locked(picture)
         && !picture.common.size_protect
         && picture.common.width_criterion == SizeCriterion::Absolute
         && picture.common.height_criterion == SizeCriterion::Absolute
@@ -1198,8 +1214,17 @@ impl NativeEditor {
         address: NativePictureObjectAddress,
         width: Option<u32>,
         height: Option<u32>,
+        description: Option<&str>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
-        self.update_picture_object(revision, address, (width, height), None, (None, None), None)
+        self.update_picture_object(
+            revision,
+            address,
+            (width, height),
+            None,
+            (None, None),
+            None,
+            description,
+        )
     }
 
     pub(super) fn update_picture_object(
@@ -1210,6 +1235,7 @@ impl NativeEditor {
         placement: Option<NativePicturePlacement>,
         caption: (Option<String>, Option<BTreeMap<String, String>>),
         transform: Option<NativePictureTransform>,
+        description: Option<&str>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         let (width, height) = dimensions;
         let (caption_text, caption_paragraph_edits) = caption;
@@ -1217,6 +1243,13 @@ impl NativeEditor {
             address.resolve(self.session().document()).ok_or_else(|| {
                 NativeHostError::InvalidArgument("picture address is outside the document".into())
             })?;
+        if description.is_some() && (!owner_editable || is_locked(picture)) {
+            return Err(NativeHostError::Unsupported(
+                "a locked picture cannot be described".into(),
+            ));
+        }
+        let width = width.filter(|v| *v != picture.common.width);
+        let height = height.filter(|v| *v != picture.common.height);
         if (width.is_some() || height.is_some()) && (!owner_editable || !can_resize(picture)) {
             return Err(NativeHostError::Unsupported(
                 "picture resizing requires an unprotected picture with absolute dimensions".into(),
@@ -1231,8 +1264,6 @@ impl NativeEditor {
                 "picture dimensions must be 1..={MAX_PICTURE_SIZE} HWPUNIT"
             )));
         }
-        let width = width.filter(|v| *v != picture.common.width);
-        let height = height.filter(|v| *v != picture.common.height);
         if (placement.is_some()
             || caption_text.is_some()
             || caption_paragraph_edits.is_some()
@@ -1303,13 +1334,19 @@ impl NativeEditor {
             .map(|value| value.changes(picture))
             .transpose()?
             .unwrap_or_default();
-        if width.is_none()
+        let described = description.filter(|text| {
+            author_description(&picture.common)
+                .as_deref()
+                .unwrap_or_default()
+                != text.trim()
+        });
+        let change_properties = !(width.is_none()
             && height.is_none()
             && placement.is_none()
             && caption_text.is_none()
             && changed_caption_paragraphs.is_empty()
-            && transforms.is_empty()
-        {
+            && transforms.is_empty());
+        if !change_properties && described.is_none() {
             return Ok(self.outcome(false, false));
         }
         let section = address.section as usize;
@@ -1336,17 +1373,29 @@ impl NativeEditor {
         }
         let properties = properties.to_string();
         self.edit_explicit_ranges_transaction(revision, |core| {
-            if address.cell_path.is_empty() {
-                core.set_picture_properties_native(section, paragraph, control, &properties)?;
-            } else {
-                let path = DocumentCore::format_path_json(&legacy_cell_path(&address.cell_path));
-                core.set_cell_picture_properties_by_path_native(
+            if change_properties {
+                if address.cell_path.is_empty() {
+                    core.set_picture_properties_native(section, paragraph, control, &properties)?;
+                } else {
+                    let path =
+                        DocumentCore::format_path_json(&legacy_cell_path(&address.cell_path));
+                    core.set_cell_picture_properties_by_path_native(
+                        section,
+                        paragraph,
+                        &path,
+                        control,
+                        &properties,
+                    )?;
+                }
+            }
+            if let Some(text) = described {
+                let address = DescribedObjectAddress {
                     section,
-                    paragraph,
-                    &path,
+                    para: paragraph,
                     control,
-                    &properties,
-                )?;
+                    cell_path: legacy_cell_path(&address.cell_path),
+                };
+                core.set_object_description_native(&address, text)?;
             }
             Ok(selection)
         })

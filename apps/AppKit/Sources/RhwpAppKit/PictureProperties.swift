@@ -25,6 +25,7 @@ struct ViewerPictureProperties {
     struct Picture: Decodable {
         struct Properties: Decodable {
             let width, height, originalWidth, originalHeight: UInt32
+            var description: String?
 
             func originalSize(limit: Int) -> (width: Int, height: Int)? {
                 let range = 1...limit
@@ -35,6 +36,8 @@ struct ViewerPictureProperties {
         let address: DocumentObjectAddress
         var canResize: Bool
         var canDelete: Bool?
+        /// 설명을 모르는 엔진에서는 편집하지 않는다.
+        var canDescribe: Bool?
         let properties: Properties
         let bounds: PageBounds
     }
@@ -91,7 +94,7 @@ extension NativeViewer {
         if case .address(let address) = lookup, picture.address != address { throw ViewerError.invalidReply }
         let deletion = capabilities["deleteTableAndPictureObjects"] as? Bool == true
         var start: TextPosition?
-        if picture.canResize || (deletion && picture.canDelete == true) {
+        if picture.canResize || picture.canDescribe == true || (deletion && picture.canDelete == true) {
             let active = try editing ?? (currentInfo()["editing"] as? Bool == true)
             if !active {
                 // Keep inspection and export available when the picture's own section is view-only.
@@ -99,6 +102,7 @@ extension NativeViewer {
                 if start == nil {
                     picture.canResize = false
                     picture.canDelete = false
+                    picture.canDescribe = false
                 }
             }
         }
@@ -149,21 +153,33 @@ extension NativeViewer {
         return try execute("deletePictureObject", fields: ["picture": encodeRequest(original.picture.address)])
     }
 
-    func resizePicture(_ original: ViewerPictureProperties, width: Int, height: Int) throws -> ViewerEditorState {
+    /// 주지 않은 값은 그대로 둔다. 크기와 설명은 한 번에 되돌린다.
+    func changePicture(_ original: ViewerPictureProperties, size: (width: Int, height: Int)? = nil,
+                       description: String? = nil) throws -> ViewerEditorState {
         let info = try currentInfo()
         guard document?.matchesEditingContext(original.page.document) == true else {
             throw ViewerError.native("문서가 바뀌었습니다. 그림 속성을 다시 열어 주세요.")
         }
-        guard original.picture.canResize else { throw ViewerError.native("이 그림의 크기는 읽기 전용입니다.") }
-        guard (1...original.limit).contains(width), (1...original.limit).contains(height) else {
-            throw ViewerError.native("그림 크기가 허용된 범위를 벗어났습니다.")
+        let previous = original.picture.properties
+        var fields: [String: Any] = [:]
+        if let size {
+            guard original.picture.canResize else { throw ViewerError.native("이 그림의 크기는 읽기 전용입니다.") }
+            guard (1...original.limit).contains(size.width), (1...original.limit).contains(size.height) else {
+                throw ViewerError.native("그림 크기가 허용된 범위를 벗어났습니다.")
+            }
+            if size.width != Int(previous.width) || size.height != Int(previous.height) {
+                fields["width"] = size.width
+                fields["height"] = size.height
+            }
         }
-        let size = original.picture.properties
-        if width == Int(size.width), height == Int(size.height) { return try editorState(committedEdit: false) }
+        if let text = description?.trimmingCharacters(in: .whitespacesAndNewlines), text != previous.description ?? "" {
+            guard original.picture.canDescribe == true else { throw ViewerError.native("이 그림의 설명은 읽기 전용입니다.") }
+            fields["description"] = text
+        }
+        if fields.isEmpty { return try editorState(committedEdit: false) }
         try beginObjectEditingIfNeeded(info: info, start: original.editStart)
-        return try execute("resizePictureObject", fields: [
-            "picture": encodeRequest(original.picture.address), "width": width, "height": height,
-        ])
+        fields["picture"] = try encodeRequest(original.picture.address)
+        return try execute("resizePictureObject", fields: fields)
     }
 
     func objectEditStart(section: UInt32, document: ViewerDocument) throws -> TextPosition? {
@@ -196,6 +212,7 @@ private final class PictureSizeEditor: NSObject, NSTextFieldDelegate {
     let view = NSStackView()
     let width: NSTextField
     let height: NSTextField
+    let details: NSTextField
     let keepAspect = NSButton(checkboxWithTitle: "가로세로 비율 유지", target: nil, action: nil)
     private let original: ViewerPictureProperties
     private var aspect: PictureAspectRatio
@@ -207,6 +224,7 @@ private final class PictureSizeEditor: NSObject, NSTextFieldDelegate {
         aspect = PictureAspectRatio(width: Int(size.width), height: Int(size.height))
         width = NSTextField(string: DocumentMeasurement.display(Int(size.width)))
         height = NSTextField(string: DocumentMeasurement.display(Int(size.height)))
+        details = NSTextField(string: size.description ?? "")
         super.init()
         view.orientation = .vertical
         view.alignment = .leading
@@ -226,6 +244,12 @@ private final class PictureSizeEditor: NSObject, NSTextFieldDelegate {
         let restore = NSButton(title: "원본 크기로", target: self, action: #selector(restoreSize))
         restore.isEnabled = original.picture.canResize && size.originalSize(limit: original.limit) != nil
         view.addArrangedSubview(restore)
+        details.setAccessibilityLabel("설명")
+        details.placeholderString = "화면 낭독기가 읽을 그림의 내용"
+        details.widthAnchor.constraint(equalToConstant: 280).isActive = true
+        details.isEnabled = original.picture.canDescribe == true
+        view.addArrangedSubview(NSTextField(labelWithString: "설명"))
+        view.addArrangedSubview(details)
         view.frame = NSRect(origin: .zero, size: view.fittingSize)
     }
 
@@ -246,7 +270,7 @@ private final class PictureSizeEditor: NSObject, NSTextFieldDelegate {
     }
 
     func controlTextDidChange(_ notification: Notification) {
-        guard let field = notification.object as? NSTextField else { return }
+        guard let field = notification.object as? NSTextField, field !== details else { return }
         editingWidth = field === width
         updateMatchingDimension()
     }
@@ -309,17 +333,23 @@ extension ViewerWindow {
         let alert = NSAlert()
         alert.messageText = "그림 속성"
         alert.informativeText = picture.canResize ? "그림 크기" : "그림 크기 · 읽기 전용"
+        let editable = picture.canResize || picture.canDescribe == true
         let fields = PictureSizeEditor(original)
         alert.accessoryView = fields.view
-        alert.addButton(withTitle: picture.canResize ? "적용" : "닫기")
-        if picture.canResize { alert.addButton(withTitle: "취소") }
+        alert.addButton(withTitle: editable ? "적용" : "닫기")
+        if editable { alert.addButton(withTitle: "취소") }
         alert.beginSheetModal(for: window) { [weak self] response in
-            guard let self, response == .alertFirstButtonReturn, picture.canResize else { return }
-            guard let (w, h) = fields.values() else {
+            guard let self, response == .alertFirstButtonReturn, editable else { return }
+            let size = picture.canResize ? fields.values() : nil
+            guard size != nil || !picture.canResize else {
                 self.showEditorError(ViewerError.native("그림의 너비와 높이에 허용 범위 안의 양수(mm)를 입력해 주세요."))
                 return
             }
-            self.performEdit(followCaret: false) { try $0.resizePicture(original, width: w, height: h) }
+            let text = fields.details.stringValue
+            self.performEdit(followCaret: false) {
+                try $0.changePicture(original, size: size.map { (width: $0.0, height: $0.1) },
+                                     description: picture.canDescribe == true ? text : nil)
+            }
         }
     }
 }

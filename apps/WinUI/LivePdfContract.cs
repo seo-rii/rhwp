@@ -5,7 +5,7 @@ using System.Text.Json;
 namespace Rhwp.WinUI;
 
 internal sealed record LivePdfLimits(int MaxOutputBytes, int? MaxDocumentOutputBytes, bool DocumentProgress = false,
-    bool Background = false);
+    bool Background = false, bool Tagged = false);
 
 internal sealed class PdfPageProgress(uint expectedPages, Action<uint, uint> report)
 {
@@ -63,7 +63,9 @@ internal static class LivePdfContract
             && value.ValueKind == JsonValueKind.True;
         bool background = capabilities.TryGetProperty("workerBackgroundPdf", out var worker)
             && worker.ValueKind == JsonValueKind.True;
-        return new LivePdfLimits(Math.Min(maxBytes, MaxUiOutputBytes), documentBytes, progress, background);
+        bool tagged = capabilities.TryGetProperty("taggedPdf", out JsonElement tags) &&
+            tags.ValueKind == JsonValueKind.True;
+        return new LivePdfLimits(Math.Min(maxBytes, MaxUiOutputBytes), documentBytes, progress, background, tagged);
     }
 
     internal static bool IsCurrent(PageInfo expected, PageInfo? active) =>
