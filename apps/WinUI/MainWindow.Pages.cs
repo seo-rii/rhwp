@@ -25,6 +25,7 @@ public sealed partial class MainWindow
 
     private void ResetContinuousPages()
     {
+        ResetForwardDelete();
         continuousPages = null;
         firstPaintDocument = null;
         pendingPriorityRenderPage = null;
@@ -49,6 +50,8 @@ public sealed partial class MainWindow
 
     private void UpdatePageExtent(ContinuousPageLayout layout)
     {
+        if (editLine is { } deleting && deleting.Zoom != zoom)
+            ResetForwardDelete();
         PageCanvas.Width = layout.Width * zoom;
         PageCanvas.Height = layout.Height * zoom;
         foreach (var (index, surface) in pageSurfaces)
@@ -196,7 +199,7 @@ public sealed partial class MainWindow
 
     private async Task RenderPagesAsync()
     {
-        if (closing || renderRequest is not null || page is not PageInfo current ||
+        if (closing || DeferPageRaster || renderRequest is not null || page is not PageInfo current ||
             continuousPages is not { } layout || !layout.Matches(current) ||
             PageScroll.ViewportHeight <= 0 || PageScroll.ViewportWidth <= 0 || PinchOwnsViewport)
             return;
@@ -382,7 +385,7 @@ public sealed partial class MainWindow
 
     private bool OwnsRender(PageInfo current, ContinuousPageLayout layout, ulong placementVersion,
         double renderZoom, double deviceScale, CancellationTokenSource request) =>
-        !closing && !request.IsCancellationRequested && ReferenceEquals(continuousPages, layout) &&
+        !closing && !DeferPageRaster && !request.IsCancellationRequested && ReferenceEquals(continuousPages, layout) &&
         layout.PlacementVersion == placementVersion && page is { } active &&
         active.Target == current.Target && active.FontGeneration == current.FontGeneration &&
         zoom == renderZoom && !PinchOwnsViewport && (Root.XamlRoot?.RasterizationScale ?? 1) == deviceScale;
