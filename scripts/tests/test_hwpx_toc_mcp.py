@@ -68,6 +68,47 @@ def field(path):
 
 
 class Toc(unittest.TestCase):
+    def test_refresh_external_tab_leader(self):
+        sample = ROOT/'samples/issue5872/toc_midline_right_tab.hwpx'
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source, output, unchanged = [work/(name+'.hwpx') for name in ('source','updated','unchanged')]
+            section = 'Contents/section0.xml'
+            with ZipFile(sample) as archive:
+                paragraphs = ET.fromstring(archive.read(section)).findall(HP+'p')
+            entry = next(i for i,p in enumerate(paragraphs) if '총 칙' in ''.join(p.itertext()))
+            heading = len(paragraphs)
+            def add(name,data):
+                if name != section:
+                    return data
+                data = data.replace(b'/> 1</hp:t>', b'/> 99</hp:t>', 1)
+                extra = '<hp:p id="55" paraPrIDRef="0" styleIDRef="0" pageBreak="1" columnBreak="0" merged="0"><hp:run charPrIDRef="0"><hp:t>총 칙</hp:t></hp:run></hp:p>'
+                return data.replace(b'</hs:sec>',extra.encode()+b'</hs:sec>')
+            package(sample,source,add)
+            args = dict(entryParagraph=entry,headingParagraph=heading,headingText='총 칙',originalPage=99)
+            result = tool(source,output,'refreshEntry',**args)
+            self.assertFalse(result.get('isError'),result)
+            page = result['structuredContent']['page']
+            self.assertGreater(page,1)
+            with ZipFile(source) as before, ZipFile(output) as after:
+                for name in before.namelist():
+                    expected = before.read(name)
+                    if name == section:
+                        expected = expected.replace(b'/> 99</hp:t>',f'/> {page}</hp:t>'.encode(),1)
+                    self.assertEqual(after.read(name),expected,name)
+            self.assertTrue(tool(output,unchanged,'refreshEntry',**args)['isError'])
+            self.assertFalse(unchanged.exists())
+            args['originalPage'] = page
+            self.assertEqual(tool(output,unchanged,'refreshEntry',**args)['structuredContent']['changedCount'],0)
+            self.assertEqual(output.read_bytes(),unchanged.read_bytes())
+            raw, projected, binary, edited = (work/name for name in ('raw.hwp','projection.hwpx','canonical.hwp','edited.hwp'))
+            for command, src, dst in [('convert',source,raw),('export-hwpx',raw,projected),('convert',projected,binary)]:
+                subprocess.run([BIN,command,str(src),str(dst)],capture_output=True,check=True)
+            args['originalPage'] = 99
+            result = tool(binary,edited,'refreshEntry',**args)
+            self.assertFalse(result.get('isError'),result)
+            self.assertEqual(result['structuredContent']['page'],page)
+
     def test_field_refresh_and_page_shift(self):
         with tempfile.TemporaryDirectory() as tmp:
             w=Path(tmp)
