@@ -39,9 +39,58 @@ internal static partial class LocalAgentSmoke
             "page-scoped reads keep the structural address used to find logical records on later pages");
     }
 
+    private static async Task CheckTrailingEmptyTableAsync()
+    {
+        var page = new PageInfo(new(42, 7), 1, 2, 4, 540, 720);
+        var text = new TextPosition(3, 97, 0, []);
+        var address = new TextPosition(3, 98, 0, [new(0, 0, 0)]);
+        var visible = new DocumentAutomationSnapshot(
+            [new("text", "본문", true, [], []) { Address = text }], false);
+        var cell = new DocumentAutomationParagraph("empty", "", true, [new("table", "cell", 0, 0)], [])
+        {
+            Address = address, Range = new(address, address), StartPage = page.Page, EndPage = page.Page,
+        };
+        var trailing = new DocumentAutomationSnapshot(
+        [
+            cell with { Key = "owner", CellPath = [], Address = address with { CellPath = [] } },
+            cell with { Key = "different-page", StartPage = page.Page + 1, EndPage = page.Page + 1 },
+            cell with { Key = "crossing", EndPage = page.Page + 1 },
+            cell with { Key = "incomplete", Range = null },
+            cell,
+        ], false);
+        var reads = new List<NativeWorkerDispatcher.AgentParagraphRange>();
+        var result = await NativeWorkerDispatcher.ReadAgentPageRangesAsync(page, visible, range =>
+        {
+            reads.Add(range ?? throw new Exception("A painted page must not scan the whole document."));
+            return Task.FromResult<DocumentAutomationSnapshot?>(reads.Count == 1 ? visible : trailing);
+        });
+        Assert(reads.Count == 2 && reads[0] == new NativeWorkerDispatcher.AgentParagraphRange(3, 97, 98) &&
+            reads[1] == new NativeWorkerDispatcher.AgentParagraphRange(3, 98, 99),
+            "the only extra read is the owner immediately after the final painted paragraph");
+        LocalAgentContext context = LocalAgentContext.FromPage(page, result);
+        Assert(result.Paragraphs.Count == 2 && context.Targets!.Single(t => t.Id == "empty").Range == cell.Range &&
+            context.Accepts(new(context.ComputeHash(), CellText, "empty")),
+            "only the complete empty cell on this page becomes an edit target");
+
+        var last = await NativeWorkerDispatcher.ReadAgentPageRangesAsync(page, visible, range =>
+            range?.StartParagraph == 97 ? Task.FromResult<DocumentAutomationSnapshot?>(visible) :
+                throw new NativeRequestException("invalidArgument", "accessibility paragraph range is invalid"));
+        Assert(last.Paragraphs.Single().Key == "text" && !last.Truncated,
+            "a final section paragraph needs no following owner");
+        try
+        {
+            await NativeWorkerDispatcher.ReadAgentPageRangesAsync(page, visible, range =>
+                range?.StartParagraph == 97 ? Task.FromResult<DocumentAutomationSnapshot?>(visible) :
+                    throw new NativeRequestException("invalidArgument", "document changed"));
+            throw new Exception("An unrelated request failure was swallowed.");
+        }
+        catch (NativeRequestException error) when (error.Code == "invalidArgument") { }
+    }
+
     private static async Task CheckPageProvidersAsync()
     {
         CheckPageEditGeometry();
+        await CheckTrailingEmptyTableAsync();
         var cell = new TextPosition(0, 2, 0, [new(0, 3, 0)]);
         var snapshot = new DocumentAutomationSnapshot(
         [

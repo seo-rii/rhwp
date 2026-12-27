@@ -27,6 +27,15 @@ internal sealed partial class NativeWorkerDispatcher
             return await ReadAutomationAsync(page, false, token, editRanges: true, geometry: true);
 
         DocumentAutomationSnapshot? visible = await ReadAutomationAsync(page, true, token, editRanges: true);
+        return await ReadAgentPageRangesAsync(page, visible, range =>
+            ReadAutomationAsync(page, false, token, editRanges: true, geometry: true, range: range));
+    }
+
+    internal sealed record AgentParagraphRange(uint Section, uint StartParagraph, uint EndParagraph);
+
+    internal static async Task<DocumentAutomationSnapshot> ReadAgentPageRangesAsync(PageInfo page,
+        DocumentAutomationSnapshot? visible, Func<AgentParagraphRange?, Task<DocumentAutomationSnapshot?>> readLogical)
+    {
         var paragraphs = new Dictionary<string, DocumentAutomationParagraph>(StringComparer.Ordinal);
         if (visible is not null)
             foreach (var node in visible.Paragraphs)
@@ -38,23 +47,54 @@ internal sealed partial class NativeWorkerDispatcher
         if (sections is { Length: > 0 })
         {
             foreach (var section in sections)
-                Include(await ReadAutomationAsync(page, false, token, editRanges: true, geometry: true,
-                    range: new { section = section.Key, startParagraph = section.Min(p => p.Paragraph),
-                        endParagraph = checked(section.Max(p => p.Paragraph) + 1) }));
+                Include(await readLogical(new(section.Key, section.Min(p => p.Paragraph),
+                    checked(section.Max(p => p.Paragraph) + 1))));
+
+            // A trailing empty table has no TextRun. Probe just its possible owner,
+            // separately so that its cells do not take the visible runs' geometry budget.
+            var last = sections.MaxBy(group => group.Key)!;
+            uint next = checked(last.Max(p => p.Paragraph) + 1);
+            if (next < uint.MaxValue && paragraphs.Count < LocalAgentContext.MaxTargets)
+            {
+                var trailing = new AgentParagraphRange(last.Key, next, next + 1);
+                try
+                {
+                    Include(await readLogical(trailing), trailing);
+                }
+                catch (NativeRequestException error) when (error.IsAccessibilityRangeOutsideSection)
+                {
+                    // The last painted paragraph already ends its section.
+                }
+            }
         }
         else
-            Include(await ReadAutomationAsync(page, false, token, editRanges: true, geometry: true));
+            Include(await readLogical(null));
 
         return new DocumentAutomationSnapshot(paragraphs.Values.ToArray(), truncated);
 
-        void Include(DocumentAutomationSnapshot? logical)
+        void Include(DocumentAutomationSnapshot? logical, AgentParagraphRange? trailing = null)
         {
             truncated |= logical is null || logical.Truncated;
             if (logical is null)
                 return;
             foreach (var node in logical.Paragraphs)
-                if (node.StartPage == page.Page && node.EndPage == page.Page)
-                    paragraphs[node.Key] = node;
+            {
+                if (node.StartPage != page.Page || node.EndPage != page.Page)
+                    continue;
+                if (trailing is not null)
+                {
+                    if (node.Address is not { } address || address.Section != trailing.Section ||
+                        address.Paragraph != trailing.StartParagraph || node.CellPath.Count == 0 ||
+                        node.Text.Length != 0 || node.Range is null || paragraphs.ContainsKey(node.Key))
+                        continue;
+                    if (paragraphs.Count == LocalAgentContext.MaxTargets)
+                    {
+                        truncated = true;
+                        break;
+                    }
+                }
+                paragraphs[node.Key] = node;
+            }
         }
     }
 
@@ -79,7 +119,7 @@ internal sealed partial class NativeWorkerDispatcher
     }
 
     private Task<DocumentAutomationSnapshot?> ReadAutomationAsync(PageInfo page, bool pageScoped,
-        CancellationToken cancellation, bool editRanges = false, bool geometry = false, object? range = null) =>
+        CancellationToken cancellation, bool editRanges = false, bool geometry = false, AgentParagraphRange? range = null) =>
         Dispatch<DocumentAutomationSnapshot?>(token =>
     {
         if (accessibilitySnapshots is null)
