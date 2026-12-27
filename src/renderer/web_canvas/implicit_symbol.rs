@@ -34,12 +34,22 @@ pub(super) fn paint(
             rect(rx, ry);
             CanvasWindingRule::Nonzero
         }
+        InkShape::Diamond => {
+            let [left, top, right, bottom] =
+                crate::renderer::implicit_symbol::diamond_vertices(cx, cy, rx, ry);
+            ctx.move_to(left.0, left.1);
+            ctx.line_to(top.0, top.1);
+            ctx.line_to(right.0, right.1);
+            ctx.line_to(bottom.0, bottom.1);
+            ctx.close_path();
+            CanvasWindingRule::Nonzero
+        }
         InkShape::Ring { inner } => {
             ellipse(rx, ry);
             ellipse(rx * inner, ry * inner);
             CanvasWindingRule::Evenodd
         }
-        InkShape::Frame { inner } => {
+        InkShape::Frame { inner, .. } => {
             rect(rx, ry);
             rect(rx * inner, ry * inner);
             CanvasWindingRule::Evenodd

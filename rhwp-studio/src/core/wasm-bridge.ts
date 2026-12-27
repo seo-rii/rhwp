@@ -5,13 +5,14 @@ import { RecoveryCipher } from '../recovery/recovery-crypto';
 import init, { HwpDocument, version } from '@wasm/rhwp.js';
 import { CanvasMetricSession, withPortableMetrics } from './canvas-metric-session';
 import { HostCanvasFontSession, scopedHostCanvasFont, withHostCanvasFonts } from './host-canvas-fonts';
+import { EQUATION_SOURCE_FAMILIES, EquationSourceFontSession, type EquationSourceFontDocument } from './equation-source-font-session';
 import { ordinaryTextFontFaceData, type OrdinaryTextFontSource } from './ordinary-text-font';
 import { NativePuaFontSession, type NativePuaFontDocument } from './native-pua-font-session';
 import { CanvasFontResolutionScope } from './canvas-font-resolution-scope';
 import { MetafileFontSession, type MetafileFontDocument } from './metafile-font-session';
 import { releaseHostLayoutPrograms, hostFontLayoutEnabled, hasHostFontProvider, prepareHostFontCatalog, getHostFontState, getLocalFontState, localFontFaceKey, resolveRendererLocalFontCandidates, type LocalFontRecord } from './local-fonts';
 import { collectHostFontRequests } from './host-font-requests';
-import type { CanvasMetricDocument } from './canvas-metric-session';
+import type { BodyParagraphAddress, CanvasMetricDocument } from './canvas-metric-session';
 import { requireCharShapeRunsDocument, parseCharShapeRuns, validateCharShapeRuns } from './char-shape-runs';
 import type { CharShapeRun } from './types';
 import type { HyperlinkTarget, HyperlinkContext } from './hyperlink';
@@ -27,7 +28,10 @@ import { bytesToHex } from '@noble/hashes/utils.js';
 import type { DocumentInfo, PageInfo, PageDef, SectionDef, PageBorderFillSettings, EndnoteShapeSettings, NoteEditInfo, CursorRect, HitTestResult, BodyFootnoteMarkerHit, FootnoteAtCursorResult, DeleteFootnoteResult, LineInfo, TableDimensions, CellInfo, CellBbox, CellProperties, TableProperties, DocumentPosition, MoveVerticalResult, SelectionRect, CharProperties, ParaProperties, CellPathEntry, CellPathLike, NavContextEntry, FieldInfoResult, BookmarkInfo, ControlPlace, NearestControl, LayerRenderProfile, PageLayerTree, CanvasKitDocumentPreflight } from './types';
 import { parseCanvasKitDocumentPreflight } from './canvaskit-document-preflight';
 import { LayerResourceStore } from './layer-resource-store';
-import { readLayerTreeTransport, type LayerTreeExportOptions } from './layer-tree-transport';
+import { readScreenPageChanges, type ScreenPageChanges } from './screen-page-changes';
+import { ScreenQueryCache } from './screen-query-cache';
+import { ScreenLayerCache } from './screen-layer-cache';
+import { readCanvasLayerTree, readLayerTreeTransport, type LayerTreeExportOptions } from './layer-tree-transport';
 import {
   normalizeHmlSaveState,
   parseHmlSaveState,
@@ -142,6 +146,8 @@ export interface DeferredFocusedCellCursorGeometry {
   sourceCharOffset: number;
   targetCharOffset: number;
   deltaX: number;
+  /** 패치한 줄에서 확인한 삽입 위치. 구형 엔진은 끝점의 이동량만 준다. */
+  startRect?: CursorRect;
 }
 
 export interface DeferredFocusedPagePatch {
@@ -163,6 +169,19 @@ export interface DeferredCellTextMutationResult {
   focusedPagePatch?: DeferredFocusedPagePatch;
 }
 
+function parseFocusedStartRect(rect?: CursorRect): CursorRect | undefined {
+  const bounds = rect?.cellBounds;
+  if (!rect || !bounds || rect.cellOverflowed !== false || rect.rotation !== undefined
+    || !Number.isSafeInteger(rect.pageIndex) || rect.pageIndex < 0
+    || ![rect.x, rect.y, rect.height, bounds.x, bounds.y, bounds.w, bounds.h].every(Number.isFinite)
+    || rect.height <= 0 || bounds.w <= 0 || bounds.h <= 0
+    || rect.x < bounds.x || rect.x > bounds.x + bounds.w
+    || rect.y < bounds.y || rect.y + rect.height > bounds.y + bounds.h) {
+    return undefined;
+  }
+  return rect;
+}
+
 function parseDeferredFocusedCellCursorGeometry(
   value: unknown,
 ): DeferredFocusedCellCursorGeometry | undefined {
@@ -182,12 +201,14 @@ function parseDeferredFocusedCellCursorGeometry(
   ) {
     return undefined;
   }
+  const startRect = parseFocusedStartRect(candidate.startRect);
   return {
     baseRevision: candidate.baseRevision as number,
     revision: candidate.revision as number,
     sourceCharOffset: candidate.sourceCharOffset as number,
     targetCharOffset: candidate.targetCharOffset as number,
     deltaX: candidate.deltaX,
+    ...(startRect ? { startRect } : {}),
   };
 }
 
@@ -264,7 +285,7 @@ function installCanvasFontSubstitution(): void {
   canvasFontSubstitutionInstalled = true;
 }
 
-import { declaredOpenTypeProgram, prepareDeclaredFontPrograms, type DocumentFontSelectionPlan } from './declared-font-environment';
+import { invalidateDeclaredOtfPrograms, prepareDeclaredOtfPrograms, prepareDeclaredFontPrograms, type DocumentFontSelectionPlan } from './declared-font-environment';
 import { prepareDeclaredHostFontPrograms } from './declared-host-font-programs';
 import { documentFontPreferences, applyDocumentFontPreferences } from './document-font-preferences.ts';
 
@@ -279,8 +300,10 @@ export class WasmBridge {
   private canvasMetrics = new CanvasMetricSession();
   private readonly hostCanvasFonts = new HostCanvasFontSession(inspectFontSymbols);
   private readonly nativePuaFonts = new NativePuaFontSession();
+  private readonly equationSourceFonts = new EquationSourceFontSession();
   private readonly metafileFonts = new MetafileFontSession();
   private canvasFontGeneration = 0;
+  private preparedWebCanvasFonts?: { document: number; fonts: number; host: number };
   private pageHostFontRequests?: {
     document: number;
     provider: number;
@@ -301,6 +324,7 @@ export class WasmBridge {
     }
     this.hostLayoutFamilies.clear();
     this.nativePuaFonts.clear(this.doc as unknown as NativePuaFontDocument | null);
+    invalidateDeclaredOtfPrograms(this.doc as unknown as NativePuaFontDocument | null);
     this.canvasFontGeneration += 1;
     this.invalidateCanvasMetrics();
   }
@@ -309,6 +333,7 @@ export class WasmBridge {
 
   /** Discard suspect measurements without manufacturing an external font change. */
   invalidateCanvasMetrics(): void {
+    this.preparedWebCanvasFonts = undefined;
     this.pageHostFontRequests = undefined;
     this.canvasMetrics.invalidate();
     this.canvasMetricDocument()?.selectCanvasMetrics(false);
@@ -316,11 +341,27 @@ export class WasmBridge {
 
   async prepareCanvasMetrics(
     backend: string, isCurrent: () => boolean = () => true, editedPage: number | null = null,
+    bodyParagraph?: BodyParagraphAddress,
   ): Promise<boolean> {
     if (editedPage === null || backend !== 'canvas2d') this.pageHostFontRequests = undefined;
     const doc = this.doc;
     const documentGeneration = this._documentGeneration;
     const current = () => this.doc === doc && this._documentGeneration === documentGeneration && isCurrent();
+    const fonts = this.canvasFontGeneration;
+    const webFontHost = backend === 'canvas2d' && !hasHostFontProvider() ? getHostFontState().generation : null;
+    const prepared = this.preparedWebCanvasFonts;
+    const metricDoc = this.canvasMetricDocument();
+    if (bodyParagraph && webFontHost !== null
+      && prepared?.document === documentGeneration && prepared.fonts === fonts && prepared.host === webFontHost
+      && document.fonts.status === 'loaded' && current()
+      && Array.from({ length: bodyParagraph.restructuredCount ?? 1 }, (_, offset) => bodyParagraph.paragraphIndex + offset)
+        .every(paragraph => metricDoc?.canvasMetricsCoverBodyParagraph?.(documentGeneration, fonts,
+          bodyParagraph.sectionIndex, paragraph))) {
+      // The edit only changed text in paragraphs whose font needs are already supplied.
+      return false;
+    }
+    // A superseding local edit cannot reuse a partially prepared font environment.
+    this.preparedWebCanvasFonts = undefined;
     if (this.hasHostFontLayoutEnvironment && backend !== 'canvas2d') {
       await this.prepareDeclaredFontEnvironment(backend);
       if (!current()) return false;
@@ -329,6 +370,9 @@ export class WasmBridge {
     if (!await this.metafileFonts.prepare(doc as unknown as MetafileFontDocument | null,
       metafileFontGeneration, () => current() && this.canvasFontGeneration === metafileFontGeneration)) return false;
     if (backend === 'canvas2d' && hasHostFontProvider()) {
+      invalidateDeclaredOtfPrograms(doc as unknown as NativePuaFontDocument | null);
+      // 호스트 공급자는 아래 페이지별 요청으로 수식 원 face를 등록한다.
+      this.equationSourceFonts.clear(doc as unknown as EquationSourceFontDocument | null);
       const generation = getHostFontState().generation;
       await prepareHostFontCatalog();
       const catalog = getHostFontState();
@@ -345,14 +389,20 @@ export class WasmBridge {
       this.hostCanvasFonts.reset();
       this.nativePuaFonts.clear(doc as unknown as NativePuaFontDocument | null);
       if (backend === 'canvas2d') {
-        const otfDoc = doc as unknown as NativePuaFontDocument | null;
-        otfDoc?.prepareNativeOtfFonts?.(raw => {
-          const request = JSON.parse(raw) as {family: string; source_ttf?: boolean};
-          return declaredOpenTypeProgram(request.family, Boolean(request.source_ttf));
-        });
+        // 승인된 로컬 글꼴의 수식 원 face는 첫 paint 전에 등록한다. 등록이 없으면 엔진은 그 face의
+        // 글리프를 공개 수식 글꼴로 대체한다.
+        await this.equationSourceFonts.prepare(doc as unknown as EquationSourceFontDocument | null,
+          EQUATION_SOURCE_FAMILIES,
+          `${this._documentGeneration}:${this.canvasFontGeneration}:${getLocalFontState().detectedAt ?? ''}`,
+          current);
+        if (!current()) return false;
+      }
+      // Browser-local programs own the common portable advances on both renderers.
+      // Canvas2D supplemental metrics remain a separate, screen-only contract.
+      if (!hasHostFontProvider()) {
+        prepareDeclaredOtfPrograms(doc as unknown as NativePuaFontDocument | null, fonts);
       }
     }
-    const metricDoc = this.canvasMetricDocument();
     if (!metricDoc || !current()) return false;
     const changed = await this.canvasMetrics.prepare(metricDoc,
       { document: this._documentGeneration, fonts: this.canvasFontGeneration }, backend,
@@ -361,6 +411,10 @@ export class WasmBridge {
         return context ? this.hostCanvasFonts.measurementContext(context) : null;
       });
     if (changed) this.pageHostFontRequests = undefined;
+    if (webFontHost !== null && webFontHost === getHostFontState().generation && current()
+      && fonts === this.canvasFontGeneration && this.canvasMetrics.prepared) {
+      this.preparedWebCanvasFonts = { document: documentGeneration, fonts, host: webFontHost };
+    }
     return changed;
   }
 
@@ -373,7 +427,7 @@ export class WasmBridge {
       const canvasMetrics = this.canvasMetricDocument()?.canvasMetricsActive() ?? false;
       const count = this.pageCount;
       const cached = this.pageHostFontRequests;
-      const collect = (index: number) => collectHostFontRequests(this.getPageLayerTreeObject(index));
+      const collect = (index: number) => collectHostFontRequests(this.getPageLayerTreeObject(index, 'screen', { forScreenReplay: true }));
       let pages: LocalFontRecord[][];
       if (editedPage !== null && Number.isInteger(editedPage) && editedPage >= 0 && editedPage < count
         && cached?.document === this._documentGeneration && cached.provider === provider
@@ -420,6 +474,7 @@ export class WasmBridge {
   }
   private initialized = false;
   private _fileName = 'document.hwp';
+  private _isNewDocument = false;
   private _currentFileHandle: FileSystemFileHandleLike | null = null;
   /** 현재 backing copy의 보호 의도만 보관한다. 암호 문자열은 보관하지 않는다. */
   private _recoveryCipher: RecoveryCipher | null = null;
@@ -439,6 +494,8 @@ export class WasmBridge {
   get hasHostFontLayoutEnvironment(): boolean {
     return this.hostLayoutDocumentGeneration === this._documentGeneration;
   }
+  private readonly screenQueryCache = new ScreenQueryCache();
+  private readonly screenLayerCache = new ScreenLayerCache();
   private readonly layerResourceStore = new LayerResourceStore();
   /** 개발 진단에서만 읽는 wasm 선형 메모리. 일반 wasm-glue에는 없을 수 있다. */
   private wasmLinearMemory: WebAssembly.Memory | null = null;
@@ -551,6 +608,7 @@ export class WasmBridge {
     const previousDoc = this.doc;
     this.doc = nextDoc;
     this._fileName = nextFileName;
+    this._isNewDocument = false;
     this._currentFileHandle = null;
     const previousCipher = this._recoveryCipher;
     this._recoveryCipher = null;
@@ -693,7 +751,8 @@ export class WasmBridge {
     }
     const info: DocumentInfo = JSON.parse(this.doc.createBlankDocument());
     this.ensureParagraphStableIds();
-    this._fileName = '새 문서.hwp';
+    this._fileName = t('ui.document.defaultFileName');
+    this._isNewDocument = true;
     this._currentFileHandle = null;
     this.setRecoveryCipher(null);
     this._pdfImport = null;
@@ -714,7 +773,7 @@ export class WasmBridge {
   }
 
   get fileName(): string {
-    return this._fileName;
+    return this._isNewDocument ? t('ui.document.defaultFileName') : this._fileName;
   }
 
   get documentDigest(): string | null {
@@ -743,6 +802,7 @@ export class WasmBridge {
   set fileName(name: string) {
     this.doc?.setFileName(name);
     this._fileName = name;
+    this._isNewDocument = false;
     this.onFileNameChanged?.(name);
   }
 
@@ -775,7 +835,7 @@ export class WasmBridge {
 
 
   get isNewDocument(): boolean {
-    return this._fileName === '새 문서.hwp';
+    return this._isNewDocument;
   }
 
   /**
@@ -1061,11 +1121,13 @@ export class WasmBridge {
   /** 승인된 공급원의 실제 프로그램을 측정·paint의 공통 문서 환경으로 선택한다. */
   async prepareDeclaredFontEnvironment(backend = 'canvas2d'): Promise<boolean> {
     const doc = this.doc;
-    // 새 조판 참여는 Canvas2D 연결에 한정하고 이전 자동 환경의 해제도 처리한다.
+    // Browser-local programs are shared by Canvas2D and CanvasKit. The optional
+    // host layout provider remains scoped to Canvas2D, including its teardown.
     if (!doc) return false;
     const useHost = backend === 'canvas2d' && hostFontLayoutEnabled();
+    const useLocal = !hasHostFontProvider() && (backend === 'canvas2d' || backend === 'canvaskit');
     const restoreHost = this.hasHostFontLayoutEnvironment && !useHost;
-    if (!restoreHost && (backend !== 'canvas2d' || (hasHostFontProvider() && !useHost))) return false;
+    if (!restoreHost && !useHost && !useLocal) return false;
     const api = doc as unknown as Partial<DocumentFontEnvironmentApi>;
     if (typeof api.getDocumentFontSelectionPlan !== 'function'
       || typeof api.buildFontEnvironmentFromAvailablePrograms !== 'function'
@@ -1083,7 +1145,6 @@ export class WasmBridge {
     const preparePrograms = useHost ? prepareDeclaredHostFontPrograms
       : (nextPlan: DocumentFontSelectionPlan, guard: () => boolean) =>
         prepareDeclaredFontPrograms(nextPlan, guard, inspectFontSymbols);
-    const useLocal = !hasHostFontProvider() && backend === 'canvas2d';
     const programs = useHost || useLocal
       ? await preparePrograms(plan, current) : { programs: [], publicFallbackBlockedSources: [] };
     if (!current()) return false;
@@ -1198,7 +1259,7 @@ export class WasmBridge {
     const paint = () => withCanvasFontResolution(this.hostCanvasFonts, operation);
     if (!this.doc || !hostFontLayoutEnabled() || !getHostFontState().count) return paint();
     return this.hostCanvasFonts.withPageOutlines(
-      collectHostFontRequests(previewTree ?? this.getPageLayerTreeObject(pageNum)), this.doc, paint);
+      collectHostFontRequests(previewTree ?? this.getPageLayerTreeObject(pageNum, 'screen', { forScreenReplay: true })), this.doc, paint);
   }
 
   renderPageToCanvas(pageNum: number, canvas: HTMLCanvasElement, scale = 1.0): void {
@@ -1307,6 +1368,10 @@ export class WasmBridge {
     return '{"pageWidth":0,"pageHeight":0,"profile":"screen","buildOptions":{"showTransparentBorders":false,"clipEnabled":true},"debugOptions":{"debugOverlay":false},"outputOptions":{"showParagraphMarks":false,"showControlCodes":false,"showTransparentBorders":false,"clipEnabled":true,"debugOverlay":false},"root":{"kind":"leaf","bounds":{"x":0,"y":0,"width":0,"height":0},"ops":[]}}';
   }
 
+  getScreenPageChanges(since: string): ScreenPageChanges | null {
+    return readScreenPageChanges(this.doc, since);
+  }
+
   /**
    * 페이지가 그리는 그림들의 신원 키만 받는다 (Task #3315).
    *
@@ -1337,9 +1402,10 @@ export class WasmBridge {
   getPageFlowImageOps(pageNum: number): string | null {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     const d = this.doc as unknown as { getPageFlowImageOps?: (p: number) => string };
-    if (typeof d.getPageFlowImageOps !== 'function') return null;
     try {
-      return d.getPageFlowImageOps(pageNum);
+      const metrics = this.canvasMetricDocument();
+      if (metrics?.canvasMetricsActive()) return metrics.getCanvasPageFlowImageOps?.(pageNum) ?? null;
+      return d.getPageFlowImageOps?.(pageNum) ?? null;
     } catch {
       return null;
     }
@@ -1380,18 +1446,25 @@ export class WasmBridge {
     options: LayerTreeExportOptions = {},
   ): PageLayerTree {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
-    const metrics = this.canvasMetricDocument();
-    let parsed: unknown;
-    if ((options.transport ?? 'json') === 'json' && (options.textProfile ?? 'v1Compat') === 'v1Compat'
-      && metrics?.canvasMetricsActive()) {
-      const source = this.doc as unknown as { getSourceFontBytes?: (key: string) => Uint8Array };
-      const json = metrics.getCanvasPageLayerTree(pageNum, profile, typeof source.getSourceFontBytes === 'function');
-      try { parsed = JSON.parse(json); }
-      catch (error) { throw new Error(`[WasmBridge] PageLayerTree JSON parse 실패 (page=${pageNum}): ${error}`); }
-    } else {
-      // Typed/strict exports keep the Rust portable-metrics guard; never switch layout authority silently.
-      parsed = readLayerTreeTransport(this.doc, pageNum, profile, options, this.layerResourceStore);
+    const document = this.doc;
+    const compatJson = (options.transport ?? 'json') === 'json'
+      && (options.textProfile ?? 'v1Compat') === 'v1Compat';
+    const metrics = compatJson ? this.canvasMetricDocument() : null;
+    const canvas = metrics?.canvasMetricsActive() ?? false;
+    const load = () => {
+      // Typed/strict exports retain the portable-metrics guard.
+      const parsed = canvas && metrics
+        ? readCanvasLayerTree(metrics, pageNum, profile, options)
+        : readLayerTreeTransport(document, pageNum, profile, options, this.layerResourceStore);
+      return this.validateLayerTree(parsed, pageNum, profile);
+    };
+    if (options.forScreenReplay === true && profile === 'screen' && compatJson) {
+      return this.screenLayerCache.read(document, pageNum, canvas, load);
     }
+    return load();
+  }
+
+  private validateLayerTree(parsed: unknown, pageNum: number, profile: LayerRenderProfile): PageLayerTree {
     if (!parsed || typeof parsed !== 'object') {
       throw new Error(`[WasmBridge] PageLayerTree JSON shape 오류 (page=${pageNum}): object가 아닙니다`);
     }
@@ -1453,6 +1526,8 @@ export class WasmBridge {
   }
 
   clearLayerResourceCache(): void {
+    this.screenLayerCache.clear();
+    this.screenQueryCache.clear();
     this.layerResourceStore.clear();
   }
 
@@ -1514,6 +1589,8 @@ export class WasmBridge {
 
   getPageOverlayImages(pageNum: number): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    const metrics = this.canvasMetricDocument();
+    if (metrics?.canvasMetricsActive()) return metrics.getCanvasPageOverlayImages?.(pageNum) ?? '';
     const d = this.doc as unknown as { getPageOverlayImages?: (p: number) => string };
     if (typeof d.getPageOverlayImages === 'function') {
       return d.getPageOverlayImages(pageNum);
@@ -1551,7 +1628,7 @@ export class WasmBridge {
       + ':' + digits(Math.abs(offset) % 60);
     // 로드 경로와 편집기의 문서명은 유지하고 인쇄 바닥글에는 파일명만 넘긴다.
     const leaf = this.fileName.split(/[/\\]/).pop()?.replace(/\p{Cc}/gu, '') ?? '';
-    const fileName = leaf.trim() ? Array.from(leaf).slice(0, 255).join('') : '문서.hwp';
+    const fileName = leaf.trim() ? Array.from(leaf).slice(0, 255).join('') : `${t('ui.document.defaultBaseName')}.hwp`;
     doc.setPrintJobContext(JSON.stringify({ fileName, printedAt: local + zone }));
     try {
       return operation();
@@ -1593,9 +1670,22 @@ export class WasmBridge {
     ));
   }
 
+  /** `getCursorRectOnLine` 의 셀 경로판(표 안의 표 칸) — 줄 시작/끝 캐럿. */
+  getCursorRectOnLineByPath(
+    sec: number,
+    parentPara: number,
+    pathJson: string,
+    lineIndex: number,
+    atEnd: boolean,
+  ): CursorRect {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return JSON.parse((this.doc as any).getCursorRectOnLineByPath(sec, parentPara, pathJson, lineIndex, atEnd));
+  }
+
   hitTest(pageNum: number, x: number, y: number): HitTestResult {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
-    return JSON.parse(this.doc.hitTest(pageNum, x, y));
+    return this.screenQueryCache.hitTest(this.doc, pageNum, x, y);
   }
 
   hitTestBodyFootnoteMarker(pageNum: number, x: number, y: number): BodyFootnoteMarkerHit {
@@ -1671,6 +1761,12 @@ export class WasmBridge {
     return (this.doc as any).insertColumnBreak(sec, para, charOffset);
   }
 
+  /** 표 셀(중첩 포함) 문단 단 나누기(#9747). 반환 `{ok, cellParaIndex, charOffset}`. */
+  insertColumnBreakByPath(sec: number, parentPara: number, pathJson: string, charOffset: number): string {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return (this.doc as any).insertColumnBreakByPath(sec, parentPara, pathJson, charOffset);
+  }
+
   getColumnDef(sec: number): { columnCount: number; columnType: number; sameWidth: boolean; spacing: number } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse((this.doc as any).getColumnDef(sec));
@@ -1679,6 +1775,12 @@ export class WasmBridge {
   insertNewNumber(sec: number, para: number, charOffset: number, startNum: number): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return (this.doc as any).insertNewNumber(sec, para, charOffset, startNum);
+  }
+
+  /** 표 셀(중첩 포함) 문단 새 번호(쪽 번호)(#9747). `charOffset` 은 캐럿 자리(인라인 개체도 한 칸). 반환 `{ok, controlIdx}`. */
+  insertNewNumberByPath(sec: number, parentPara: number, pathJson: string, charOffset: number, startNum: number): string {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return (this.doc as any).insertNewNumberByPath(sec, parentPara, pathJson, charOffset, startNum);
   }
 
   setColumnDef(sec: number, columnCount: number, columnType: number, sameWidth: number, spacingHu: number): string {
@@ -1706,8 +1808,9 @@ export class WasmBridge {
     return this.doc.getTextRange(sec, para, charOffset, count);
   }
 
-  getParagraphLength(sec: number, para: number): number {
+  getParagraphLength(sec: number, para: number, atCaret = false): number {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    if (atCaret && typeof this.doc.getLogicalLength === 'function') return this.doc.getLogicalLength(sec, para);
     return this.doc.getParagraphLength(sec, para);
   }
 
@@ -1802,6 +1905,17 @@ export class WasmBridge {
     } catch { return []; }
   }
 
+  /** 문단 내 컨트롤의 캐럿 논리 위치 배열 반환 */
+  getControlLogicalPositions(sec: number, para: number): number[] {
+    if (!this.doc) return [];
+    if (typeof this.doc.getControlLogicalPositions !== 'function') {
+      return this.getControlTextPositions(sec, para);
+    }
+    try {
+      return JSON.parse(this.doc.getControlLogicalPositions(sec, para));
+    } catch { return []; }
+  }
+
   /** 본문 텍스트 오프셋을 글자처럼 취급한 개체까지 한 칸씩 센 논리 오프셋으로 바꾼다. */
   textToLogicalOffset(sec: number, para: number, textOffset: number): number {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
@@ -1827,6 +1941,17 @@ export class WasmBridge {
     return JSON.parse(this.doc.navigateNextEditable(sec, para, charOffset, delta, contextJson));
   }
 
+  /**
+   * ←/→ 가 글자처럼 취급한 표를 지나는 자리면 옮겨 갈 캐럿 자리 (#9748). 조회만 한다.
+   * `cellPathJson` 이 `"[]"` 이면 본문 문단 `parentPara` 자리. 결과 `cellPath` 가 비면 본문 문단 `parentParaIndex`.
+   */
+  getHorizontalTableStep(
+    sec: number, parentPara: number, cellPathJson: string, charOffset: number, delta: number,
+  ): { moved: boolean; kind?: 'enter' | 'exit' | 'after'; parentParaIndex?: number; cellPath?: CellPathEntry[]; charOffset?: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(this.doc.getHorizontalTableStep(sec, parentPara, cellPathJson, charOffset, delta));
+  }
+
   // ─── 셀 편집 API ─────────────────────────────────────────
 
   getCursorRectInCell(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number): CursorRect {
@@ -1834,12 +1959,58 @@ export class WasmBridge {
     return JSON.parse(this.doc.getCursorRectInCell(sec, parentPara, controlIdx, cellIdx, cellParaIdx, charOffset));
   }
 
-  insertTextInCell(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number, text: string): string {
+  /** Scalar cell APIs remain public; editor carets include inline object slots. */
+  private cellCaretPathIfInline(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, atCaret: boolean): string | null {
+    if (!atCaret) return null;
+    const path = JSON.stringify([{ controlIndex: controlIdx, cellIndex: cellIdx, cellParaIndex: cellParaIdx }]);
+    return this.cellHasInlineCaretSlots(sec, parentPara, path) ? path : null;
+  }
+
+  private cellHasInlineCaretSlots(sec: number, parentPara: number, pathJson: string): boolean {
+    return !!this.doc && typeof this.doc.getCellLogicalLengthByPath === 'function'
+      && this.doc.getCellLogicalLengthByPath(sec, parentPara, pathJson)
+        !== this.doc.getCellParagraphLengthByPath(sec, parentPara, pathJson);
+  }
+
+  private cellRangeHasInlineCaretSlots(sec: number, parentPara: number, pathJson: string, startPara: number, endPara: number): boolean {
+    const path = JSON.parse(pathJson) as { controlIndex: number; cellIndex: number; cellParaIndex: number }[];
+    if (path.length === 0) return false;
+    return [startPara, endPara].some(para => {
+      const boundary = path.map((entry, index) => index === path.length - 1 ? { ...entry, cellParaIndex: para } : entry);
+      return this.cellHasInlineCaretSlots(sec, parentPara, JSON.stringify(boundary));
+    });
+  }
+
+  private bodyRangeHasInlineCaretSlots(sec: number, startPara: number, endPara: number): boolean {
+    return !!this.doc && typeof this.doc.getLogicalLength === 'function'
+      && [startPara, endPara].some(para => this.doc!.getLogicalLength(sec, para) !== this.doc!.getParagraphLength(sec, para));
+  }
+
+  hasBodyInlineCaretSlots(sec: number, para: number): boolean {
+    return this.bodyRangeHasInlineCaretSlots(sec, para, para);
+  }
+
+  /** Convert editor selection boundaries before reading or changing scalar character styles. */
+  textOffsetAtCaret(sec: number, para: number, offset: number, cellPath?: string): number {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    if (cellPath !== undefined) {
+      if (!this.cellHasInlineCaretSlots(sec, para, cellPath)) return offset;
+      if (offset < 0 || offset > this.doc.getCellLogicalLengthByPath(sec, para, cellPath)) throw new Error('셀 캐럿 범위 초과');
+      return [...this.doc.getTextAtCellCaretByPath(sec, para, cellPath, 0, offset)].length;
+    }
+    if (!this.hasBodyInlineCaretSlots(sec, para)) return offset;
+    if (offset < 0 || offset > this.doc.getLogicalLength(sec, para)) throw new Error('본문 캐럿 범위 초과');
+    return this.doc.logicalToTextOffset(sec, para, offset);
+  }
+
+  insertTextInCell(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number, text: string, atCaret = false): string {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    const path = this.cellCaretPathIfInline(sec, parentPara, controlIdx, cellIdx, cellParaIdx, atCaret);
+    if (path) return this.doc.replaceTextAtCellCaretByPath(sec, parentPara, path, charOffset, 0, text);
     return this.doc.insertTextInCell(sec, parentPara, controlIdx, cellIdx, cellParaIdx, charOffset, text);
   }
 
-  insertTextInCellDeferredPagination(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number, text: string): DeferredCellTextMutationResult {
+  insertTextInCellDeferredPagination(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number, text: string, atCaret = false): DeferredCellTextMutationResult {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     const d = this.doc as unknown as {
       insertTextInCellDeferredPagination?: (
@@ -1854,7 +2025,10 @@ export class WasmBridge {
     };
     let raw: string;
     let paginationDeferred = false;
-    if (typeof d.insertTextInCellDeferredPagination === 'function') {
+    const path = this.cellCaretPathIfInline(sec, parentPara, controlIdx, cellIdx, cellParaIdx, atCaret);
+    if (path) {
+      raw = this.doc.replaceTextAtCellCaretByPath(sec, parentPara, path, charOffset, 0, text);
+    } else if (typeof d.insertTextInCellDeferredPagination === 'function') {
       raw = d.insertTextInCellDeferredPagination(sec, parentPara, controlIdx, cellIdx, cellParaIdx, charOffset, text);
       paginationDeferred = true;
     } else {
@@ -1898,6 +2072,7 @@ export class WasmBridge {
     charOffset: number,
     deleteCount: number,
     text: string,
+    atCaret = false,
   ): DeferredCellTextMutationResult {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     const d = this.doc as unknown as {
@@ -1915,7 +2090,10 @@ export class WasmBridge {
 
     let raw: string;
     let paginationDeferred = false;
-    if (typeof d.replaceTextInCellDeferredPagination === 'function') {
+    const path = this.cellCaretPathIfInline(sec, parentPara, controlIdx, cellIdx, cellParaIdx, atCaret);
+    if (path) {
+      raw = this.doc.replaceTextAtCellCaretByPath(sec, parentPara, path, charOffset, deleteCount, text);
+    } else if (typeof d.replaceTextInCellDeferredPagination === 'function') {
       raw = d.replaceTextInCellDeferredPagination(
         sec,
         parentPara,
@@ -1981,12 +2159,14 @@ export class WasmBridge {
     };
   }
 
-  deleteTextInCell(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number, count: number): string {
+  deleteTextInCell(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number, count: number, atCaret = false): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    const path = this.cellCaretPathIfInline(sec, parentPara, controlIdx, cellIdx, cellParaIdx, atCaret);
+    if (path) return this.doc.replaceTextAtCellCaretByPath(sec, parentPara, path, charOffset, count, '');
     return this.doc.deleteTextInCell(sec, parentPara, controlIdx, cellIdx, cellParaIdx, charOffset, count);
   }
 
-  deleteTextInCellDeferredPagination(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number, count: number): DeferredCellTextMutationResult {
+  deleteTextInCellDeferredPagination(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number, count: number, atCaret = false): DeferredCellTextMutationResult {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     const d = this.doc as unknown as {
       deleteTextInCellDeferredPagination?: (
@@ -2001,7 +2181,10 @@ export class WasmBridge {
     };
     let raw: string;
     let paginationDeferred = false;
-    if (typeof d.deleteTextInCellDeferredPagination === 'function') {
+    const path = this.cellCaretPathIfInline(sec, parentPara, controlIdx, cellIdx, cellParaIdx, atCaret);
+    if (path) {
+      raw = this.doc.replaceTextAtCellCaretByPath(sec, parentPara, path, charOffset, count, '');
+    } else if (typeof d.deleteTextInCellDeferredPagination === 'function') {
       raw = d.deleteTextInCellDeferredPagination(sec, parentPara, controlIdx, cellIdx, cellParaIdx, charOffset, count);
       paginationDeferred = true;
     } else {
@@ -2049,8 +2232,9 @@ export class WasmBridge {
   }
 
   /** deleteRangeInCell 의 cellPath 변형 — 중첩 표 셀의 선택 삭제가 최내곽 셀을 대상으로 한다. */
-  deleteRangeInCellByPath(sec: number, parentPara: number, pathJson: string, startPara: number, startOffset: number, endPara: number, endOffset: number): string {
+  deleteRangeInCellByPath(sec: number, parentPara: number, pathJson: string, startPara: number, startOffset: number, endPara: number, endOffset: number, atCaret = false): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    if (atCaret) return this.doc.deleteRangeInCellByPathLogical(sec, parentPara, pathJson, startPara, startOffset, endPara, endOffset);
     return (this.doc as any).deleteRangeInCellByPath(sec, parentPara, pathJson, startPara, startOffset, endPara, endOffset);
   }
 
@@ -2064,8 +2248,10 @@ export class WasmBridge {
     return (this.doc as any).mergeParagraphInCellByPath(sec, parentPara, pathJson);
   }
 
-  getTextInCell(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number, count: number): string {
+  getTextInCell(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number, count: number, atCaret = false): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    const path = this.cellCaretPathIfInline(sec, parentPara, controlIdx, cellIdx, cellParaIdx, atCaret);
+    if (path) return this.doc.getTextAtCellCaretByPath(sec, parentPara, path, charOffset, count);
     return this.doc.getTextInCell(sec, parentPara, controlIdx, cellIdx, cellParaIdx, charOffset, count);
   }
 
@@ -2075,8 +2261,10 @@ export class WasmBridge {
     return (this.doc as any).getTextInCellByPath(sec, parentPara, pathJson, charOffset, count);
   }
 
-  getCellParagraphLength(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number): number {
+  getCellParagraphLength(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, atCaret = false): number {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    if (atCaret) return this.getCellParagraphLengthByPath(sec, parentPara,
+      JSON.stringify([{ controlIndex: controlIdx, cellIndex: cellIdx, cellParaIndex: cellParaIdx }]), true);
     return this.doc.getCellParagraphLength(sec, parentPara, controlIdx, cellIdx, cellParaIdx);
   }
 
@@ -2090,8 +2278,9 @@ export class WasmBridge {
     return this.doc.getCellParagraphCountByPath(sec, parentPara, pathJson);
   }
 
-  getCellParagraphLengthByPath(sec: number, parentPara: number, pathJson: string): number {
+  getCellParagraphLengthByPath(sec: number, parentPara: number, pathJson: string, atCaret = false): number {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    if (atCaret) return this.doc.getCellLogicalLengthByPath(sec, parentPara, pathJson);
     return this.doc.getCellParagraphLengthByPath(sec, parentPara, pathJson);
   }
 
@@ -2110,6 +2299,13 @@ export class WasmBridge {
   getLineInfoInCell(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number): LineInfo {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.getLineInfoInCell(sec, parentPara, controlIdx, cellIdx, cellParaIdx, charOffset));
+  }
+
+  /** 셀 경로(표 안의 표 칸) 문단의 줄 정보. 한 단계 경로는 `getLineInfoInCell` 과 같다. */
+  getLineInfoInCellByPath(sec: number, parentPara: number, pathJson: string, charOffset: number): LineInfo {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return JSON.parse((this.doc as any).getLineInfoInCellByPath(sec, parentPara, pathJson, charOffset));
   }
 
   /**
@@ -2195,6 +2391,21 @@ export class WasmBridge {
     return JSON.parse(this.doc.deleteTableControl(sec, parentPara, controlIdx));
   }
 
+  /** 표 셀·글상자 안의 표 컨트롤을 소유 경로로 삭제한다. */
+  deleteCellTableControlByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    innerControlIdx: number,
+  ): { ok: boolean } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(
+      this.doc.deleteCellTableControlByPath(
+        sec, parentPara, JSON.stringify(cellPath), innerControlIdx,
+      ),
+    );
+  }
+
   getCellProperties(sec: number, parentPara: number, controlIdx: number, cellIdx: number): CellProperties {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.getCellProperties(sec, parentPara, controlIdx, cellIdx));
@@ -2211,6 +2422,19 @@ export class WasmBridge {
       getCellOwnProperties(sec: number, parentPara: number, controlIdx: number, cellIdx: number): string;
     };
     return JSON.parse(doc.getCellOwnProperties(sec, parentPara, controlIdx, cellIdx));
+  }
+
+  getCellOwnPropertiesByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    cellIdx: number,
+  ): CellProperties {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    const doc = this.doc as unknown as {
+      getCellOwnPropertiesByPath(sec: number, parentPara: number, pathJson: string, cellIdx: number): string;
+    };
+    return JSON.parse(doc.getCellOwnPropertiesByPath(sec, parentPara, JSON.stringify(cellPath), cellIdx));
   }
 
   setCellProperties(
@@ -2243,15 +2467,36 @@ export class WasmBridge {
     return JSON.parse(this.doc.setCellProperties(sec, parentPara, controlIdx, cellIdx, JSON.stringify(props)));
   }
 
+  setCellPropertiesByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    cellIdx: number,
+    props: Partial<CellProperties>,
+  ): ReturnType<WasmBridge['setCellProperties']> {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(
+      this.doc.setCellPropertiesByPath(
+        sec, parentPara, JSON.stringify(cellPath), cellIdx, JSON.stringify(props),
+      ),
+    );
+  }
+
   /**
    * [#5959] 셀 테두리/배경 역연산 경로가 이 wasm 조합에 실려 있는가.
    *
    * 구버전 wasm 은 applyCellBorderFillIds 가 없다 — probe 통과 전에 캡처·뮤테이션을
    * 하면 undo 불능 상태로 문서만 오염된다(#5951 스크우 probe 선례).
    */
-  hasCellBorderFillInverse(): boolean {
-    const doc = this.doc as unknown as { applyCellBorderFillIds?: unknown };
-    return !!doc && typeof doc.applyCellBorderFillIds === 'function';
+  hasCellBorderFillInverse(nested = false): boolean {
+    const doc = this.doc as unknown as {
+      applyCellBorderFillIds?: unknown;
+      applyCellBorderFillIdsByPath?: unknown;
+    };
+    if (!doc) return false;
+    return nested
+      ? typeof doc.applyCellBorderFillIdsByPath === 'function'
+      : typeof doc.applyCellBorderFillIds === 'function';
   }
 
   /** [#5959] execute 의 변경 기록을 되돌린다 — 스타일 테이블은 건드리지 않는다. */
@@ -2276,6 +2521,22 @@ export class WasmBridge {
       applyCellBorderFillIds(sec: number, parentPara: number, controlIdx: number, json: string): string;
     };
     return JSON.parse(doc.applyCellBorderFillIds(sec, parentPara, controlIdx, JSON.stringify(payload)));
+  }
+
+  /** [#9146] 중첩 표 셀·zone border_fill_id 직접 대입 (undo·redo 전용). */
+  applyCellBorderFillIdsByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    payload: Parameters<WasmBridge['applyCellBorderFillIds']>[3],
+  ): { ok: boolean } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    const doc = this.doc as unknown as {
+      applyCellBorderFillIdsByPath(sec: number, parentPara: number, pathJson: string, json: string): string;
+    };
+    return JSON.parse(
+      doc.applyCellBorderFillIdsByPath(sec, parentPara, JSON.stringify(cellPath), JSON.stringify(payload)),
+    );
   }
 
   discardBorderPaintUndo(id: number): void {
@@ -2334,6 +2595,38 @@ export class WasmBridge {
     ));
   }
 
+  setCellZonePropertiesByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    range: { startRow: number; startCol: number; endRow: number; endCol: number },
+    props: Partial<CellProperties>,
+  ): ReturnType<WasmBridge['setCellZoneProperties']> {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    const doc = this.doc as unknown as {
+      setCellZonePropertiesByPath(
+        sec: number,
+        parentPara: number,
+        pathJson: string,
+        startRow: number,
+        startCol: number,
+        endRow: number,
+        endCol: number,
+        json: string,
+      ): string;
+    };
+    return JSON.parse(doc.setCellZonePropertiesByPath(
+      sec,
+      parentPara,
+      JSON.stringify(cellPath),
+      range.startRow,
+      range.startCol,
+      range.endRow,
+      range.endCol,
+      JSON.stringify(props),
+    ));
+  }
+
   resizeTableCells(
     sec: number, parentPara: number, controlIdx: number,
     updates: TableCellResizeUpdate[],
@@ -2359,6 +2652,55 @@ export class WasmBridge {
     );
   }
 
+  equalizeTableCellSizes(
+    sec: number, parentPara: number, controlIdx: number,
+    startRow: number, startCol: number, endRow: number, endCol: number,
+    axis: 'width' | 'height',
+  ): { ok: boolean; changed: boolean; rowCount: number; colCount: number; cellMap: number[] } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(this.doc.equalizeTableCellSizes(sec, parentPara, controlIdx, startRow, startCol, endRow, endCol, axis));
+  }
+
+  equalizeTableCellSizesByPath(
+    sec: number, parentPara: number, path: CellPathLike,
+    startRow: number, startCol: number, endRow: number, endCol: number,
+    axis: 'width' | 'height',
+  ): { ok: boolean; changed: boolean; rowCount: number; colCount: number; cellMap: number[] } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(this.doc.equalizeTableCellSizesByPath(sec, parentPara, JSON.stringify(path), startRow, startCol, endRow, endCol, axis));
+  }
+
+  /**
+   * [#10403] 표 개체 손잡이(e·s·se) 끌기 — 표 전체를 새 표 크기(HWPUNIT, 선언 크기)로 비례 조절한다.
+   * 0 이하인 방향은 그대로. 열 최소·줄 최소·표 안의 표 규칙은 엔진(한/글 2022 실측).
+   * `pathJson` 은 `resizeTableCellsByPath` 와 같다(깊이 1 이면 본문 표).
+   */
+  scaleTableByPath(
+    sec: number, parentPara: number, pathJson: string, newWidth: number, newHeight: number,
+  ): { ok: boolean; changed?: boolean } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(
+      this.doc.scaleTableByPath(sec, parentPara, pathJson, Math.round(newWidth), Math.round(newHeight)),
+    );
+  }
+
+  canMoveStandaloneTable(sec: number, parentPara: number, controlIdx: number): boolean {
+    return (this.doc as any)?.canMoveStandaloneTable?.(sec, parentPara, controlIdx) ?? false;
+  }
+
+  moveInlineControl(
+    source: import('../engine/inline-control-drag').InlineSource,
+    destination: import('../engine/inline-control-drag').InlineDestination,
+  ): import('../engine/inline-control-drag').InlineMove {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(this.doc.moveInlineControl(JSON.stringify(source), JSON.stringify(destination)));
+  }
+
+  moveStandaloneTable(sec: number, parentPara: number, controlIdx: number, beforePara: number): { ok: boolean; ppi: number; ci: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse((this.doc as any).moveStandaloneTable(sec, parentPara, controlIdx, beforePara));
+  }
+
   moveTableOffset(sec: number, parentPara: number, controlIdx: number, deltaH: number, deltaV: number): { ok: boolean; ppi: number; ci: number } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.moveTableOffset(sec, parentPara, controlIdx, deltaH, deltaV));
@@ -2367,6 +2709,11 @@ export class WasmBridge {
   getTableProperties(sec: number, parentPara: number, controlIdx: number): TableProperties {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.getTableProperties(sec, parentPara, controlIdx));
+  }
+
+  getTablePropertiesByPath(sec: number, parentPara: number, cellPath: CellPathLike): TableProperties {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(this.doc.getTablePropertiesByPath(sec, parentPara, JSON.stringify(cellPath)));
   }
 
   getTableSignature(sec: number, parentPara: number, controlIdx: number): string {
@@ -2383,14 +2730,56 @@ export class WasmBridge {
     return JSON.parse(this.doc.setTableProperties(sec, parentPara, controlIdx, JSON.stringify(props)));
   }
 
+  setTablePropertiesByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    props: Partial<TableProperties>,
+  ): { ok: boolean } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(
+      this.doc.setTablePropertiesByPath(sec, parentPara, JSON.stringify(cellPath), JSON.stringify(props)),
+    );
+  }
+
   mergeTableCells(sec: number, parentPara: number, controlIdx: number, startRow: number, startCol: number, endRow: number, endCol: number): { ok: boolean; cellCount: number } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.mergeTableCells(sec, parentPara, controlIdx, startRow, startCol, endRow, endCol));
   }
 
+  mergeTableCellsByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    startRow: number,
+    startCol: number,
+    endRow: number,
+    endCol: number,
+  ): { ok: boolean; cellCount: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(
+      this.doc.mergeTableCellsByPath(
+        sec, parentPara, JSON.stringify(cellPath), startRow, startCol, endRow, endCol,
+      ),
+    );
+  }
+
   splitTableCell(sec: number, parentPara: number, controlIdx: number, row: number, col: number): { ok: boolean; cellCount: number } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.splitTableCell(sec, parentPara, controlIdx, row, col));
+  }
+
+  splitTableCellByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    row: number,
+    col: number,
+  ): { ok: boolean; cellCount: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(
+      this.doc.splitTableCellByPath(sec, parentPara, JSON.stringify(cellPath), row, col),
+    );
   }
 
   splitTableCellInto(
@@ -2404,6 +2793,25 @@ export class WasmBridge {
     return JSON.parse((this.doc as any).splitTableCellInto(sec, parentPara, controlIdx, row, col, nRows, mCols, equalRowHeight, mergeFirst));
   }
 
+  splitTableCellIntoByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    row: number,
+    col: number,
+    nRows: number,
+    mCols: number,
+    equalRowHeight: boolean,
+    mergeFirst: boolean,
+  ): { ok: boolean; cellCount: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(
+      this.doc.splitTableCellIntoByPath(
+        sec, parentPara, JSON.stringify(cellPath), row, col, nRows, mCols, equalRowHeight, mergeFirst,
+      ),
+    );
+  }
+
   splitTableCellsInRange(
     sec: number, parentPara: number, controlIdx: number,
     startRow: number, startCol: number, endRow: number, endCol: number,
@@ -2412,6 +2820,26 @@ export class WasmBridge {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return JSON.parse((this.doc as any).splitTableCellsInRange(sec, parentPara, controlIdx, startRow, startCol, endRow, endCol, nRows, mCols, equalRowHeight));
+  }
+
+  splitTableCellsInRangeByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    startRow: number,
+    startCol: number,
+    endRow: number,
+    endCol: number,
+    nRows: number,
+    mCols: number,
+    equalRowHeight: boolean,
+  ): { ok: boolean; cellCount: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(
+      this.doc.splitTableCellsInRangeByPath(
+        sec, parentPara, JSON.stringify(cellPath), startRow, startCol, endRow, endCol, nRows, mCols, equalRowHeight,
+      ),
+    );
   }
 
   copyTableCellsTransposed(
@@ -2487,6 +2915,23 @@ export class WasmBridge {
     return JSON.parse(this.doc.mergeTableWithNext(sec, parentPara, controlIdx));
   }
 
+  /** 경로가 가리키는 표를 지정 행에서 나눈다 (`splitTable`의 경로판). 두 표는 같은 칸에 남는다. */
+  splitTableByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    atRow: number,
+  ): { ok: boolean; frontRows: number; backCellParaIdx: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(this.doc.splitTableByPath(sec, parentPara, JSON.stringify(cellPath), atRow));
+  }
+
+  /** 경로가 가리키는 표에 같은 칸의 다음 표를 이어 붙인다 (`mergeTableWithNext`의 경로판). */
+  mergeTableWithNextByPath(sec: number, parentPara: number, cellPath: CellPathLike): { ok: boolean; rowCount: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(this.doc.mergeTableWithNextByPath(sec, parentPara, JSON.stringify(cellPath)));
+  }
+
   insertTableRow(sec: number, parentPara: number, controlIdx: number, rowIdx: number, below: boolean): { ok: boolean; rowCount: number; colCount: number } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.insertTableRow(sec, parentPara, controlIdx, rowIdx, below));
@@ -2505,6 +2950,56 @@ export class WasmBridge {
   deleteTableColumn(sec: number, parentPara: number, controlIdx: number, colIdx: number): { ok: boolean; rowCount: number; colCount: number } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.deleteTableColumn(sec, parentPara, controlIdx, colIdx));
+  }
+
+  insertTableRowByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    rowIdx: number,
+    below: boolean,
+  ): { ok: boolean; rowCount: number; colCount: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(
+      this.doc.insertTableRowByPath(sec, parentPara, JSON.stringify(cellPath), rowIdx, below),
+    );
+  }
+
+  insertTableColumnByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    colIdx: number,
+    right: boolean,
+  ): { ok: boolean; rowCount: number; colCount: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(
+      this.doc.insertTableColumnByPath(sec, parentPara, JSON.stringify(cellPath), colIdx, right),
+    );
+  }
+
+  deleteTableRowByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    rowIdx: number,
+  ): { ok: boolean; rowCount: number; colCount: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(
+      this.doc.deleteTableRowByPath(sec, parentPara, JSON.stringify(cellPath), rowIdx),
+    );
+  }
+
+  deleteTableColumnByPath(
+    sec: number,
+    parentPara: number,
+    cellPath: CellPathLike,
+    colIdx: number,
+  ): { ok: boolean; rowCount: number; colCount: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse(
+      this.doc.deleteTableColumnByPath(sec, parentPara, JSON.stringify(cellPath), colIdx),
+    );
   }
 
   createTable(sec: number, para: number, charOffset: number, rows: number, cols: number): { ok: boolean; paraIdx: number; controlIdx: number } {
@@ -2625,7 +3120,7 @@ export class WasmBridge {
   // ── 그림 속성 API ─────────────────────────────────────
   getPageControlLayout(pageNum: number): { controls: import('./types').ControlLayoutItem[] } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
-    return JSON.parse(this.doc.getPageControlLayout(pageNum));
+    return this.screenQueryCache.controls(this.doc, pageNum);
   }
 
   getPictureProperties(sec: number, para: number, ci: number): import('./types').PictureProperties {
@@ -2879,7 +3374,7 @@ export class WasmBridge {
     para: number,
     ci: number,
     operation: string,
-  ): { ok: boolean; zOrder?: number; moves?: { ppi: number; ci: number; before: number; after: number }[] } {
+  ): { ok: boolean; zOrder?: number; moves?: { ppi: number; ci: number; before: number; after: number; kind?: 'equation' }[] } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.changeShapeZOrder(sec, para, ci, operation));
   }
@@ -2958,7 +3453,7 @@ export class WasmBridge {
     return JSON.parse((this.doc as any).insertTextInFootnote(sec, para, controlIdx, fnParaIdx, charOffset, text));
   }
 
-  deleteTextInFootnote(sec: number, para: number, controlIdx: number, fnParaIdx: number, charOffset: number, count: number): { ok: boolean; charOffset: number; deletedText: string } {
+  deleteTextInFootnote(sec: number, para: number, controlIdx: number, fnParaIdx: number, charOffset: number, count: number): { ok: boolean; charOffset: number; deletedText: string; restoreText?: string } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse((this.doc as any).deleteTextInFootnote(sec, para, controlIdx, fnParaIdx, charOffset, count));
   }
@@ -3158,8 +3653,9 @@ export class WasmBridge {
     return JSON.parse((this.doc as any).getSelectionRectsInFootnote(pageNum, footnoteIndex, startFnPara, startOffset, endFnPara, endOffset));
   }
 
-  deleteRange(sec: number, startPara: number, startOffset: number, endPara: number, endOffset: number): { ok: boolean; paraIdx: number; charOffset: number } {
+  deleteRange(sec: number, startPara: number, startOffset: number, endPara: number, endOffset: number, atCaret = false): { ok: boolean; paraIdx: number; charOffset: number } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    if (atCaret && this.bodyRangeHasInlineCaretSlots(sec, startPara, endPara)) return JSON.parse(this.doc.deleteRangeLogical(sec, startPara, startOffset, endPara, endOffset));
     return JSON.parse(this.doc.deleteRange(sec, startPara, startOffset, endPara, endOffset));
   }
 
@@ -3170,33 +3666,58 @@ export class WasmBridge {
 
   // ─── 클립보드 API ──────────────────────────────────────
 
-  copySelection(sec: number, startPara: number, startOffset: number, endPara: number, endOffset: number): string {
+  private markLogicalCopy(result: string): string {
+    return JSON.stringify({ ...JSON.parse(result), logicalSelection: true });
+  }
+
+  getClipboardHtml(): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return this.doc.getClipboardHtml();
+  }
+
+  copyTableCellRangeByPath(sec: number, para: number, pathJson: string,
+    startRow: number, startCol: number, endRow: number, endCol: number): string {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return (this.doc as any).copyTableCellRangeByPath(sec, para, pathJson, startRow, startCol, endRow, endCol);
+  }
+
+  copySelection(sec: number, startPara: number, startOffset: number, endPara: number, endOffset: number, atCaret = false): string {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    if (atCaret && this.bodyRangeHasInlineCaretSlots(sec, startPara, endPara)) return this.markLogicalCopy(this.doc.copySelectionLogical(sec, startPara, startOffset, endPara, endOffset));
     return this.doc.copySelection(sec, startPara, startOffset, endPara, endOffset);
   }
 
-  copySelectionInCell(sec: number, parentPara: number, controlIdx: number, cellIdx: number, startCellPara: number, startOffset: number, endCellPara: number, endOffset: number): string {
+  copySelectionInCell(sec: number, parentPara: number, controlIdx: number, cellIdx: number, startCellPara: number, startOffset: number, endCellPara: number, endOffset: number, atCaret = false): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    const path = JSON.stringify([{ controlIndex: controlIdx, cellIndex: cellIdx, cellParaIndex: startCellPara }]);
+    if (atCaret && this.cellRangeHasInlineCaretSlots(sec, parentPara, path, startCellPara, endCellPara)) {
+      return this.markLogicalCopy(this.doc.copySelectionInCellByPathLogical(sec, parentPara, path, startCellPara, startOffset, endCellPara, endOffset));
+    }
     return this.doc.copySelectionInCell(sec, parentPara, controlIdx, cellIdx, startCellPara, startOffset, endCellPara, endOffset);
   }
 
-  copySelectionInCellByPath(sec: number, parentPara: number, pathJson: string, startCellPara: number, startOffset: number, endCellPara: number, endOffset: number): string {
+  copySelectionInCellByPath(sec: number, parentPara: number, pathJson: string, startCellPara: number, startOffset: number, endCellPara: number, endOffset: number, atCaret = false): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    if (atCaret && this.cellRangeHasInlineCaretSlots(sec, parentPara, pathJson, startCellPara, endCellPara)) return this.markLogicalCopy(this.doc.copySelectionInCellByPathLogical(sec, parentPara, pathJson, startCellPara, startOffset, endCellPara, endOffset));
     return (this.doc as any).copySelectionInCellByPath(sec, parentPara, pathJson, startCellPara, startOffset, endCellPara, endOffset);
   }
 
-  pasteInternal(sec: number, para: number, charOffset: number): string {
+  pasteInternal(sec: number, para: number, charOffset: number, atCaret = false): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    if (atCaret && this.bodyRangeHasInlineCaretSlots(sec, para, para)) return this.doc.pasteInternalLogical(sec, para, charOffset);
     return this.doc.pasteInternal(sec, para, charOffset);
   }
 
-  pasteInternalInCell(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number): string {
+  pasteInternalInCell(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number, charOffset: number, atCaret = false): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    const path = this.cellCaretPathIfInline(sec, parentPara, controlIdx, cellIdx, cellParaIdx, atCaret);
+    if (path) return this.doc.pasteInternalInCellByPathLogical(sec, parentPara, path, charOffset);
     return this.doc.pasteInternalInCell(sec, parentPara, controlIdx, cellIdx, cellParaIdx, charOffset);
   }
 
-  pasteInternalInCellByPath(sec: number, parentPara: number, pathJson: string, charOffset: number): string {
+  pasteInternalInCellByPath(sec: number, parentPara: number, pathJson: string, charOffset: number, atCaret = false): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    if (atCaret && this.cellHasInlineCaretSlots(sec, parentPara, pathJson)) return this.doc.pasteInternalInCellByPathLogical(sec, parentPara, pathJson, charOffset);
     return (this.doc as any).pasteInternalInCellByPath(sec, parentPara, pathJson, charOffset);
   }
 
@@ -3364,6 +3885,11 @@ export class WasmBridge {
   findOrCreateFontIdForLang(lang: number, name: string): number {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return (this.doc as any).findOrCreateFontIdForLang(lang, name) as number;
+  }
+
+  resolveFontSlotIds(families: readonly (string | null)[]): (number | null)[] | null {
+    const ids = families.map((name, slot) => name === null ? null : this.findOrCreateFontIdForLang(slot, name));
+    return ids.length === 7 && ids.every(id => id === null || id >= 0) ? ids : null;
   }
 
   // ─── 문단 서식 API ──────────────────────────────────────
@@ -3591,6 +4117,13 @@ export class WasmBridge {
     return JSON.parse((this.doc as any).getCellStyleAt(sec, parentPara, controlIdx, cellIdx, cellParaIdx));
   }
 
+  /** 셀 경로(표 안의 표 칸) 문단의 스타일. 한 단계 경로는 `getCellStyleAt` 과 같다. */
+  getCellStyleAtByPath(sec: number, parentPara: number, pathJson: string): { id: number; name: string } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return JSON.parse((this.doc as any).getCellStyleAtByPath(sec, parentPara, pathJson));
+  }
+
   applyStyle(sec: number, para: number, styleId: number): { ok: boolean } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -3601,6 +4134,13 @@ export class WasmBridge {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return JSON.parse((this.doc as any).applyCellStyle(sec, parentPara, controlIdx, cellIdx, cellParaIdx, styleId));
+  }
+
+  /** 셀 경로(표 안의 표 칸) 문단에 스타일을 적용한다. 한 단계 경로는 `applyCellStyle` 과 같다. */
+  applyCellStyleByPath(sec: number, parentPara: number, pathJson: string, styleId: number): { ok: boolean } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return JSON.parse((this.doc as any).applyCellStyleByPath(sec, parentPara, pathJson, styleId));
   }
 
   // ─── 보기 옵션 API ──────────────────────────────────
@@ -3647,11 +4187,17 @@ export class WasmBridge {
   capturePictureTransform(target: Record<string, unknown>): number {
     const doc = this.doc as any;
     if (!doc || typeof doc.capturePictureTransform !== 'function'
+      || typeof doc.sealPictureTransform !== 'function'
       || typeof doc.swapPictureTransform !== 'function'
       || typeof doc.discardPictureTransform !== 'function') {
       throw new Error('그림 리사이즈 Undo를 지원하는 WASM 빌드가 필요합니다');
     }
     return doc.capturePictureTransform(JSON.stringify(target));
+  }
+
+  sealPictureTransform(id: number): void {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    (this.doc as any).sealPictureTransform(id);
   }
 
   swapPictureTransform(id: number): void {
@@ -4064,33 +4610,54 @@ export class WasmBridge {
     return JSON.parse(this.doc.getMemoList());
   }
 
-  /** 목록에는 상위 문단 첫 쪽이 아니라 실제 기준 글자가 표시되는 쪽을 쓴다. */
-  getMemoDisplayPage(memo: MemoInfo): number | null {
+  /** 조회용 위치, 이동할 범위, 본문 표시가 같은 렌더 좌표를 사용한다. */
+  getMemoTarget(memo: MemoAnchor, fullRange = false): { start: DocumentPosition; end: DocumentPosition; rect: CursorRect; highlight: SelectionRect[] } | null {
     const { sectionIndex: sec, paraIndex: para, startCharIdx: start, endCharIdx: end, path } = memo;
     if (para === null || start === null || end === null) return null;
-    if (this.pageCount === 1) return 1;
     try {
-      let pageIndex: number | undefined;
+      let position: DocumentPosition = { sectionIndex: sec, paragraphIndex: para, charOffset: start };
+      let endOffset = end;
+      let rect: CursorRect;
+      let highlight: SelectionRect[] = [];
       if (path?.length) {
-        const pathJson = JSON.stringify(path.map(entry => ({
+        const cellPath = path.map(entry => ({
           controlIndex: entry.controlIndex,
           cellIndex: entry.type === 'cell' ? entry.cellIndex : 0,
           cellParaIndex: entry.paraIndex,
-        })));
-        const cellPara = path[path.length - 1].paraIndex;
-        const glyph = start === end ? undefined
-          : this.getSelectionRectsInCellByPath(sec, para, pathJson, cellPara, start, cellPara, start + 1)[0];
-        pageIndex = glyph?.pageIndex ?? this.getCursorRectByPath(sec, para, pathJson, start).pageIndex;
+        }));
+        const pathJson = JSON.stringify(cellPath);
+        const cellPara = cellPath[cellPath.length - 1].cellParaIndex;
+        if (start < 0 || end < start || end > this.getCellParagraphLengthByPath(sec, para, pathJson)) return null;
+        position = { ...position, ...cellPath[0], paragraphIndex: cellPara, parentParaIndex: para, cellPath,
+          isTextBox: path[path.length - 1].type === 'textbox' };
+        if (start !== end) {
+          highlight = this.getSelectionRectsInCellByPath(sec, para, pathJson, cellPara, start, cellPara, fullRange ? end : start + 1);
+        }
+        rect = highlight[0] ?? this.getCursorRectByPath(sec, para, pathJson, start);
       } else {
-        const from = this.textToLogicalOffset(sec, para, start);
-        const glyph = start === end ? undefined : this.getSelectionRects(sec, para, from, para, from + 1)[0];
-        pageIndex = glyph?.pageIndex ?? this.getCursorRect(sec, para, from).pageIndex;
+        if (start < 0 || end < start || end > Array.from(this.getHyperlinkContext({ section: sec, para, cellPath: [] }).text).length) return null;
+        position.charOffset = this.textToLogicalOffset(sec, para, start);
+        endOffset = this.textToLogicalOffset(sec, para, end);
+        if (start !== end) {
+          highlight = this.getSelectionRects(sec, para, position.charOffset, para, fullRange ? endOffset : position.charOffset + 1);
+        }
+        rect = highlight[0] ?? this.getCursorRect(sec, para, position.charOffset);
       }
-      return pageIndex !== undefined && Number.isInteger(pageIndex) && pageIndex >= 0
-        && pageIndex < this.pageCount ? pageIndex + 1 : null;
+      if (!Number.isInteger(rect.pageIndex) || rect.pageIndex < 0 || rect.pageIndex >= this.pageCount) return null;
+      return { start: position, end: { ...position, charOffset: endOffset }, rect, highlight };
     } catch {
       return null;
     }
+  }
+
+  insertMemoReply(parentId: number, author: string, text: string): void {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    requireMemoSuccess(this.doc.insertMemoReply(parentId, JSON.stringify({ author, text })));
+  }
+
+  getMemoDisplayPage(memo: MemoInfo): number | null {
+    const target = this.getMemoTarget(memo);
+    return target ? target.rect.pageIndex + 1 : null;
   }
 
   insertMemo(target: HyperlinkTarget, start: number, end: number, author: string, text: string): void {
@@ -4162,6 +4729,12 @@ export class WasmBridge {
   /** 커서 위치의 누름틀 필드와 내용을 제거한다. */
   removeFieldAt(pos: DocumentPosition): { ok: boolean } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    // 중첩 표 (depth > 1): path 기반 API 사용
+    if ((pos.cellPath?.length ?? 0) > 1 && pos.parentParaIndex !== undefined) {
+      return JSON.parse((this.doc as any).removeFieldAtByPath(
+        pos.sectionIndex, pos.parentParaIndex, JSON.stringify(pos.cellPath), pos.charOffset,
+      ));
+    }
     if (pos.parentParaIndex !== undefined && pos.controlIndex !== undefined) {
       return JSON.parse((this.doc as any).removeFieldAtInCell(
         pos.sectionIndex, pos.parentParaIndex, pos.controlIndex,

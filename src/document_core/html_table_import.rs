@@ -6,6 +6,19 @@ use crate::model::control::Control;
 use crate::model::paragraph::Paragraph;
 use crate::model::shape::common_obj_offsets;
 
+/// 배경에 칠이나 무늬, 그림이 있는지. 단색의 상위 바이트가 0 이 아니면 투명이다.
+fn border_fill_paints(border_fill: &crate::model::style::BorderFill) -> bool {
+    use crate::model::style::FillType;
+    match border_fill.fill.fill_type {
+        FillType::None => false,
+        FillType::Solid => border_fill
+            .fill
+            .solid
+            .is_some_and(|solid| solid.hatch().is_some() || solid.background_color >> 24 == 0),
+        FillType::Image | FillType::Gradient => true,
+    }
+}
+
 impl DocumentCore {
     /// `container_width` 는 표가 놓일 폭(HWPUNIT)이다. 폭을 적지 않은 열은 이 폭을 나눠 갖는다.
     pub(crate) fn parse_table_html(
@@ -611,13 +624,23 @@ impl DocumentCore {
 
         // 표 전체 기본 BorderFill: 정상 파일에서 모든 표가 border_fill_id=3 사용
         // border_fill_id는 1-based (DocInfo.border_fills 인덱스 + 1)
-        let table_border_fill_id = if self.document.doc_info.border_fills.len() >= 3 {
+        let mut table_border_fill_id = if self.document.doc_info.border_fills.len() >= 3 {
             3u16
         } else if !self.document.doc_info.border_fills.is_empty() {
             1u16
         } else {
             0u16
         };
+        // 새 문서에서는 방금 만든 첫 칸의 BorderFill 이 3번이 된다. 칠이 있는 것을 표에 쓰면
+        // 그 색이 표 전체로 번지므로 테두리와 배경이 없는 BorderFill 을 대신 쓴다.
+        let painted = usize::from(table_border_fill_id)
+            .checked_sub(1)
+            .and_then(|index| self.document.doc_info.border_fills.get(index))
+            .is_some_and(border_fill_paints);
+        if painted {
+            table_border_fill_id =
+                self.create_border_fill_from_css(&[0.0; 4], &[0; 4], &[0; 4], None);
+        }
 
         // raw_table_record_attr: 정상 파일 패턴 기반 (DIFF-5 수정)
         // bit 1: 셀 분리 금지 (항상 설정), bit 2: repeat_header
@@ -650,6 +673,7 @@ impl DocumentCore {
             raw_ctrl_seal: None,
             raw_table_record_attr: tbl_rec_attr,
             raw_table_record_extra: vec![0u8; 2], // 표준 추가 2바이트
+            hwpx_label: None,
             layout_page_break_cache: Default::default(),
         };
         table.rebuild_grid();
@@ -855,9 +879,9 @@ impl DocumentCore {
         let dir_keys = ["borderLeft", "borderRight", "borderTop", "borderBottom"];
         for (i, key) in dir_keys.iter().enumerate() {
             if let Some(obj_str) = json_object(json, key) {
-                let type_val = json_i32(&obj_str, "type").unwrap_or(0);
-                bf.borders[i].line_type = u8_to_border_line_type(type_val as u8);
-                bf.borders[i].width = json_i32(&obj_str, "width").unwrap_or(0) as u8;
+                let type_val = json_u8(&obj_str, "type").unwrap_or(0);
+                bf.borders[i].line_type = u8_to_border_line_type(type_val);
+                bf.borders[i].width = json_u8(&obj_str, "width").unwrap_or(0);
                 bf.borders[i].color = json_color(&obj_str, "color").unwrap_or(0);
             }
         }
@@ -903,13 +927,14 @@ impl DocumentCore {
             let mut slash_bits = slash_bits_json.unwrap_or(((bf.attr >> 2) & 0x07) as u16);
             let mut backslash_bits = backslash_bits_json.unwrap_or(((bf.attr >> 5) & 0x07) as u16);
             let explicit_diagonal_bits = slash_bits_json.is_some() || backslash_bits_json.is_some();
+            let previous_attr = bf.attr;
+            let previous_center_line = bf.center_line;
             if let Some(center_line) = center_line_json {
                 bf.center_line = center_line;
             }
             bf.diagonal.diagonal_type =
-                json_i32(json, "diagonalLine").unwrap_or(bf.diagonal.diagonal_type as i32) as u8;
-            bf.diagonal.width =
-                json_i32(json, "diagonalWidth").unwrap_or(bf.diagonal.width as i32) as u8;
+                json_u8(json, "diagonalLine").unwrap_or(bf.diagonal.diagonal_type);
+            bf.diagonal.width = json_u8(json, "diagonalWidth").unwrap_or(bf.diagonal.width);
             bf.diagonal.color = json_color(json, "diagonalColor").unwrap_or(bf.diagonal.color);
 
             if bf.center_line != CenterLine::None
@@ -921,6 +946,17 @@ impl DocumentCore {
                 bf.center_line = CenterLine::None;
             }
 
+            // 모양이 그대로인 대각선은 꺾임(빗금 8~9, 반대 빗금 10)과 뒤집힘(11, 12) 비트를
+            // 지킨다. 중심선도 같은 비트를 쓰므로 앞뒤 어느 쪽에 중심선이 있으면 다시 쓴다(#9955).
+            let mut kept_shape_bits = 0;
+            if previous_center_line == CenterLine::None && bf.center_line == CenterLine::None {
+                if slash_bits != 0 && slash_bits == (previous_attr >> 2) & 0x07 {
+                    kept_shape_bits |= previous_attr & ((0x03 << 8) | (1 << 11));
+                }
+                if backslash_bits != 0 && backslash_bits == (previous_attr >> 5) & 0x07 {
+                    kept_shape_bits |= previous_attr & ((1 << 10) | (1 << 12));
+                }
+            }
             bf.attr &= !((0x07 << 2)
                 | (0x07 << 5)
                 | (0x03 << 8)
@@ -930,6 +966,7 @@ impl DocumentCore {
                 | (1 << 13));
             bf.attr |= (slash_bits & 0x07) << 2;
             bf.attr |= (backslash_bits & 0x07) << 5;
+            bf.attr |= kept_shape_bits;
             bf.attr |= bf.center_line.hwp_attr_bits();
         }
 

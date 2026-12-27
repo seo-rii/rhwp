@@ -1,9 +1,11 @@
 //! One native document owner on a dedicated worker thread.
 //!
-//! Successful submissions are FIFO, including edits and save acknowledgements.
+//! The owner dequeues commands in FIFO order. A background export takes its
+//! snapshot at that point and completes independently. Other commands, including
+//! edits and save acknowledgements, still complete in FIFO order.
 //! Only renders are coalesced: a newer accepted render supersedes older renders,
-//! and receipt suppresses frames from a document/revision/font generation that
-//! has since changed. Every accepted request retains one completion credit until
+//! and receipt suppresses frames from a document, revision, font or layout
+//! generation that has since changed. Every accepted request retains one completion credit until
 //! receipt, so an unread completion cannot make the worker block or lose edits.
 //!
 //! Limits cover outstanding request count and retained input/output byte buffers,
@@ -25,6 +27,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::diagnostics::open_timings::NativeOpenTimings;
+
 use super::accessibility::{NativeAccessibilityRequest, NativeAccessibilitySnapshot};
 use super::clipboard::{
     NativeClipboardPayload, NativeClipboardSource, MAX_CLIPBOARD_BYTES, MAX_FRAGMENT_BYTES,
@@ -32,6 +36,7 @@ use super::clipboard::{
 use super::commands::MAX_EQUATION_SCRIPT_BYTES;
 use super::commands::{
     NativeCommandOutcome, NativeEditCommand, NativeImeContext, NativeSelectionFormatting,
+    MAX_EQUATION_SCRIPT_BYTES,
 };
 use super::document_snapshot::{NativeDocumentSnapshot, NativeSnapshotOrigin};
 use super::editor::ime_edit::{NativeImeEdit, NativeImeEditContext, NativeImeReplacement};
@@ -56,7 +61,8 @@ use super::table_object::NativeTableObject;
 use super::watermark_edit::NativeWatermark;
 use super::NativePageSize;
 use super::{
-    NativeDocumentSession, NativeFrame, NativeHostError, MAX_DOCUMENT_BYTES, MAX_FRAME_PIXELS,
+    NativeDocumentSession, NativeFrame, NativeHostError, NativePdfImportLayout, MAX_DOCUMENT_BYTES,
+    MAX_FRAME_PIXELS,
 };
 use crate::document_core::native_interaction::{
     NativeCaretRect, NativeCellPathEntry, NativeHitTest, NativeSelectionRect, NativeTextPosition,
@@ -65,7 +71,10 @@ use crate::document_core::native_interaction::{
 use crate::renderer::raster_pixels::RasterRegion;
 use crate::serializer::ContentLossReport;
 
+mod request_phase;
 mod worker;
+
+use request_phase::RequestPhase;
 use worker::worker_loop;
 
 const MAX_OUTSTANDING: usize = 16;
@@ -80,10 +89,6 @@ const RUNNING: u8 = 0;
 const CLOSING: u8 = 1;
 const CLOSED: u8 = 2;
 const FAILED: u8 = 3;
-const QUEUED: u8 = 0;
-const CLAIMED: u8 = 1;
-const CANCELLED: u8 = 2;
-const COMPLETED: u8 = 3;
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Process-unique, never reused. A reconstructed ID grants no authority unless
@@ -160,7 +165,7 @@ pub enum NativeMarkupFormat {
 }
 
 /// Typed transport commands; no engine or renderer crosses the thread boundary.
-/// New/Open replace an existing document only when `replace` names its exact
+/// New and all open commands replace a document only when `replace` names its exact
 /// current revision. Passing that target explicitly discards its unsaved state.
 #[expect(
     clippy::large_enum_variant,
@@ -178,6 +183,17 @@ pub enum NativeRuntimeCommand {
         replace: Option<NativeRuntimeTarget>,
     },
     Open {
+        replace: Option<NativeRuntimeTarget>,
+        bytes: Vec<u8>,
+        password: Option<Vec<u8>>,
+        /// Requires PDF bytes. None keeps the format auto-detection.
+        pdf_layout: Option<NativePdfImportLayout>,
+    },
+    /// Publish the first ready pages, then continue layout on the idle owner
+    /// thread. Query Info or the observer for progress. The FFI takes binary
+    /// input through its dedicated open operation.
+    #[serde(skip)]
+    OpenViewport {
         replace: Option<NativeRuntimeTarget>,
         bytes: Vec<u8>,
         password: Option<Vec<u8>>,
@@ -371,6 +387,12 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         request: NativeAccessibilityRequest,
     },
+    /// Skip this many selectable matches at one unchanged revision.
+    SearchTextPage {
+        target: NativeRuntimeTarget,
+        request: NativeSearchRequest,
+        offset: usize,
+    },
     SearchText {
         target: NativeRuntimeTarget,
         request: NativeSearchRequest,
@@ -395,6 +417,11 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         page: u32,
     },
+    PageSizes {
+        target: NativeRuntimeTarget,
+        first_page: u32,
+        page_count: u32,
+    },
     CaretRect {
         target: NativeRuntimeTarget,
         position: NativeTextPosition,
@@ -413,6 +440,14 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
     },
     /// Print the designated live revision. The caller publishes the owned PDF.
+    ExportPdfBackground {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        first_page: u32,
+        page_count: u32,
+        max_output_bytes: usize,
+    },
+    /// Synchronous compatibility export. Limited to MAX_LIVE_PDF_PAGES.
     ExportPdf {
         target: NativeRuntimeTarget,
         font_generation: u64,
@@ -456,6 +491,10 @@ pub enum NativeRuntimeCommand {
         scale: f64,
         #[serde(default)]
         sampling_border: u8,
+    },
+    /// Release rebuildable document, raster and renderer caches on the owner thread.
+    ClearCaches {
+        target: NativeRuntimeTarget,
     },
     /// Combined full-page and tile raster retention, separate from renderer resources.
     SetRasterCacheLimit {
@@ -511,6 +550,12 @@ pub enum NativeRuntimeCommand {
     Redo {
         target: NativeRuntimeTarget,
     },
+    /// Serialize the current document without creating or replacing a save token.
+    /// This uses the stored caret and requires a committed (non-IME) state.
+    ExportRecoverySnapshot {
+        target: NativeRuntimeTarget,
+        format: NativeSaveFormat,
+    },
     PrepareSave {
         target: NativeRuntimeTarget,
         format: NativeSaveFormat,
@@ -537,6 +582,13 @@ impl fmt::Debug for NativeRuntimeCommand {
 }
 
 impl NativeRuntimeCommand {
+    fn is_background(&self) -> bool {
+        matches!(
+            self,
+            Self::PrepareSaveBackground { .. } | Self::ExportPdfBackground { .. }
+        )
+    }
+
     fn is_render(&self) -> bool {
         matches!(
             self,
@@ -698,6 +750,9 @@ impl NativeRuntimeCommand {
                 Some(bytes.capacity())
             }
             Self::Open {
+                bytes, password, ..
+            }
+            | Self::OpenViewport {
                 bytes, password, ..
             } => bytes
                 .capacity()
@@ -989,7 +1044,16 @@ impl NativeRuntimeCommand {
                     .and_then(|bytes| bytes.checked_add(replacement_bytes?))
             }
             Self::Accessibility { .. } => Some(ACCESSIBILITY_RESERVATION_BYTES),
-            Self::SearchText { request, .. } => {
+            Self::PageSizes {
+                first_page,
+                page_count,
+                ..
+            } => {
+                super::page_sizes_end(*first_page, *page_count)
+                    .ok_or(NativeRuntimeError::InvalidArgument)?;
+                (*page_count as usize).checked_mul(std::mem::size_of::<NativePageSize>())
+            }
+            Self::SearchText { request, .. } | Self::SearchTextPage { request, .. } => {
                 request
                     .validate()
                     .map_err(|_| NativeRuntimeError::InvalidArgument)?;
@@ -997,7 +1061,7 @@ impl NativeRuntimeCommand {
             }
             Self::ReplaceAllMatches { request, text, .. } => {
                 request
-                    .validate()
+                    .validate_for_replace()
                     .map_err(|_| NativeRuntimeError::InvalidArgument)?;
                 request
                     .reservation_bytes()
@@ -1031,13 +1095,27 @@ mod snapshot_profile {
     }
 }
 
+/// Published page range of a single live revision. A larger range alone
+/// does not invalidate a previously rendered page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeRuntimeLayoutProgress {
+    pub page_count: u32,
+    pub page_count_complete: bool,
+    pub layout_generation: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeRuntimeInfo {
     pub document_id: NativeRequestId,
     pub revision: u64,
     pub font_generation: u64,
+    /// Ready pages only until `page_count_complete` becomes true.
     pub page_count: u32,
+    pub page_count_complete: bool,
+    /// A change invalidates provisional frames even at the same revision.
+    pub layout_generation: u64,
     pub dirty: bool,
     pub editing: bool,
     pub selection: Option<NativeTextSelection>,
@@ -1206,6 +1284,9 @@ pub enum NativeRuntimeOutput {
         snapshot: Arc<NativeRenderSnapshot>,
     },
     DocumentClosed,
+    CachesCleared {
+        target: NativeRuntimeTarget,
+    },
     RasterCacheLimit {
         target: NativeRuntimeTarget,
         max_bytes: usize,
@@ -1219,6 +1300,11 @@ pub enum NativeRuntimeOutput {
         target: NativeRuntimeTarget,
         page: u32,
         size: NativePageSize,
+    },
+    PageSizes {
+        target: NativeRuntimeTarget,
+        first_page: u32,
+        sizes: Box<[NativePageSize]>,
     },
     CaretRect {
         target: NativeRuntimeTarget,
@@ -1255,7 +1341,15 @@ pub enum NativeRuntimeOutput {
     },
     Frame {
         document_id: NativeRequestId,
+        layout_generation: u64,
         frame: NativeFrame,
+    },
+    /// Bytes and loss report from a single read-only export. There is no token to settle.
+    RecoverySnapshot {
+        target: NativeRuntimeTarget,
+        format: NativeSaveFormat,
+        bytes: Box<[u8]>,
+        content_loss: ContentLossReport,
     },
     PreparedSave {
         document_id: NativeRequestId,
@@ -1306,10 +1400,12 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::ReplaceAllMatches { .. } => "ReplaceAllMatches",
             Self::RenderSnapshot { .. } => "RenderSnapshot",
             Self::DocumentClosed => "DocumentClosed",
+            Self::CachesCleared { .. } => "CachesCleared",
             Self::RasterCacheLimit { .. } => "RasterCacheLimit",
             #[cfg(feature = "native-skia")]
             Self::RasterCacheStats { .. } => "RasterCacheStats",
             Self::PageSize { .. } => "PageSize",
+            Self::PageSizes { .. } => "PageSizes",
             Self::CaretRect { .. } => "CaretRect",
             Self::HitTest { .. } => "HitTest",
             Self::SelectionRects { .. } => "SelectionRects",
@@ -1319,6 +1415,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::ExportedPdf { .. } => "ExportedPdf",
             Self::ExportedDocumentMarkup { .. } => "ExportedDocumentMarkup",
             Self::Frame { .. } => "Frame",
+            Self::RecoverySnapshot { .. } => "RecoverySnapshot",
             Self::PreparedSave { .. } => "PreparedSave",
             Self::RecoverySnapshot { .. } => "RecoverySnapshot",
             Self::SaveStatus { .. } => "SaveStatus",
@@ -1332,6 +1429,9 @@ impl fmt::Debug for NativeRuntimeOutput {
 pub struct NativeRuntimeFailure {
     pub code: &'static str,
     pub message: String,
+    #[cfg(feature = "native-skia")]
+    #[serde(skip_serializing_if = "Option::is_none", rename = "pdfDiagnostic")]
+    pub pdf_diagnostic: Option<crate::renderer::pdf::DirectPdfFailure>,
 }
 
 impl From<NativeHostError> for NativeRuntimeFailure {
@@ -1342,9 +1442,24 @@ impl From<NativeHostError> for NativeRuntimeFailure {
             end -= 1;
         }
         message.truncate(end);
+        let code = error.code();
+        #[cfg(feature = "native-skia")]
+        let pdf_diagnostic = match error {
+            NativeHostError::DirectPdf(mut failure) => {
+                let mut end = failure.message.len().min(4096);
+                while !failure.message.is_char_boundary(end) {
+                    end -= 1;
+                }
+                failure.message.truncate(end);
+                Some(failure)
+            }
+            _ => None,
+        };
         Self {
-            code: error.code(),
+            code,
             message,
+            #[cfg(feature = "native-skia")]
+            pdf_diagnostic,
         }
     }
 }
@@ -1354,6 +1469,9 @@ pub struct NativeRuntimeCompletion {
     pub request_id: NativeRequestId,
     pub result: Result<NativeRuntimeOutput, NativeRuntimeFailure>,
 }
+
+/// Keep completion metadata with its request without growing every queue slot by five timings.
+pub type NativeRuntimeTimedCompletion = (NativeRuntimeCompletion, Option<Box<NativeOpenTimings>>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeRuntimeError {
@@ -1410,8 +1528,11 @@ pub enum NativeRuntimeCancelOutcome {
 struct Stamp {
     target: NativeRuntimeTarget,
     font_generation: u64,
+    layout: NativeRuntimeLayoutProgress,
 }
 struct Shared {
+    // An idle owner must still wake on host disconnect.
+    mailbox: Weak<SyncSender<WorkerEvent>>,
     lifecycle: AtomicU8,
     latest_render: AtomicU64,
     current: Mutex<Option<Stamp>>,
@@ -1504,23 +1625,34 @@ pub struct NativeRuntimeObserver {
 }
 
 impl NativeRuntimeObserver {
+    fn current(&self, target: NativeRuntimeTarget) -> Option<Stamp> {
+        let shared = self.shared.upgrade()?;
+        if shared.lifecycle.load(Ordering::Acquire) != RUNNING {
+            return None;
+        }
+        shared.current(target)
+    }
+
     pub fn is_current(&self, target: NativeRuntimeTarget, font_generation: u64) -> bool {
-        self.shared.upgrade().is_some_and(|shared| {
-            shared.lifecycle.load(Ordering::Acquire) == RUNNING
-                && shared.current()
-                    == Some(Stamp {
-                        target,
-                        font_generation,
-                    })
-        })
+        self.current(target)
+            .is_some_and(|stamp| stamp.font_generation == font_generation)
+    }
+
+    /// Read progress without enqueueing work or consuming a completion slot.
+    /// Returns None for a replaced, edited or closed document.
+    pub fn layout_progress(
+        &self,
+        target: NativeRuntimeTarget,
+    ) -> Option<NativeRuntimeLayoutProgress> {
+        self.current(target).map(|stamp| stamp.layout)
     }
 }
 impl Shared {
-    fn current(&self) -> Option<Stamp> {
-        *self
-            .current
+    fn current(&self, target: NativeRuntimeTarget) -> Option<Stamp> {
+        self.current
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .filter(|stamp| stamp.target == target)
     }
     fn set_current(&self, stamp: Option<Stamp>) {
         *self
@@ -1535,17 +1667,49 @@ impl Shared {
         self.latest_render.load(Ordering::Acquire) > id.0
     }
 }
+/// A progress sample is advisory. Only a successful completion publishes bytes.
+#[derive(Clone)]
+pub struct NativeExportProgress {
+    value: Arc<AtomicU64>,
+    pdf: bool,
+}
+
+impl NativeExportProgress {
+    /// Completed and total units. A save reports snapshot and serialization.
+    pub fn units(&self) -> Option<(u32, u32)> {
+        let value = self.value.load(Ordering::Relaxed);
+        let total = (value >> 32) as u32;
+        (total != 0).then_some((value as u32, total))
+    }
+
+    /// A PDF reports completed pages. Saves use steps instead.
+    pub fn is_pdf(&self) -> bool {
+        self.pdf
+    }
+
+    fn report(&self, completed: u32, total: u32) {
+        self.value.store(
+            (u64::from(total) << 32) | u64::from(completed),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+use worker::WorkerEvent;
+
 struct Request {
+    progress: Option<NativeExportProgress>,
     id: NativeRequestId,
     command: NativeRuntimeCommand,
-    phase: Arc<AtomicU8>,
+    phase: Arc<RequestPhase>,
     reservation: Arc<ByteReservation>,
     pdf_progress: Option<NativePdfProgressObserver>,
 }
 struct InFlight {
+    progress: Option<NativeExportProgress>,
     render: bool,
     cooperative_cancel: bool,
-    phase: Arc<AtomicU8>,
+    phase: Arc<RequestPhase>,
     reservation: Arc<ByteReservation>,
     pdf_progress: Option<NativePdfProgressObserver>,
 }
@@ -1576,8 +1740,8 @@ impl NativePdfProgressObserver {
 /// Nonblocking polling and submission never wait for queue capacity.
 pub struct NativeRuntime {
     config: NativeRuntimeConfig,
-    sender: Option<SyncSender<Request>>,
-    completions: Option<Receiver<NativeRuntimeCompletion>>,
+    sender: Option<Arc<SyncSender<WorkerEvent>>>,
+    completions: Option<Receiver<NativeRuntimeTimedCompletion>>,
     in_flight: HashMap<NativeRequestId, InFlight>,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
@@ -1592,8 +1756,10 @@ impl NativeRuntime {
             return Err(NativeRuntimeError::InvalidConfig);
         }
         let (sender, requests) = mpsc::sync_channel(config.max_outstanding);
+        let sender = Arc::new(sender);
         let (results, completions) = mpsc::sync_channel(config.max_outstanding);
         let shared = Arc::new(Shared {
+            mailbox: Arc::downgrade(&sender),
             lifecycle: AtomicU8::new(RUNNING),
             latest_render: AtomicU64::new(0),
             current: Mutex::new(None),
@@ -1607,7 +1773,7 @@ impl NativeRuntime {
             .name("rhwp-native-runtime".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    worker_loop(requests, results, &worker_shared)
+                    thread::scope(|scope| worker_loop(requests, results, &worker_shared, scope))
                 }));
                 worker_shared.set_current(None);
                 worker_shared.lifecycle.store(
@@ -1646,6 +1812,17 @@ impl NativeRuntime {
         if self.in_flight.len() >= self.config.max_outstanding {
             return Err(reject(NativeRuntimeError::QueueFull, command));
         }
+        // One immutable export input per owner. Do not let a second prepare
+        // publish a newer save token ahead of the pending background save.
+        let background = command.is_background();
+        if (background || matches!(&command, NativeRuntimeCommand::PrepareSave { .. }))
+            && self
+                .in_flight
+                .values()
+                .any(|entry| entry.progress.is_some())
+        {
+            return Err(reject(NativeRuntimeError::QueueFull, command));
+        }
         let reservation = match command.byte_reservation() {
             Ok(reservation) => reservation,
             Err(error) => return Err(reject(error, command)),
@@ -1662,7 +1839,7 @@ impl NativeRuntime {
         .map(NativeRequestId) else {
             return Err(reject(NativeRuntimeError::RequestIdExhausted, command));
         };
-        let phase = Arc::new(AtomicU8::new(QUEUED));
+        let phase = Arc::new(RequestPhase::default());
         let render = command.is_render();
         let pdf_progress = (cfg!(feature = "native-skia")
             && matches!(
@@ -1678,6 +1855,7 @@ impl NativeRuntime {
                 | NativeRuntimeCommand::ExportDocumentMarkup { .. }
         );
         let request = Request {
+            progress: progress.clone(),
             id,
             command,
             phase: Arc::clone(&phase),
@@ -1687,11 +1865,12 @@ impl NativeRuntime {
         let Some(sender) = &self.sender else {
             return Err(reject(NativeRuntimeError::Closed, request.command));
         };
-        match sender.try_send(request) {
+        match sender.try_send(WorkerEvent::Command(request)) {
             Ok(()) => {
                 self.in_flight.insert(
                     id,
                     InFlight {
+                        progress,
                         render,
                         cooperative_cancel,
                         phase,
@@ -1704,10 +1883,10 @@ impl NativeRuntime {
                 }
                 Ok(id)
             }
-            Err(TrySendError::Full(request)) => {
+            Err(TrySendError::Full(WorkerEvent::Command(request))) => {
                 Err(reject(NativeRuntimeError::QueueFull, request.command))
             }
-            Err(TrySendError::Disconnected(request)) => Err(reject(
+            Err(TrySendError::Disconnected(WorkerEvent::Command(request))) => Err(reject(
                 if matches!(
                     self.shared.lifecycle.load(Ordering::Acquire),
                     RUNNING | FAILED
@@ -1718,6 +1897,7 @@ impl NativeRuntime {
                 },
                 request.command,
             )),
+            Err(_) => unreachable!("try_send returns the submitted command"),
         }
     }
 
@@ -1729,21 +1909,10 @@ impl NativeRuntime {
         let Some(request) = self.in_flight.get(&id) else {
             return NativeRuntimeCancelOutcome::Unknown;
         };
-        match request
-            .phase
-            .compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) | Err(CANCELLED) => NativeRuntimeCancelOutcome::Cancelled,
-            Err(CLAIMED) if request.cooperative_cancel => match request.phase.compare_exchange(
-                CLAIMED,
-                CANCELLED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) | Err(CANCELLED) => NativeRuntimeCancelOutcome::Cancelled,
-                Err(_) => NativeRuntimeCancelOutcome::TooLate,
-            },
-            Err(_) => NativeRuntimeCancelOutcome::TooLate,
+        if request.phase.cancel(request.cooperative_cancel) {
+            NativeRuntimeCancelOutcome::Cancelled
+        } else {
+            NativeRuntimeCancelOutcome::TooLate
         }
     }
 
@@ -1781,16 +1950,23 @@ impl NativeRuntime {
                         ));
                     }
                 }
-                if let Ok(NativeRuntimeOutput::Frame { document_id, frame }) = &completion.result {
+                if let Ok(NativeRuntimeOutput::Frame {
+                    document_id,
+                    layout_generation,
+                    frame,
+                }) = &completion.result
+                {
                     let reason = if self.shared.superseded(completion.request_id) {
                         Some(NativeRuntimeSkipReason::SupersededRender)
-                    } else if self.shared.current()
-                        != Some(Stamp {
-                            target: NativeRuntimeTarget {
-                                document_id: *document_id,
-                                revision: frame.revision,
-                            },
-                            font_generation: frame.font_generation,
+                    } else if self
+                        .shared
+                        .current(NativeRuntimeTarget {
+                            document_id: *document_id,
+                            revision: frame.revision,
+                        })
+                        .is_none_or(|stamp| {
+                            stamp.font_generation != frame.font_generation
+                                || stamp.layout.layout_generation != *layout_generation
                         })
                     {
                         Some(NativeRuntimeSkipReason::StaleFrame)
@@ -1806,21 +1982,20 @@ impl NativeRuntime {
                     snapshot,
                 }) = &completion.result
                 {
-                    if self.shared.current()
-                        != Some(Stamp {
-                            target: NativeRuntimeTarget {
-                                document_id: *document_id,
-                                revision: snapshot.revision(),
-                            },
-                            font_generation: snapshot.font_generation(),
+                    if self
+                        .shared
+                        .current(NativeRuntimeTarget {
+                            document_id: *document_id,
+                            revision: snapshot.revision(),
                         })
+                        .is_none_or(|stamp| stamp.font_generation != snapshot.font_generation())
                     {
                         completion.result = Ok(NativeRuntimeOutput::Skipped(
                             NativeRuntimeSkipReason::StaleFrame,
                         ));
                     }
                 }
-                Ok(Some(completion))
+                Ok(Some((completion, open_timings)))
             }
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => {

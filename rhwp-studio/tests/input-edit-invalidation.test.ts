@@ -2,11 +2,14 @@ import test from 'node:test';
 import { codeOnly } from './support/source-guard.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { createServer } from 'vite';
 
 import {
   isPageLocalTextEditCommand,
   MAX_PAGE_LOCAL_TEXT_EDIT_CHARS,
 } from '../src/engine/input-edit-invalidation.ts';
+import { parseLocalBodyTextReplaceResult } from '../src/core/local-text-replace-result.ts';
 import type { DocumentPosition } from '../src/core/types.ts';
 
 const baseCellPos: DocumentPosition = {
@@ -45,7 +48,7 @@ test('raw IME/iOS 입력은 flow effect를 cursor lookup 전에 소비하고 ref
 
   assert.match(
     inputHandlerSource,
-    /private afterTextInputEdit\(\s*beforePos: DocumentPosition,\s*afterPos: DocumentPosition,\s*pageLocalOptions: PageLocalTextEditOptions = \{\},\s*boundaryHandled = false,\s*\): void \{\s*if \(boundaryHandled\) \{\s*this\.afterEdit\(false\);\s*return;\s*\}/,
+    /this\.refreshAfterOperation\(undefined, 'auto', 'insertText', beforePos, afterPos, pageLocalOptions, boundaryHandled\);/,
   );
   assert.match(
     textSource,
@@ -71,8 +74,9 @@ test('raw IME/iOS 입력은 flow effect를 cursor lookup 전에 소비하고 ref
 
   const imeSource = textSource.slice(imeStart, iosStart);
   const iosSource = textSource.slice(iosStart, generalStart);
+  const imeMutation = imeSource.indexOf('this.consumeRawTextMutationBeforeCursor(characterFormatApplied)');
   assert.ok(
-    imeSource.indexOf('this.consumeRawTextMutationBeforeCursor()') < imeSource.indexOf('this.cursor.moveTo('),
+    imeMutation >= 0 && imeMutation < imeSource.indexOf('this.cursor.moveTo('),
     'IME effect는 cursor.moveTo 전에 소비해야 한다',
   );
   assert.ok(
@@ -218,6 +222,180 @@ test('deferred pending이 실제로 있을 때만 page-local idle flush를 예�
   );
 });
 
+test('body edit results drive Studio repaint and pagination scheduling', async (t) => {
+  const vite = await createServer({
+    root: fileURLToPath(new URL('..', import.meta.url)),
+    appType: 'custom', logLevel: 'silent', server: { middlewareMode: true },
+  });
+  try {
+    const { InputHandler } = await vite.ssrLoadModule('/src/engine/input-handler.ts');
+    const { replaceBodyTextWithMutationEffects, TextMutationEffectAccumulator } =
+      await vite.ssrLoadModule('/src/engine/command.ts');
+    const settled = { ok: true, charOffset: 11, documentPaginationPending: false, flowChanged: false };
+    function handlerFor(result: Record<string, unknown>, caretPage: number | null, pending = false) {
+      const events: Array<[string, unknown]> = [];
+      const counts = { caret: 0, scheduled: 0, cancelled: 0 };
+      const handler = Object.assign(Object.create(InputHandler.prototype), {
+        cursor: {
+          isInHeaderFooter: () => false,
+          isInFootnote: () => false,
+          getRect: () => caretPage === null ? null : { pageIndex: caretPage },
+          invalidateFocusedCellCursorGeometry() {},
+        },
+        wasm: { replaceBodyTextLocal: () => parseLocalBodyTextReplaceResult(JSON.stringify(result)) },
+        rawTextMutationEffects: new TextMutationEffectAccumulator(),
+        deferredPaginationRunner: { cancel: () => { counts.cancelled++; }, hasPendingWork: () => pending },
+        deferredPaginationPending: pending,
+        deferredPaginationFlushTimer: null,
+        scheduleDeferredPaginationFlush: () => { counts.scheduled++; },
+        clearTableResizeRuntimeCache() {},
+        eventBus: { emit: (event: string, payload: unknown) => events.push([event, payload]) },
+        updateCaret: () => { counts.caret++; },
+      });
+      return { handler, events, counts };
+    }
+    const before = { sectionIndex: 0, paragraphIndex: 7, charOffset: 10 };
+    const after = { ...before, charOffset: 11 };
+    const cases = [
+      { name: 'settled page zero repaints even without caret geometry', result: { affectedPageIndex: 0 }, page: 0, caret: null, previousWork: true },
+      { name: 'the certified page takes precedence over the caret page', result: { affectedPageIndex: 2 }, page: 2, caret: 3 },
+      { name: 'a malformed settled page hint falls back to full refresh', result: { affectedPageIndex: Number.MAX_SAFE_INTEGER + 1 }, page: null, caret: 3 },
+      { name: 'a legacy settled edit without a page hint falls back to full refresh', result: {}, page: null, caret: 3 },
+      { name: 'legacy deferred edits still schedule pagination and repaint by caret page', result: { documentPaginationPending: true }, page: 3, caret: 3, deferred: true },
+      { name: 'a flow change requires a full refresh even if there is a page hint', result: { flowChanged: true, affectedPageIndex: 2 }, page: null, caret: 3 },
+    ];
+    for (const row of cases) await t.test(row.name, () => {
+      const { handler, events, counts } = handlerFor({ ...settled, ...row.result }, row.caret, row.previousWork);
+      const effects = replaceBodyTextWithMutationEffects(handler.wasm, before, 0, '가');
+      const boundary = handler.prepareTextMutationBeforeCursor(effects);
+      handler.refreshAfterOperation(undefined, 'auto', 'insertText', before, after, { insertedText: '가' }, boundary);
+      assert.deepEqual(events, [
+        ['document-mutated', 'input-handler-edit'],
+        row.page === null ? ['document-changed', undefined] :
+          ['document-page-invalidated', { pageIndex: row.page, reason: 'text-edit' }],
+      ]);
+      assert.deepEqual(counts, { caret: 1, scheduled: row.deferred ? 1 : 0, cancelled: row.deferred ? 0 : 1 });
+      assert.equal(handler.hasDeferredPaginationPending(), !!row.deferred);
+    });
+
+    await t.test('only a stable edit within one plain body paragraph certifies its metric scope', () => {
+      const options = { insertedText: '가', beforePageIndex: 2, afterPageIndex: 2 };
+      for (const [label, start, end, opts, field, formatted, expected] of [
+        ['body', before, after, options, false, false, true],
+        ['delete', after, before, { ...options, deleteCount: 1 }, false, false, true],
+        ['cell', baseCellPos, baseCellPos, options, false, false, false],
+        ['text box', { ...before, isTextBox: true }, after, options, false, false, false],
+        ['other paragraph', before, { ...after, paragraphIndex: 8 }, options, false, false, false],
+        ['other page', before, after, { ...options, beforePageIndex: 1 }, false, false, false],
+        ['field', before, after, options, true, false, false],
+        ['pending format', before, after, options, false, true, false],
+      ] as const) {
+        const { handler, events } = handlerFor({ ...settled, affectedPageIndex: 2 }, 2);
+        handler.wasm.getFieldInfoAt = () => ({ inField: field });
+        if (formatted) handler.pendingCharShape = { fontSize: 14 };
+        handler.prepareTextMutationBeforeCursor(replaceBodyTextWithMutationEffects(handler.wasm, before, 0, '가'));
+        handler.refreshAfterOperation(undefined, 'auto', label === 'delete' ? 'deleteText' : 'insertText', start, end, opts);
+        const payload = events.find(([type]) => type === 'document-page-invalidated')?.[1] as
+          {bodyParagraph?: {sectionIndex: number; paragraphIndex: number}};
+        assert.deepEqual(payload.bodyParagraph, expected ? { sectionIndex: 0, paragraphIndex: 7 } : undefined, label);
+      }
+    });
+
+    await t.test('a split paragraph repaints both pages without flushing deferred pagination', () => {
+      for (const afterPageIndex of [2, 3]) {
+        const { handler, counts } = handlerFor({ ...settled, documentPaginationPending: true }, afterPageIndex);
+        handler.wasm.getFieldInfoAt = () => ({ inField: false });
+        handler.wasm.getParagraphLength = () => 20;
+        handler.wasm.getCursorRect = (_section: number, _paragraph: number, offset: number) =>
+          ({ pageIndex: offset === 0 ? 2 : 3 });
+        const emitted: unknown[][] = [];
+        handler.eventBus.emit = (...args: unknown[]) => emitted.push(args);
+        const effects = replaceBodyTextWithMutationEffects(handler.wasm, before, 1, '');
+        const boundary = handler.prepareTextMutationBeforeCursor(effects);
+        handler.refreshAfterOperation(undefined, 'auto', 'deleteText', after, before, {
+          beforePageIndex: 2, afterPageIndex, deleteCount: 1,
+        }, boundary);
+        assert.deepEqual(emitted, [
+          ['document-mutated', 'input-handler-edit'],
+          ['document-changed', undefined, { sectionIndex: 0, paragraphIndex: 7 }],
+        ]);
+        assert.equal(handler.hasDeferredPaginationPending(), true);
+        assert.equal(counts.scheduled, 1);
+      }
+    });
+
+    await t.test('splitting or merging plain body paragraphs certifies only the resulting paragraphs', () => {
+      const at = (paragraphIndex: number, charOffset = 0) => ({ sectionIndex: 0, paragraphIndex, charOffset });
+      const split = { sectionIndex: 0, paragraphIndex: 7, restructuredCount: 2 };
+      for (const [label, type, start, end, setup, expected] of [
+        ['split', 'splitParagraph', at(7, 10), at(8), {}, split],
+        ['merge into previous', 'mergeParagraph', at(7), at(6, 20), {}, { sectionIndex: 0, paragraphIndex: 6, restructuredCount: 1 }],
+        ['merge next', 'mergeNextParagraph', at(7, 10), at(7, 10), {}, { sectionIndex: 0, paragraphIndex: 7, restructuredCount: 1 }],
+        ['failed split', 'splitParagraph', at(7, 10), at(7, 10), {}, undefined],
+        ['other section', 'splitParagraph', at(7, 10), { ...at(8), sectionIndex: 1 }, {}, undefined],
+        ['cell split', 'splitParagraphInCell', baseCellPos, { ...baseCellPos, paragraphIndex: 8, charOffset: 0 }, {}, undefined],
+        ['cell position', 'splitParagraph', { ...at(7, 10), parentParaIndex: 3 }, { ...at(8), parentParaIndex: 3 }, {}, undefined],
+        ['text box', 'splitParagraph', { ...at(7, 10), isTextBox: true }, { ...at(8), isTextBox: true }, {}, undefined],
+        ['field', 'splitParagraph', at(7, 10), at(8), { field: true }, undefined],
+        ['field lookup failure', 'splitParagraph', at(7, 10), at(8), { fieldError: true }, undefined],
+        ['pending format', 'splitParagraph', at(7, 10), at(8), { formatted: true }, undefined],
+        ['selection delete', 'deleteSelection', at(7, 10), at(7), {}, undefined],
+      ] as Array<[string, string, object, object, { field?: boolean; fieldError?: boolean; formatted?: boolean }, object | undefined]>) {
+        const { handler } = handlerFor(settled, 2);
+        const fields: number[] = [];
+        handler.wasm.getFieldInfoAt = (position: { paragraphIndex: number }) => {
+          if (setup.fieldError) throw new Error('field lookup');
+          fields.push(position.paragraphIndex);
+          return { inField: !!setup.field };
+        };
+        if (setup.formatted) handler.pendingCharShape = { fontSize: 14 };
+        const flushes: unknown[][] = [];
+        handler.flushDeferredPaginationIfNeeded = (...args: unknown[]) => flushes.push(args);
+        const emitted: unknown[][] = [];
+        handler.eventBus.emit = (...args: unknown[]) => emitted.push(args);
+        handler.refreshAfterOperation(undefined, 'auto', type, start, end, { beforePageIndex: 2, afterPageIndex: 2 });
+        assert.deepEqual(emitted, [
+          ['document-mutated', 'input-handler-edit'], ['document-changed', undefined, expected],
+        ], label);
+        assert.deepEqual(flushes, [['before-full-edit', false]], `${label}: 남은 조판은 종전처럼 먼저 끝낸다`);
+        if (label === 'merge into previous') assert.deepEqual(fields, [6], '합쳐져 사라진 문단 번호는 조회하지 않는다');
+      }
+    });
+
+    await t.test('a mutation spanning two paragraphs does not certify a single metric scope', () => {
+      const { handler } = handlerFor({ ...settled, flowChanged: true }, 2);
+      const effects = handler.rawTextMutationEffects;
+      effects.add(replaceBodyTextWithMutationEffects(handler.wasm, before, 0, '가'));
+      effects.add(replaceBodyTextWithMutationEffects(handler.wasm, { ...before, paragraphIndex: 8 }, 0, '나'));
+      assert.equal(effects.consume().bodyParagraph, undefined);
+    });
+
+    await t.test('formatting during a composition invalidates the earlier single-page result', () => {
+      const { handler, events } = handlerFor({ ...settled, affectedPageIndex: 0 }, 0);
+      handler.getPendingCharShape = () => ({ fontSize: 20 });
+      handler.cursor.getPosition = () => after;
+      const anchorMoves: unknown[][] = [];
+      handler.advancePendingCharShapeAnchor = (...args: unknown[]) => anchorMoves.push(args);
+      const formatCalls: unknown[][] = [];
+      handler.wasm.applyCharFormat = (...args: unknown[]) => formatCalls.push(args);
+      handler.rawTextMutationEffects.add(replaceBodyTextWithMutationEffects(handler.wasm, before, 0, '가'));
+      assert.equal(handler.applyPendingCharShapeToRange(before, 0), false);
+      const characterFormatApplied = handler.applyPendingCharShapeToRange(before, 1);
+      assert.deepEqual(formatCalls, [[0, 7, 10, 11, '{"fontSize":20}']]);
+      assert.equal(characterFormatApplied, true);
+      assert.deepEqual(anchorMoves, [[after, after]]);
+      const boundary = handler.consumeRawTextMutationBeforeCursor(characterFormatApplied);
+      handler.afterTextInputEdit(before, after, { insertedText: '가' }, boundary);
+      assert.deepEqual(events, [
+        ['document-mutated', 'input-handler-edit'],
+        ['document-changed', undefined],
+      ]);
+    });
+  } finally {
+    await vite.close();
+  }
+});
+
 test('document pagination은 작은 문서의 120ms idle과 명시 boundary에서 flush된다', () => {
   const inputHandlerSource = readFileSync(new URL('../src/engine/input-handler.ts', import.meta.url), 'utf8');
   const keyboardSource = readFileSync(new URL('../src/engine/input-handler-keyboard.ts', import.meta.url), 'utf8');
@@ -292,7 +470,7 @@ test('document pagination은 작은 문서의 120ms idle과 명시 boundary에�
   assert.match(inputHandlerSource, /private onInputBlurBound: \(\) => void;/);
   assert.match(
     inputHandlerSource,
-    /this\.onInputBlurBound = \(\) => \{\s*this\._imeNavigationGuard\.reset\(\);\s*this\.flushDeferredPaginationIfNeeded\('input-blur', false\);\s*\};/,
+    /this\.onInputBlurBound = \(\) => \{\s*this\.finishIOSInput\(\);\s*this\._imeNavigationGuard\.reset\(\);[\s\S]*?this\.flushDeferredPaginationIfNeeded\('input-blur', false\);\s*\};/,
   );
   assert.match(inputHandlerSource, /this\.textarea\.addEventListener\('blur', this\.onInputBlurBound\);/);
   assert.match(inputHandlerSource, /this\.textarea\.removeEventListener\('blur', this\.onInputBlurBound\);/);

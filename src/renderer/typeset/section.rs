@@ -7,6 +7,9 @@ use crate::renderer::typeset::{
     Issue2424TypesetProfile, MeasuredTable, PageDef, PageLayoutInfo, PaginationResult, Paragraph,
     ResolvedStyleSet, TypesetEngine, TypesetState, MIN_TOP_KEEP_PX,
 };
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
 mod boundary;
 mod columns;
 mod controls;
@@ -16,9 +19,253 @@ mod flow;
 mod heading;
 mod post_flow;
 mod stored_reset;
+pub(super) mod table_slice;
 mod tail;
 mod trailing_float_prefix;
 mod vpos;
+
+/// Borrow the original, untruncated section again on each step. The document
+/// owner cancels the cursor when the source or font generation changes.
+#[derive(Clone, Copy)]
+pub(crate) struct SectionLayoutInput<'a> {
+    pub paragraphs: &'a [Paragraph],
+    pub composed: &'a [ComposedParagraph],
+    pub styles: &'a ResolvedStyleSet,
+    pub page_def: &'a PageDef,
+    pub column_def: &'a ColumnDef,
+    pub section_index: usize,
+    pub measured_tables: &'a [MeasuredTable],
+    pub hide_empty_line: bool,
+    pub profile: crate::model::provenance::LayoutCompatibilityProfile,
+    pub skip_spacing_before_prededuct: bool,
+    pub hwp3_origin_page_tolerance: bool,
+    pub footnote_shape: Option<&'a FootnoteShape>,
+    pub endnote_shape: Option<&'a FootnoteShape>,
+    pub force_break_before: &'a std::collections::HashSet<usize>,
+}
+
+/// Resume only with the engine and input revision which created this cursor.
+/// It owns pending fragments, footnotes, column state and the current open page.
+pub(crate) struct SectionLayoutCursor {
+    table_slice: Option<table_slice::TableSlice>,
+    state: TypesetState,
+    next_paragraph: usize,
+    placed_through: Option<usize>,
+    variant_prev_para_idx: Option<usize>,
+    body_height_hu_for_variant: i32,
+    initial_column_band: f64,
+    last_content_para_idx: Option<usize>,
+    hf_entries: Vec<(
+        usize,
+        super::HeaderFooterRef,
+        bool,
+        super::HeaderFooterApply,
+    )>,
+    page_number_pos: Option<crate::model::control::PageNumberPos>,
+    profile_enabled: bool,
+    timings: Issue2424TypesetProfile,
+    loop_elapsed: Duration,
+}
+
+/// A restart point for content-only edits. The owner must keep the source
+/// prefix and every dependency which preceded it unchanged.
+pub(crate) struct SectionLayoutCheckpoint {
+    state: TypesetState,
+    next_paragraph: usize,
+    closed: usize,
+    placed_through: Option<usize>,
+    variant_prev_para_idx: Option<usize>,
+    initial_column_band: f64,
+    last_content_para_idx: Option<usize>,
+    uniform_filler_ladder: bool,
+    float_carve: Vec<crate::renderer::float_placement::FloatCarveEvidence>,
+}
+
+impl SectionLayoutCheckpoint {
+    pub(crate) fn next_paragraph(&self) -> usize {
+        self.next_paragraph
+    }
+    pub(crate) fn closed_page_count(&self) -> usize {
+        self.closed
+    }
+
+    pub(crate) fn restore(
+        &self,
+        engine: &TypesetEngine,
+        fresh: &SectionLayoutCursor,
+        raw_prefix: &[super::PageContent],
+    ) -> Option<SectionLayoutCursor> {
+        if self.state.section_index != fresh.state.section_index
+            || self.state.profile != fresh.state.profile
+            || self.state.omit_fresh_recalc_doc != fresh.state.omit_fresh_recalc_doc
+            || self.state.has_stored_line_segs != fresh.state.has_stored_line_segs
+            || self.last_content_para_idx != fresh.last_content_para_idx
+            || self.initial_column_band != fresh.initial_column_band
+            || self.uniform_filler_ladder != engine.uniform_filler_ladder.get()
+            || self.float_carve != *engine.float_carve_evidence.borrow()
+        {
+            return None;
+        }
+        Some(SectionLayoutCursor {
+            table_slice: None,
+            state: self
+                .state
+                .restore_checkpoint(raw_prefix.get(..self.closed)?),
+            next_paragraph: self.next_paragraph,
+            placed_through: self.placed_through,
+            variant_prev_para_idx: self.variant_prev_para_idx,
+            body_height_hu_for_variant: fresh.body_height_hu_for_variant,
+            initial_column_band: fresh.initial_column_band,
+            last_content_para_idx: fresh.last_content_para_idx,
+            hf_entries: fresh.hf_entries.clone(),
+            page_number_pos: fresh.page_number_pos.clone(),
+            profile_enabled: fresh.profile_enabled,
+            timings: Issue2424TypesetProfile::default(),
+            loop_elapsed: Duration::ZERO,
+        })
+    }
+}
+
+impl SectionLayoutCursor {
+    /// Only the viewport owner records restart points, at published page boundaries.
+    pub(crate) fn checkpoint(
+        &mut self,
+        engine: &TypesetEngine,
+        raw_prefix: &mut Vec<super::PageContent>,
+    ) -> Option<SectionLayoutCheckpoint> {
+        let closed = self.closed_page_count();
+        // Column fit below a saved full-width Square table can inspect stored
+        // lines beyond the edit invalidation window. Keep advancing this cursor,
+        // but never restart a later revision from a prefix fitted that way.
+        if self.table_slice.is_some()
+            || self.state.stored_square_section_flow
+            || closed <= raw_prefix.len()
+        {
+            return None;
+        }
+        Some(SectionLayoutCheckpoint {
+            state: self.state.checkpoint(closed, raw_prefix),
+            next_paragraph: self.next_paragraph,
+            closed,
+            placed_through: self.placed_through,
+            variant_prev_para_idx: self.variant_prev_para_idx,
+            initial_column_band: self.initial_column_band,
+            last_content_para_idx: self.last_content_para_idx,
+            uniform_filler_ladder: engine.uniform_filler_ladder.get(),
+            float_carve: engine.float_carve_evidence.borrow().clone(),
+        })
+    }
+
+    pub(crate) fn next_paragraph(&self) -> usize {
+        self.next_paragraph
+    }
+
+    /// The active page and a behind-text table still accepting empty lines
+    /// can both acquire new source owners. Publish neither page as settled.
+    pub(crate) fn closed_page_count(&self) -> usize {
+        Self::closed_pages_in(self.flow_state())
+    }
+
+    fn flow_state(&self) -> &TypesetState {
+        self.table_slice
+            .as_ref()
+            .map_or(&self.state, |slice| &slice.block.flow_state)
+    }
+
+    fn closed_pages_in(state: &TypesetState) -> usize {
+        let count = state.pages.len().saturating_sub(1);
+        let Some(anchor) = state.behind_float_table_para else {
+            return count;
+        };
+        state.pages[..count]
+            .iter()
+            .position(|page| TypesetState::behind_anchor_column(page, anchor).is_some())
+            .unwrap_or(count)
+    }
+
+    /// The prefill rules may place up to this many following paragraphs
+    /// while visiting a table host. The source itself must always be complete.
+    pub(crate) fn measurement_end_from(
+        start: usize,
+        budget: NonZeroUsize,
+        section_len: usize,
+    ) -> usize {
+        start
+            .saturating_add(budget.get())
+            .saturating_add(table::deferred_float_flow::MAX_PREFILL)
+            .min(section_len)
+    }
+
+    pub(crate) fn measurement_end_for(
+        start: usize,
+        budget: NonZeroUsize,
+        paragraphs: &[Paragraph],
+    ) -> usize {
+        let end = start.saturating_add(budget.get()).min(paragraphs.len());
+        let lookbehind = start.saturating_sub(table::deferred_float_flow::MAX_PREFILL);
+        let has_table = paragraphs[lookbehind..end].iter().any(|para| {
+            para.controls
+                .iter()
+                .any(|control| matches!(control, super::Control::Table(_)))
+        });
+        if has_table {
+            Self::measurement_end_from(start, budget, paragraphs.len())
+        } else {
+            end.saturating_add(1).min(paragraphs.len())
+        }
+    }
+
+    /// Snapshot only closed pages, keeping the live continuation untouched.
+    /// Use section-wide original controls when assigning physical numbers.
+    pub(crate) fn preview<S: crate::storage::Storage>(
+        &self,
+        input: &SectionLayoutInput<'_>,
+        storage: &S,
+    ) -> Result<PaginationResult, S::Error> {
+        use crate::storage::try_clone;
+        let st = self.flow_state();
+        let count = self.closed_page_count();
+        let mut pages = storage.vec(count)?;
+        for page in &st.pages[..count] {
+            pages.push(try_clone(page, storage)?);
+        }
+        for (wrap, origin) in &st.behind_pending_absorbs {
+            TypesetState::attach_behind_blank(
+                &mut pages,
+                try_clone(wrap, storage)?,
+                *origin,
+                false,
+                storage,
+            )?;
+        }
+        super::state::finalize::finalize_pages_with_storage(
+            &mut pages,
+            &self.hf_entries,
+            &self.page_number_pos,
+            input.paragraphs,
+            storage,
+        )?;
+        Ok(PaginationResult {
+            pages,
+            wrap_around_paras: Vec::new(),
+            hidden_empty_paras: try_clone(&st.hidden_empty_paras, storage)?,
+            pre_emitted_host_paras: try_clone(&st.pre_emitted_host_paras, storage)?,
+            offset_spent_hosts: try_clone(&st.offset_spent_hosts, storage)?,
+            pre_emitted_host_heights: try_clone(&st.pre_emitted_host_heights, storage)?,
+            pre_emitted_host_content_heights: try_clone(
+                &st.pre_emitted_host_content_heights,
+                storage,
+            )?,
+            endnotes: try_clone(&st.endnotes, storage)?,
+            endnote_paragraphs: try_clone(&*st.endnote_paragraphs, storage)?,
+            endnote_para_sources: try_clone(&st.endnote_para_sources, storage)?,
+            endnote_measured_tables: try_clone(&st.endnote_measured_tables, storage)?,
+            endnote_between_notes_hu: st.endnote_between_notes_hu,
+            endnote_separator_above_hu: st.endnote_separator_above_hu,
+            endnote_separator_below_hu: st.endnote_separator_below_hu,
+        })
+    }
+}
 impl TypesetEngine {
     pub(in crate::renderer::typeset) fn run_section_with_storage<S: crate::storage::Storage>(
         &self,
@@ -40,6 +287,81 @@ impl TypesetEngine {
         mut reflow: Option<super::reflow::Run<'_>>,
         storage: &S,
     ) -> Result<PaginationResult, S::Error> {
+        let input = SectionLayoutInput {
+            paragraphs,
+            composed,
+            styles,
+            page_def,
+            column_def,
+            section_index,
+            measured_tables,
+            hide_empty_line,
+            profile,
+            skip_spacing_before_prededuct,
+            hwp3_origin_page_tolerance,
+            footnote_shape,
+            endnote_shape,
+            force_break_before,
+        };
+        let mut cursor = self.begin_section_layout(&input, storage)?;
+        if let Some(run) = reflow.as_mut() {
+            run.output.paragraphs = paragraphs.len();
+            run.output.uniform_ladder = self.uniform_filler_ladder.get();
+            run.output.float_evidence =
+                storage.collect(self.float_carve_evidence.borrow().iter().cloned())?;
+            if matches!(endnote_deferral, EndnoteDeferral::RenderAll(_))
+                || run.previous.is_some_and(|(cache, _, _)| {
+                    cache.paragraphs != paragraphs.len()
+                        || cache.uniform_ladder != run.output.uniform_ladder
+                        || cache.float_evidence != run.output.float_evidence
+                })
+            {
+                run.previous = None;
+            }
+            cursor.state.enable_reflow(cursor.profile_enabled);
+        }
+
+        let mut matched = None;
+        self.advance_section_with_reflow(
+            &mut cursor,
+            &input,
+            NonZeroUsize::MAX,
+            usize::MAX,
+            reflow.as_ref().map(|run| (run, &mut matched)),
+            storage,
+        )?;
+        if let (Some((page, source)), Some(run)) = (matched, reflow.as_mut()) {
+            let mut result = super::reflow::reuse(cursor.state, run, page, source, storage)?;
+            super::state::finalize::finalize_pages_with_storage(
+                &mut result.pages,
+                &cursor.hf_entries,
+                &cursor.page_number_pos,
+                paragraphs,
+                storage,
+            )?;
+            return Ok(result);
+        }
+        self.finish_section_with_reflow(cursor, &input, endnote_deferral, reflow, storage)
+    }
+
+    pub(crate) fn begin_section_layout<S: crate::storage::Storage>(
+        &self,
+        input: &SectionLayoutInput<'_>,
+        storage: &S,
+    ) -> Result<SectionLayoutCursor, S::Error> {
+        let SectionLayoutInput {
+            paragraphs,
+            styles,
+            page_def,
+            column_def,
+            section_index,
+            hide_empty_line,
+            profile,
+            skip_spacing_before_prededuct,
+            hwp3_origin_page_tolerance,
+            footnote_shape,
+            ..
+        } = *input;
         // [#2424 프로파일] paginate_pass 와 같은 env var 로 하위 단계 게이트.
         #[cfg(not(target_arch = "wasm32"))]
         let issue2424_ts_enabled =
@@ -68,12 +390,16 @@ impl TypesetEngine {
         let col_count = column_def.column_count.max(1);
         let default_footnote_shape = FootnoteShape::default();
         let footnote_shape = footnote_shape.unwrap_or(&default_footnote_shape);
-        let footnote_separator_overhead = footnote_separator_overhead_px(footnote_shape, self.dpi);
+        let footnote_separator_overhead =
+            crate::renderer::pagination::footnote_separator_fit_overhead_px(
+                footnote_shape,
+                self.dpi,
+            );
         let footnote_between_notes_margin =
             footnote_between_notes_margin_px(footnote_shape, self.dpi);
         // [Task #1007] variant cross-paragraph vpos reset THRESHOLD 계산용 body height (HU)
         let body_height_hu_for_variant: i32 = if profile.hwp3_layout() {
-            page_def.height.saturating_sub(
+            page_def.layout_stored_size().1.saturating_sub(
                 page_def
                     .margin_top
                     .saturating_add(page_def.margin_bottom)
@@ -83,8 +409,6 @@ impl TypesetEngine {
         } else {
             0
         };
-        // [Task #1007] 이전 paragraph 인덱스 (variant vpos reset 감지용)
-        let mut variant_prev_para_idx: Option<usize> = None;
 
         let mut st = TypesetState::new(
             layout,
@@ -160,41 +484,107 @@ impl TypesetEngine {
         if let Some(started) = issue2424_ts_started {
             issue2424_prof.setup = started.elapsed();
         }
-        let issue2424_loop_started = issue2424_ts_enabled.then(std::time::Instant::now);
+        Ok(SectionLayoutCursor {
+            table_slice: None,
+            initial_column_band: st.stored_initial_column_band,
+            state: st,
+            next_paragraph: 0,
+            placed_through: None,
+            variant_prev_para_idx: None,
+            body_height_hu_for_variant,
+            last_content_para_idx,
+            hf_entries,
+            page_number_pos,
+            profile_enabled: issue2424_ts_enabled,
+            timings: issue2424_prof,
+            loop_elapsed: Duration::ZERO,
+        })
+    }
 
-        if let Some(run) = reflow.as_mut() {
-            run.output.paragraphs = paragraphs.len();
-            run.output.uniform_ladder = self.uniform_filler_ladder.get();
-            run.output.float_evidence =
-                storage.collect(self.float_carve_evidence.borrow().iter().cloned())?;
-            if matches!(endnote_deferral, EndnoteDeferral::RenderAll(_))
-                || run.previous.is_some_and(|(cache, _, _)| {
-                    cache.paragraphs != paragraphs.len()
-                        || cache.uniform_ladder != run.output.uniform_ladder
-                        || cache.float_evidence != run.output.float_evidence
-                })
-            {
-                run.previous = None;
-            }
-            st.enable_reflow(issue2424_ts_enabled);
+    /// Advance a number of source paragraphs, preserving lookahead into the
+    /// full section. A paragraph containing a long table can span many pages.
+    /// On storage failure the caller must discard the in-flight cursor.
+    pub(crate) fn advance_section_layout<S: crate::storage::Storage>(
+        &self,
+        cursor: &mut SectionLayoutCursor,
+        input: &SectionLayoutInput<'_>,
+        paragraph_budget: NonZeroUsize,
+        storage: &S,
+    ) -> Result<bool, S::Error> {
+        self.advance_section_layout_until(cursor, input, paragraph_budget, usize::MAX, storage)
+    }
+
+    pub(crate) fn advance_section_layout_until<S: crate::storage::Storage>(
+        &self,
+        cursor: &mut SectionLayoutCursor,
+        input: &SectionLayoutInput<'_>,
+        paragraph_budget: NonZeroUsize,
+        wanted_closed_pages: usize,
+        storage: &S,
+    ) -> Result<bool, S::Error> {
+        self.advance_section_with_reflow(
+            cursor,
+            input,
+            paragraph_budget,
+            wanted_closed_pages,
+            None,
+            storage,
+        )
+    }
+
+    fn advance_section_with_reflow<S: crate::storage::Storage>(
+        &self,
+        cursor: &mut SectionLayoutCursor,
+        input: &SectionLayoutInput<'_>,
+        paragraph_budget: NonZeroUsize,
+        wanted_closed_pages: usize,
+        mut reflow: Option<(&super::reflow::Run<'_>, &mut Option<(usize, usize)>)>,
+        storage: &S,
+    ) -> Result<bool, S::Error> {
+        let SectionLayoutInput {
+            paragraphs,
+            composed,
+            styles,
+            page_def,
+            column_def,
+            section_index,
+            measured_tables,
+            profile,
+            hwp3_origin_page_tolerance,
+            force_break_before,
+            ..
+        } = *input;
+        if !self.advance_table_slice(cursor, input, paragraph_budget.get(), wanted_closed_pages) {
+            return Ok(false);
         }
+        let st = &mut cursor.state;
+        let mut variant_prev_para_idx = cursor.variant_prev_para_idx;
+        let mut placed_through = cursor.placed_through;
+        let last_content_para_idx = cursor.last_content_para_idx;
+        let body_height_hu_for_variant = cursor.body_height_hu_for_variant;
+        let issue2424_ts_enabled = cursor.profile_enabled;
+        let issue2424_prof = &mut cursor.timings;
+        let started = issue2424_ts_enabled.then(std::time::Instant::now);
+        let start = cursor.next_paragraph;
+        let end = start
+            .saturating_add(paragraph_budget.get())
+            .min(paragraphs.len());
         let mut checked_reflow = 0;
-        let mut placed_through = None;
-        for (para_idx, para) in paragraphs.iter().enumerate() {
-            if let Some(run) = reflow.as_mut() {
-                if let Some((page, source)) = st.matching_reflow_boundary(run, &mut checked_reflow)
-                {
-                    let mut result = super::reflow::reuse(st, run, page, source, storage)?;
-                    super::state::finalize::finalize_pages_with_storage(
-                        &mut result.pages,
-                        &hf_entries,
-                        &page_number_pos,
-                        paragraphs,
-                        storage,
-                    )?;
-                    return Ok(result);
+        let mut next_paragraph = start;
+        for (offset, para) in paragraphs[start..end].iter().enumerate() {
+            if let Some((run, matched)) = reflow.as_mut() {
+                if let Some(point) = st.matching_reflow_boundary(run, &mut checked_reflow) {
+                    **matched = Some(point);
+                    break;
                 }
             }
+            if st.pages.len() > wanted_closed_pages
+                && SectionLayoutCursor::closed_pages_in(st) >= wanted_closed_pages
+            {
+                break;
+            }
+            let para_idx = start + offset;
+            next_paragraph = para_idx + 1;
             if placed_through.is_some_and(|last| para_idx <= last) {
                 continue;
             }
@@ -203,10 +593,53 @@ impl TypesetEngine {
                 continue;
             }
             st.begin_reflow_paragraph(para_idx, variant_prev_para_idx);
+            let rejoining = matches!(&*self.table_call.borrow(), Some(table_slice::TableCall::Rejoin(p, _, _)) if *p == para_idx);
+            let host_entry = if paragraph_budget != NonZeroUsize::MAX && !rejoining {
+                table_slice::oversized_block(
+                    para,
+                    para_idx,
+                    measured_tables,
+                    st.base_available_height(),
+                )
+                .map(|control| {
+                    let closed = SectionLayoutCursor::closed_pages_in(st);
+                    (control, closed, st.snapshot_tail(closed))
+                })
+            } else {
+                None
+            };
             st.apply_deferred_source_frame_body_page_with_storage(para_idx, storage)?;
             st.consume_pending_table_terminal_gap(para_idx, paragraphs, styles, self.dpi);
+            if st.opens_deferred_table_page(para_idx) {
+                self.flush_deferred_table_controls(
+                    st,
+                    paragraphs,
+                    composed,
+                    styles,
+                    measured_tables,
+                    DeferredTableFlushPoint::BeforeOverflowingParagraph(para_idx),
+                );
+            }
+            if let Some(boundary) = trailing_float_prefix::stored_float_after_inline_tail(
+                st,
+                paragraphs,
+                para_idx,
+                styles,
+                force_break_before,
+                self.dpi,
+            ) {
+                st.enqueue_deferred_table_controls(vec![super::DeferredTableControl {
+                    para_index: para_idx,
+                    control_index: 0,
+                    before_break: Some(boundary),
+                    is_first_placed: true,
+                    is_last_placed: true,
+                    para_start_height: 0.0,
+                }]);
+                continue;
+            }
             if let Some(last) = self.try_place_trailing_float_prefix(
-                &mut st,
+                st,
                 paragraphs,
                 para_idx,
                 styles,
@@ -222,15 +655,35 @@ impl TypesetEngine {
             // 이전 문단의 후행 표를 먼저 완료한다. 새 문단의 명시적 쪽/단 나눔과
             // 저장 vpos를 적용하기 전이어야 이전 표가 새 문단 뒤로 밀리지 않는다.
             // 제목/본문이 사이에 있는 float 흐름은 기존 후행 flush 계약을 유지한다.
-            if st.has_deferred_table_controls() && self.paragraph_has_table(para) {
+            if st.has_deferred_table_controls() && self.paragraph_has_table(para, styles) {
                 self.flush_deferred_table_controls(
-                    &mut st,
+                    st,
                     paragraphs,
                     composed,
                     styles,
                     measured_tables,
                     DeferredTableFlushPoint::BeforeTableParagraph(para_idx),
                 );
+            }
+            // 이월된 형제 표는 앞 쪽의 남은 자리를 뒤 글줄에 내준다(#1686: 뒤 제목·표가
+            // 먼저). 그러나 뒤 글줄이 현재 쪽에 들어가지 않으면 다음 쪽 위는 이월된 표가
+            // 먼저 차지하고 글줄은 그 아래로 흐른다(docs#774 성북구 한/글 2020 Print 22쪽:
+            // 그림 상자·표 1-3 아래 빈 문단 13개는 23쪽 위).
+            else if st.has_deferred_table_controls() {
+                let fmt = self.format_paragraph(para, composed.get(para_idx), styles, None);
+                let first_line = fmt.line_heights.first().copied().unwrap_or(0.0);
+                if first_line > 0.0
+                    && st.current_height + fmt.spacing_before + first_line > st.available_height()
+                {
+                    self.flush_deferred_table_controls(
+                        st,
+                        paragraphs,
+                        composed,
+                        styles,
+                        measured_tables,
+                        DeferredTableFlushPoint::BeforeOverflowingParagraph(para_idx),
+                    );
+                }
             }
             // [#6132] 저장 vpos 가 쪽 본문을 넘고 바로 다음 문단이 되감기면,
             // 한글은 이 문단부터 다음 쪽에 둔 것이다. 다만 그 형상만으로는 부족하다 —
@@ -296,14 +749,61 @@ impl TypesetEngine {
                     }
                 }
             }
-            st.observe_stored_empty_line_ladder(
-                crate::renderer::pagination::stored_ladder_keeps_empty_line(
-                    self.profile.get().saved_vertical_ladder(),
+            // [문서 이슈 #313] 표를 단 문단은 #3837 되감김 규칙(글 문단의 `whole_fit`)을
+            // 지나지 않는다. 앞 문단 저장 줄보다 위로, 쪽 위쪽 띠에서 다시 시작하는 저장
+            // 사다리는 한/글이 그 앞에서 쪽을 끊었다는 신호다. 글 문단과 같은 채움률
+            // 관문(`STORED_VPOS_REWIND_MIN_FILL`)을 함께 요구해 쪽 중간의 부분 후퇴는 거른다.
+            // 대상은 흐름을 차지하지 않는 글 뒤로·글 앞으로 표뿐이다. 자리차지 표는 표 분할
+            // 경로가 남은 높이로 쪽을 이미 넘기므로, 여기서 또 끊으면 분할 위치가 어긋난다
+            // (1092000-201600017 pi=76: 한/글 2024 159쪽 유지).
+            // 39549 대한민국국기법 시행령 2쪽: 빈 문단 pi=24 (vpos 66852) 까지 891.4/895.7px,
+            // 글 뒤로 쪽 크기 표를 단 pi=25 는 vpos 500 — 한/글 2024 는 3쪽에서 시작한다.
+            if st.col_count == 1
+                && !st.current_items.is_empty()
+                && para.controls.iter().any(|c| {
+                    matches!(c, super::Control::Table(table)
+                    if !table.common.treat_as_char
+                        && matches!(
+                            table.common.text_wrap,
+                            crate::model::shape::TextWrap::BehindText
+                                | crate::model::shape::TextWrap::InFrontOfText
+                        ))
+                })
+                && super::stored_vpos_rewinds(
+                    super::preceding_stored_vpos(paragraphs, para_idx),
                     para,
-                    paragraphs.get(para_idx + 1),
-                    &styles.para_styles,
-                    self.dpi,
-                ),
+                )
+                && super::stored_vpos_restarts_near_body_top(para)
+                && st.current_height
+                    >= st.base_available_height() * super::STORED_VPOS_REWIND_MIN_FILL
+            {
+                st.advance_column_or_new_page_with_storage(storage)?;
+            }
+            // A saved page reset following a table with a stale outer-width declaration
+            // may precede the first actual text by two ordinary blank lines. Hancom
+            // recomposes that table and applies the section's hide-first-empty-line
+            // setting even when the obsolete stored ladder still describes those lines.
+            let stale_grid_blank = if st.hide_empty_line
+                && self.profile.get().hwp5_origin_hwpx()
+                && !self.profile.get().session_edited()
+                && para.text.is_empty()
+                && para.controls.is_empty()
+            {
+                super::stored_reset_ownership::blank_prefix_after_stale_grid(
+                    paragraphs, para_idx, storage,
+                )?
+            } else {
+                false
+            };
+            st.observe_stored_empty_line_ladder(
+                !stale_grid_blank
+                    && crate::renderer::pagination::stored_ladder_keeps_empty_line(
+                        self.profile.get().saved_vertical_ladder(),
+                        para,
+                        paragraphs.get(para_idx + 1),
+                        &styles.para_styles,
+                        self.dpi,
+                    ),
             );
             // [#4533 HWP3] 자리차지 밴드 비예약 판별용 — 표 경로 포함 전 문단 공통.
             st.observe_following_paragraph(
@@ -324,6 +824,22 @@ impl TypesetEngine {
                 paragraphs
                     .get(para_idx + 1)
                     .and_then(crate::renderer::float_placement::stored_line_lane_probe),
+                para_idx
+                    .checked_sub(1)
+                    .and_then(|prev| paragraphs.get(prev))
+                    .filter(|prev| {
+                        !prev.stored_text_partition_is_dirty() && !prev.cell_format_vpos_dirty
+                    })
+                    .and_then(|prev| prev.line_segs.last())
+                    .filter(|line| {
+                        line.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY
+                            == 0
+                    })
+                    .map(|line| {
+                        line.vertical_pos
+                            .saturating_add(line.line_height)
+                            .saturating_add(line.line_spacing)
+                    }),
             );
             if std::env::var("RHWP_FLOW_DBG").is_ok() {
                 eprintln!(
@@ -334,13 +850,13 @@ impl TypesetEngine {
                 );
             }
             // 표 컨트롤 감지
-            let has_table = self.paragraph_has_table(para);
+            let has_table = self.paragraph_has_table(para, styles);
             if std::env::var("RHWP_DIAG_FLOW").is_ok() {
                 eprintln!("DIAG_ROUTE pi={} has_table={}", para_idx, has_table);
             }
 
             let Some(boundary) = self.prepare_paragraph_boundary_with_storage(
-                &mut st,
+                st,
                 para_idx,
                 para,
                 paragraphs,
@@ -359,7 +875,7 @@ impl TypesetEngine {
             };
 
             self.apply_stored_paragraph_boundary_with_storage(
-                &mut st,
+                st,
                 para_idx,
                 para,
                 paragraphs,
@@ -373,18 +889,69 @@ impl TypesetEngine {
                 storage,
             )?;
 
-            if self.absorb_section_tail_with_storage(
-                &mut st,
-                para_idx,
+            if let Some(bottom) = flow::trailing_blank_after_full_column_square_table(
+                st,
                 para,
                 paragraphs,
-                styles,
-                has_table,
-                last_content_para_idx,
-                boundary.para_style_break,
-                boundary.force_page_break,
-                storage,
-            )? {
+                measured_tables,
+                self.dpi,
+            ) {
+                st.align_flow_to(st.current_height.max(bottom));
+                if st.preserve_square_table_blank_run(para_idx, paragraphs, styles, self.dpi) {
+                    let line = &para.line_segs[0];
+                    let advance =
+                        hwpunit_to_px(line.line_height.saturating_add(line.line_spacing), self.dpi);
+                    if st.current_height + advance > st.available_height() {
+                        st.advance_column_or_new_page_with_storage(storage)?;
+                    }
+                }
+            }
+
+            // A blank before an obsolete inline-table reset still owns its
+            // normal line advance. Ask the same reset predicate using the
+            // physical cursor after that blank before considering absorption.
+            let blank_before_stale_table = !has_table
+                && para.text.is_empty()
+                && para.controls.is_empty()
+                && !para.stored_text_partition_is_dirty()
+                && para.line_segs.len() == 1
+                && !is_synthetic_line_seg(&para.line_segs[0])
+                && styles
+                    .para_styles
+                    .get(para.para_shape_id as usize)
+                    .is_some_and(|style| {
+                        !style.page_break_before
+                            && stored_reset::stale_inline_table_reset_at(
+                                st,
+                                paragraphs,
+                                para_idx + 1,
+                                measured_tables,
+                                st.current_height
+                                    + style.spacing_before
+                                    + style.spacing_after
+                                    + hwpunit_to_px(
+                                        para.line_segs[0]
+                                            .line_height
+                                            .saturating_add(para.line_segs[0].line_spacing),
+                                        self.dpi,
+                                    ),
+                                self.dpi,
+                            )
+                    });
+            if !blank_before_stale_table
+                && self.absorb_section_tail_with_storage(
+                    st,
+                    para_idx,
+                    para,
+                    paragraphs,
+                    styles,
+                    has_table,
+                    last_content_para_idx,
+                    boundary.para_style_break,
+                    boundary.force_page_break,
+                    storage,
+                )?
+            {
                 // 빈 줄의 높이를 흡수해도 다음 문단의 저장 리셋은 이 원본 줄을
                 // 기준으로 판정해야 한다. 표시 여부와 저장 경계의 소유는 다르다.
                 variant_prev_para_idx = Some(para_idx);
@@ -397,7 +964,7 @@ impl TypesetEngine {
             // 후속 paragraph 는 표 옆에 배치되므로 height 소비 없이 wrap_around_paras 에 기록.
             let issue2424_wrap_started = issue2424_ts_enabled.then(std::time::Instant::now);
             let issue2424_wrap_absorbed = self.typeset_wrap_around_paragraph(
-                &mut st,
+                st,
                 para,
                 paragraphs,
                 para_idx,
@@ -414,12 +981,21 @@ impl TypesetEngine {
             st.ensure_page_with_storage(storage)?;
 
             self.keep_heading_with_following_block_with_storage(
-                &mut st, para_idx, para, paragraphs, storage,
+                st, para_idx, para, paragraphs, storage,
+            )?;
+            self.keep_with_next_unstored_with_storage(
+                st,
+                para_idx,
+                para,
+                paragraphs,
+                styles,
+                measured_tables,
+                storage,
             )?;
 
             let absorbed_opening_blank =
                 super::paragraph::stored_lines::stored_blank_prefix_fits_reduced_frame(
-                    &st, paragraphs, para_idx, styles,
+                    st, paragraphs, para_idx, styles,
                 );
             if st.col_count == 1
                 && st.current_start_height == 0.0
@@ -438,8 +1014,12 @@ impl TypesetEngine {
                 !st.profile.session_edited()
                     && st.stored_wrap_rows_start_at_flow_pen(para, self.dpi),
             );
+            if let Some((control, _, _)) = &host_entry {
+                *self.table_call.borrow_mut() =
+                    Some(table_slice::TableCall::Capture(para_idx, *control));
+            }
             let native_hwp5_footnote_break = self.place_paragraph_flow_with_storage(
-                &mut st,
+                st,
                 para_idx,
                 para,
                 paragraphs,
@@ -449,12 +1029,25 @@ impl TypesetEngine {
                 page_def,
                 has_table,
                 issue2424_ts_enabled,
-                &mut issue2424_prof,
+                issue2424_prof,
                 storage,
             )?;
 
+            let call = self.table_call.borrow_mut().take();
+            if let Some(table_slice::TableCall::Suspended(block)) = call {
+                let (control, prefix_pages, host_entry) = host_entry.expect("captured table host");
+                cursor.table_slice = Some(table_slice::TableSlice {
+                    control,
+                    prefix_pages,
+                    host_entry,
+                    block,
+                });
+                next_paragraph = para_idx;
+                break;
+            }
+
             self.finish_paragraph_anchor_state(
-                &mut st,
+                st,
                 composed,
                 styles,
                 measured_tables,
@@ -464,15 +1057,17 @@ impl TypesetEngine {
                 paragraphs,
                 has_table,
                 issue2424_ts_enabled,
-                &mut issue2424_prof,
+                issue2424_prof,
             );
 
             self.place_paragraph_controls_with_storage(
-                &mut st,
+                st,
                 para_idx,
                 para,
                 paragraphs,
                 styles,
+                composed,
+                measured_tables,
                 section_index,
                 has_table,
                 picture_host_origin,
@@ -491,10 +1086,61 @@ impl TypesetEngine {
             // [Task #1007] variant vpos reset 감지용 prev_para_idx 갱신
             variant_prev_para_idx = Some(para_idx);
         }
+        // 여러 조각에 걸쳐 배치하는 표 문단은 커서가 다음 문단으로 넘어갈 때 한 번 센다.
+        crate::diagnostics::perf_counters::record_typeset_paragraphs(next_paragraph - start);
+        cursor.next_paragraph = next_paragraph;
+        cursor.variant_prev_para_idx = variant_prev_para_idx;
+        cursor.placed_through = placed_through;
+        if let Some(started) = started {
+            cursor.loop_elapsed += started.elapsed();
+        }
+        Ok(next_paragraph == paragraphs.len())
+    }
 
-        let issue2424_loop_elapsed = issue2424_loop_started
-            .map(|started| started.elapsed())
-            .unwrap_or_default();
+    /// Flush the real end of the section exactly once, after every paragraph.
+    pub(crate) fn finish_section_layout<S: crate::storage::Storage>(
+        &self,
+        cursor: SectionLayoutCursor,
+        input: &SectionLayoutInput<'_>,
+        endnote_deferral: EndnoteDeferral<'_>,
+        storage: &S,
+    ) -> Result<PaginationResult, S::Error> {
+        self.finish_section_with_reflow(cursor, input, endnote_deferral, None, storage)
+    }
+
+    fn finish_section_with_reflow<S: crate::storage::Storage>(
+        &self,
+        cursor: SectionLayoutCursor,
+        input: &SectionLayoutInput<'_>,
+        endnote_deferral: EndnoteDeferral<'_>,
+        mut reflow: Option<super::reflow::Run<'_>>,
+        storage: &S,
+    ) -> Result<PaginationResult, S::Error> {
+        let SectionLayoutInput {
+            paragraphs,
+            composed,
+            styles,
+            section_index,
+            page_def,
+            measured_tables,
+            endnote_shape,
+            ..
+        } = *input;
+        assert_eq!(
+            cursor.next_paragraph,
+            paragraphs.len(),
+            "section end before all paragraphs"
+        );
+        let SectionLayoutCursor {
+            state: mut st,
+            hf_entries,
+            page_number_pos,
+            profile_enabled: issue2424_ts_enabled,
+            timings: mut issue2424_prof,
+            loop_elapsed: issue2424_loop_elapsed,
+            ..
+        } = cursor;
+        let finish_started = issue2424_ts_enabled.then(std::time::Instant::now);
         let issue2424_inloop_flush = issue2424_prof.deferred_flush.0;
 
         // source tail에 뒤따르는 본문이 없어 자연 page break가 일어나지 않은 경우에도,
@@ -573,6 +1219,13 @@ impl TypesetEngine {
         } else if st.has_column_content() {
             st.flush_column_always_with_storage(storage)?;
         }
+        // 쪽 끝을 넘어 다음 쪽 대기열에 남은 장식 표의 잔여 행은 뒤따르는 흐름이 쪽을 열 때
+        // 그 쪽 위에 그린다. 흐름이 먼저 끝나 쪽이 열리지 않으면 잔여 행이 어디에도 그려지지
+        // 않으므로, 잔여 행만 담을 쪽을 연다.
+        if !st.pending_overlay_continuations.is_empty() {
+            st.push_new_page_with_storage(storage)?;
+            st.flush_column_always_with_storage(storage)?;
+        }
         // 마지막 본문 뒤의 저장 각주 suffix도 버리지 않는다. 실제 다음 쪽을
         // 열면 전환 command가 큐를 인출하고 기존 각주 lane에 높이를 예약한다.
         // 쪽보다 긴 각주는 쪽마다 들어가는 줄까지만 인출되므로 큐가 빌 때까지 연다.
@@ -588,10 +1241,8 @@ impl TypesetEngine {
         }
         st.ensure_page_with_storage(storage)?;
 
-        // [#1955] 글뒤로 표 후행 빈 문단 보류 흡수 부착 — 페이지 확정 후
-        // anchor 표의 첫 fragment 가 있는 단에 소급 기록 (한글: 글뒤로 표는
-        // 플로우를 소비하지 않으므로 후행 문단이 anchor 쪽에 남음).
-        st.attach_pending_behind_absorptions();
+        // 표의 모든 조각이 확정된 뒤 저장 줄을 소유한 단에 편집 문단을 연결한다.
+        st.attach_pending_behind_absorptions(storage)?;
 
         // 한컴은 문서의 마지막에 남은 빈 문단 묶음 때문에 별도 빈 쪽을 만들지
         // 않는다. 일반 흐름에서는 이 문단들이 앞 쪽의 tail로 흡수되지만, 큰 표의
@@ -604,8 +1255,8 @@ impl TypesetEngine {
         // 페이지 번호 + 머리말/꼬리말 할당
         st.finalize_pages_with_storage(&hf_entries, &page_number_pos, paragraphs, storage)?;
 
-        if let Some(started) = issue2424_ts_started {
-            let total = started.elapsed();
+        if let Some(started) = finish_started {
+            let total = issue2424_prof.setup + issue2424_loop_elapsed + started.elapsed();
             let loop_other = issue2424_loop_elapsed
                 .saturating_sub(issue2424_prof.wrap_around.0)
                 .saturating_sub(issue2424_prof.text_para.0)

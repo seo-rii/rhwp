@@ -95,8 +95,7 @@ fn raster_wrapper_metadata_does_not_change_sampling() {
 
 #[test]
 fn svg_raster_cache_reuses_integer_translation_and_separates_fractional_phase() {
-    // Native also retains the neutral image effect alongside the decoded image.
-    let renderer = SkiaLayerRenderer::new().with_cache_limits(2, 1024 * 1024);
+    let renderer = SkiaLayerRenderer::new().with_cache_limits(1, 1024 * 1024);
     let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect x="3" y="2" width="1" height="10" fill="#fc0000"/></svg>"##;
     let render = |x| {
         let bounds = BoundingBox::new(x, 4.5, 16.0, 16.0);
