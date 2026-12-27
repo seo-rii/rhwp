@@ -79,6 +79,11 @@ export class CommandHistory {
     }
   }
 
+  /** 이력 등록 이후 커맨드가 복구 스냅샷을 추가 확보한 경우 예산을 재강제한다. */
+  reconcileSnapshotBudget(wasm: WasmBridge): void {
+    this.enforceSnapshotBudget(wasm);
+  }
+
   /**
    * [Task #5769] undo 직후의 예산 강제.
    *
@@ -118,6 +123,7 @@ export class CommandHistory {
     this.lastExecutionEffects = NO_TEXT_MUTATION_EFFECTS;
     let cursorAfter: DocumentPosition;
     try {
+      command.setPrevious?.(this.peekUndoTop());
       cursorAfter = command.execute(wasm);
     } catch (error) {
       this.lastFailureRecovery = command.failureRecovery?.() ?? 'unknown';
@@ -235,6 +241,7 @@ export class CommandHistory {
     // [Task #2328] undo 와 동일 하이브리드 — 성공 시 이동, 실패 시 오염 엔트리 드롭.
     let cursorAfter: DocumentPosition;
     try {
+      command.setPrevious?.(this.peekUndoTop());
       cursorAfter = command.execute(wasm);
     } catch (e) {
       this.redoStack.pop();

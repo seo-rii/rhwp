@@ -117,7 +117,7 @@ fn native_ime_batch_preserves_unmodified_formatting_across_save_and_history() {
             NativeEditCommand::FormatCharacters(NativeCharacterFormatting {
                 bold: Some(true),
                 font_size: Some(2000),
-                ..Default::default()
+                ..NativeCharacterFormatting::default()
             }),
         )
         .unwrap();
