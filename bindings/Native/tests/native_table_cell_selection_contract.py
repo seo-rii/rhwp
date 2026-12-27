@@ -104,6 +104,8 @@ def verify(library, nested_fixture):
 
         capabilities = worker.host.call("capabilities")
         assert capabilities["tableCellSelection"] is True
+        assert capabilities["tableCellGridRange"] is True
+        assert capabilities["tableCellSelectionSummary"] is True
         assert capabilities["tableBorderHitTest"] is True
         assert capabilities["tableGridEditing"] is True
         assert capabilities["nestedTableGridEditing"] is True
@@ -129,6 +131,13 @@ def verify(library, nested_fixture):
         assert across["selectedCellCount"] == len(across["bounds"]) == 2
         down = select(anchor=anchor, focus=across["focus"], movement="down", extend=True)
         assert down["focus"] == cell(anchor, 4) and down["selectedCellCount"] == len(down["bounds"]) == 4
+        grid = {"startRow": 0, "startColumn": 0, "endRow": 1, "endColumn": 1}
+        assert select(anchor=anchor, gridRange=grid) == down
+        assert select(anchor=anchor, gridRange=grid, summaryOnly=True) == {
+            **down, "bounds": [], "cellIndices": [],
+        }
+        assert query(anchor=anchor, summaryOnly=True)["code"] == "invalidArgument"
+        assert query(anchor=anchor, gridRange={**grid, "endRow": 3})["code"] == "invalidArgument"
         focused = select(anchor=anchor, focus=down["focus"], movement="down")
         assert focused["anchor"] == focused["focus"] == cell(anchor, 7)
         assert focused["selectedCellCount"] == len(focused["bounds"]) == 1

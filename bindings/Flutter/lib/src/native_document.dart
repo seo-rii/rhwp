@@ -115,11 +115,33 @@ class NativePreparedSave {
   bool get requiresLossAcceptance => (report['count']! as int) > 0;
 }
 
+/// Copied content. [payload] holds the plain text and HTML for other apps.
+typedef NativeClipboardFragment = ({
+  Uint8List bytes,
+  Map<String, Object?> payload,
+});
+
 typedef NativeOriginalPicture = ({
   Uint8List bytes,
   String extension,
   String mimeType,
 });
+
+enum NativeMarkupFormat {
+  html('html'),
+  wordHtml('doc'),
+  docx('docx');
+
+  const NativeMarkupFormat(this.extension);
+  final String extension;
+
+  bool isSupported(Map<String, Object?> capabilities) {
+    final limit = capabilities['maxDocumentMarkupBytes'];
+    return limit is int &&
+        limit > 0 &&
+        (this != docx || capabilities['documentDocxExport'] == true);
+  }
+}
 
 class _Operation {
   _Operation(
@@ -138,6 +160,8 @@ class _Operation {
     this.releaseSnapshot,
     this.pdf,
     this.originalPicture,
+    this.fragment,
+    this.documentMarkup,
   });
   final Map<String, Object?>? Function() build;
   final Uint8List? bytes;
@@ -157,6 +181,8 @@ class _Operation {
   final Future<void> Function(int)? releaseSnapshot;
   final (NativeDocumentInfo, int, int, int)? pdf;
   final NativeDocumentInfo? originalPicture;
+  final NativeDocumentInfo? fragment;
+  final (NativeDocumentInfo, NativeMarkupFormat, int)? documentMarkup;
   Map<String, Object?>? presentationStamp;
   bool refreshing = false;
   Map<String, Object?>? result;
@@ -371,13 +397,90 @@ class NativeDocument {
         '지원하는 PNG/JPEG 용량을 확인해 주세요.',
       );
     }
+    return _insertBytes(
+      'workerInsertPicture',
+      bytes,
+      expected,
+      '그림을 넣을 위치가 바뀌었습니다.',
+    ).then((_) {});
+  }
+
+  /// Copies text, one table or one picture with the styles and images it uses,
+  /// for [pasteFragment]. [source] is `{'kind': 'text', 'selection': …}`,
+  /// `{'kind': 'table', 'position': …}` or `{'kind': 'picture', 'address': …}`.
+  Future<NativeClipboardFragment> copyFragment(
+    Map<String, Object?> source,
+    NativeDocumentInfo expected,
+  ) {
+    if (transport.capabilities['richClipboardFragments'] != true) {
+      throw const NativeCallException('unsupported', '문서 조각을 복사할 수 없습니다.');
+    }
+    _checkReplacement(expected);
+    final encoded = jsonEncode(source);
+    final size = utf8.encode(encoded).length;
+    _checkAdmission(size);
+    return _enqueue(
+      _Operation(
+        () {
+          _checkReplacement(expected);
+          return {
+            'op': 'copyFragment',
+            'target': expected.target,
+            'source': jsonDecode(encoded),
+          };
+        },
+        inputBytes: size,
+        fragment: expected,
+      ),
+    ).then((value) => value! as NativeClipboardFragment);
+  }
+
+  /// Pastes bytes from [copyFragment] over the captured selection, as one undo.
+  Future<Map<String, Object?>> pasteFragment(
+    Uint8List bytes,
+    NativeDocumentInfo expected,
+  ) => _pasteBytes(
+    'workerPasteFragment',
+    'maxClipboardFragmentBytes',
+    bytes,
+    expected,
+  );
+
+  /// Pastes UTF-8 HTML with its tables and embedded (`data:`) pictures.
+  Future<Map<String, Object?>> pasteHtmlObjects(
+    Uint8List html,
+    NativeDocumentInfo expected,
+  ) => _pasteBytes('workerPasteHtml', 'maxHtmlObjectBytes', html, expected);
+
+  Future<Map<String, Object?>> _pasteBytes(
+    String operation,
+    String limit,
+    Uint8List bytes,
+    NativeDocumentInfo expected,
+  ) {
+    final max = transport.capabilities[limit];
+    if (max is! int ||
+        bytes.isEmpty ||
+        bytes.length > math.min(max, maxReferenceBytes)) {
+      throw const NativeCallException('pasteLimit', '붙여넣을 내용의 크기를 확인해 주세요.');
+    }
+    return _insertBytes(operation, bytes, expected, '붙여넣을 위치가 바뀌었습니다.');
+  }
+
+  /// Sends a private copy of [bytes] to the selection captured in [expected].
+  Future<Map<String, Object?>> _insertBytes(
+    String operation,
+    Uint8List bytes,
+    NativeDocumentInfo expected,
+    String moved,
+  ) {
     final selection = jsonEncode(expected.selection);
     void checkCaret() {
       _checkReplacement(expected);
       final current = _requireInfo();
       if (current.compositionId != null ||
           jsonEncode(current.selection) != selection) {
-        throw const NativeCallException('staleSelection', '그림을 넣을 위치가 바뀌었습니다.');
+        throw NativeCallException('staleSelection', moved);
       }
     }
 
@@ -387,13 +490,14 @@ class NativeDocument {
       _Operation(
         () {
           checkCaret();
-          return {'op': 'workerInsertPicture', 'target': expected.target};
+          return {'target': expected.target};
         },
-        data: Uint8List.fromList(bytes),
+        bytes: Uint8List.fromList(bytes),
+        bytesOperation: operation,
         refreshAfter: true,
       ),
       invalidate: true,
-    ).then((_) {});
+    ).then((result) => Map<String, Object?>.from(result! as Map));
   }
 
   /// Serialize the current FIFO revision once; the bytes and report stay paired
@@ -645,6 +749,9 @@ class NativeDocument {
       'caretRect',
       'hitTest',
       'selectionRects',
+      'searchText',
+      'selectionFormatting',
+      'systemFontFamilies',
       'documentQuery',
       'textShape',
       'paragraphStyles',
@@ -655,7 +762,9 @@ class NativeDocument {
       'tableObject',
       'tableCellAppearance',
       'tableCellSelection',
+      'pictureObject',
       'pictureObjectAt',
+      'editableObjectAt',
       'shapeObject',
       'copyFragment',
       'exportDocumentMarkup',
@@ -790,6 +899,108 @@ class NativeDocument {
       ),
       invalidate: true,
     ).then((result) => Map<String, Object?>.from(result! as Map));
+  }
+
+  /// Copies an embedded original only when explicitly requested. The address
+  /// belongs to the document revision in which the picture was selected.
+  Future<NativeOriginalPicture> exportPictureOriginal(
+    Map<String, Object?> address,
+    NativeDocumentInfo checkpoint,
+  ) {
+    if (transport.capabilities['exportPictureOriginal'] != true) {
+      throw const NativeCallException('unsupported', '그림 원본을 내보낼 수 없습니다.');
+    }
+    const keys = ['section', 'paragraph', 'control'];
+    if (address.length != keys.length) {
+      throw const FormatException('본문 그림 위치가 올바르지 않습니다.');
+    }
+    final location = <String, int>{};
+    for (final key in keys) {
+      final index = address[key];
+      if (index is! int || index < 0 || index > 0xffffffff) {
+        throw const FormatException('그림 위치가 올바르지 않습니다.');
+      }
+      location[key] = index;
+    }
+    _checkReplacement(checkpoint);
+    return _enqueue(
+      _Operation(() {
+        _checkReplacement(checkpoint);
+        return {
+          'op': 'exportPictureOriginal',
+          'target': checkpoint.target,
+          'address': location,
+          'maxOutputBytes': maxReferenceBytes,
+        };
+      }, originalPicture: checkpoint),
+    ).then((value) => value! as NativeOriginalPicture);
+  }
+
+  /// Renders live print bytes for exactly the requested document checkpoint.
+  Future<Uint8List> exportPdf({
+    required int firstPage,
+    required int pageCount,
+  }) {
+    final caps = transport.capabilities;
+    final maxPages = caps['maxLivePdfPages'];
+    final nativeBytes = caps['maxLivePdfBytes'];
+    final snapshot = _requireInfo();
+    if (caps['livePdfExport'] != true ||
+        maxPages is! int ||
+        nativeBytes is! int ||
+        nativeBytes < 1 ||
+        pageCount < 1 ||
+        pageCount > maxPages ||
+        firstPage < 0 ||
+        firstPage + pageCount > snapshot.pageCount) {
+      throw const NativeCallException(
+        'pdfUnavailable',
+        '지원하지 않는 PDF 출력 범위입니다.',
+      );
+    }
+    final limit = math.min(nativeBytes, maxReferenceBytes);
+    return _enqueue(
+      _Operation(() {
+        _checkReplacement(snapshot);
+        return {
+          'op': 'exportPdf',
+          'target': snapshot.target,
+          'fontGeneration': snapshot.fontGeneration,
+          'firstPage': firstPage,
+          'pageCount': pageCount,
+          'maxOutputBytes': limit,
+          if (caps['taggedPdf'] == true) 'tagged': true,
+        };
+      }, pdf: (snapshot, firstPage, pageCount, limit)),
+    ).then((value) => value! as Uint8List);
+  }
+
+  /// Exports an independent file from the specified live revision.
+  Future<Uint8List> exportMarkup(
+    NativeMarkupFormat format, {
+    NativeDocumentInfo? expected,
+  }) {
+    final caps = transport.capabilities;
+    if (!format.isSupported(caps)) {
+      throw const NativeCallException('unsupported', '지원하지 않는 문서 내보내기 형식입니다.');
+    }
+    final source = expected ?? _requireInfo();
+    final limit = math.min(
+      caps['maxDocumentMarkupBytes'] as int,
+      maxReferenceBytes,
+    );
+    _checkReplacement(source);
+    return _enqueue(
+      _Operation(() {
+        _checkReplacement(source);
+        return {
+          'op': 'exportDocumentMarkup',
+          'target': source.target,
+          'format': format.name,
+          'maxOutputBytes': limit,
+        };
+      }, documentMarkup: (source, format, limit)),
+    ).then((value) => value! as Uint8List);
   }
 
   /// Capture owned immutable render input on the legacy owner dispatcher.
@@ -1240,6 +1451,81 @@ class NativeDocument {
         ));
       } catch (error, stack) {
         if (!copying && buffer is int) await transport.releaseBuffer(buffer);
+        _finish(operation, null, error, stack);
+      }
+      return;
+    }
+    final fragment = operation.fragment;
+    if (fragment != null) {
+      final target = result['target'];
+      final length = result['byteLength'];
+      final payload = result['payload'];
+      var copying = false;
+      try {
+        if (result['kind'] != 'clipboardFragment' ||
+            target is! Map ||
+            target['documentId'] != fragment.documentId ||
+            target['revision'] != fragment.revision ||
+            buffer is! int ||
+            buffer < 1 ||
+            length is! int ||
+            length < 1 ||
+            length > maxReferenceBytes ||
+            payload is! Map) {
+          throw const FormatException('복사한 조각의 응답이 올바르지 않습니다.');
+        }
+        copying = true;
+        final bytes = await transport.copyAndReleaseBuffer(buffer, length);
+        if (_disposed) throw const NativeDisposedException();
+        if (bytes.length != length) {
+          throw const FormatException('복사한 조각을 완전히 읽을 수 없습니다.');
+        }
+        _finish(operation, (
+          bytes: bytes.asUnmodifiableView(),
+          payload: Map<String, Object?>.unmodifiable(payload),
+        ));
+      } catch (error, stack) {
+        if (!copying && buffer is int) await transport.releaseBuffer(buffer);
+        _finish(operation, null, error, stack);
+      }
+      return;
+    }
+    final markup = operation.documentMarkup;
+    if (markup != null) {
+      final (source, format, limit) = markup;
+      final target = result['target'];
+      final length = result['byteLength'];
+      var copying = false;
+      try {
+        if (result['kind'] != 'documentMarkup' ||
+            target is! Map ||
+            target['documentId'] != source.documentId ||
+            target['revision'] != source.revision ||
+            result['format'] != format.name ||
+            buffer is! int ||
+            buffer < 1 ||
+            length is! int ||
+            length < 1 ||
+            length > limit) {
+          throw const FormatException('내보내기 응답의 문서 또는 형식이 다릅니다.');
+        }
+        copying = true;
+        final bytes = await transport.copyAndReleaseBuffer(buffer, length);
+        if (_disposed) throw const NativeDisposedException();
+        if (bytes.length != length ||
+            format == NativeMarkupFormat.docx &&
+                (length < 4 ||
+                    bytes[0] != 0x50 ||
+                    bytes[1] != 0x4b ||
+                    bytes[2] != 3 ||
+                    bytes[3] != 4)) {
+          throw const FormatException('내보낸 문서를 완전히 읽을 수 없습니다.');
+        }
+        _finish(operation, bytes.asUnmodifiableView());
+      } catch (error, stack) {
+        if (!copying && buffer is int && buffer > 0) {
+          await transport.releaseBuffer(buffer);
+        }
         _finish(operation, null, error, stack);
       }
       return;

@@ -783,7 +783,7 @@ class NativeEditorController extends ChangeNotifier {
   );
 
   Future<Map?> _hitText(int page, double x, double y, {bool extend = false}) async {
-    final within = extend ? document.info?.selection?['anchor'] : null;
+    final within = extend ? (document.info?.selection?['anchor']) : null;
     try {
       final hit = await document.request('hitTest', {
         'page': page,

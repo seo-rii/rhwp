@@ -52,6 +52,7 @@ struct AccessibleParagraph: Decodable {
             let (offset, overflow) = start.scalarOffset.addingReportingOverflow(delta)
             guard !overflow else { return nil }
             pos.scalarOffset = offset
+            if delta != 0 { pos.inlineAffinity = nil }
             return pos
         }
         guard let anchor = position(range.location), let focus = position(NSMaxRange(range)) else { return nil }

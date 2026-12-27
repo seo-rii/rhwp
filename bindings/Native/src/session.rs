@@ -1377,6 +1377,8 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["shapeTextEditing"] = true.into();
         capabilities["exportPictureOriginal"] = true.into();
         capabilities["tableCellSelection"] = true.into();
+        capabilities["tableCellGridRange"] = true.into();
+        capabilities["tableCellSelectionSummary"] = true.into();
         capabilities["nonContiguousTableCells"] = true.into();
         capabilities["textShapeFormatting"] = true.into();
         capabilities["characterReliefFormatting"] = true.into();

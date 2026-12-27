@@ -1578,6 +1578,7 @@ fn issue_536_native_editor_text_undo_restores_every_page_of_a_multi_section_docu
         paragraph,
         scalar_offset: 1,
         cell_path: Vec::new(),
+        inline_affinity: 0,
     };
     let mut editor = NativeEditor::new(
         session,
