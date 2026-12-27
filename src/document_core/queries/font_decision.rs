@@ -633,6 +633,26 @@ fn transform_steps(
 }
 
 impl DocumentCore {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn pdf_layout_trace(
+        &self,
+        page: u32,
+        profile: crate::paint::RenderProfile,
+    ) -> Result<serde_json::Value, HwpError> {
+        let raw = self.with_profile_page_tree(page, profile, |tree| {
+            self.get_font_decision_trace_from_tree(
+                page,
+                TraceLimits {
+                    max_characters: MAX_CHARACTERS,
+                },
+                None,
+                "pdfCompatibilityObservation",
+                tree,
+            )
+        })?;
+        serde_json::from_str(&raw).map_err(|e| HwpError::RenderError(e.to_string()))
+    }
+
     pub fn get_font_decision_trace_native(
         &self,
         page_num: u32,
@@ -1036,17 +1056,8 @@ impl DocumentCore {
                     }
                 }
                 if let Some(metric) = width.metric {
-                    if metric.requested_name != metric.alias_resolved_name {
-                        provenance.push(metric_alias_provenance(
-                            metric.requested_name,
-                            metric.alias_resolved_name,
-                            metric.alias_rule_id.ok_or_else(|| {
-                                HwpError::RenderError(format!(
-                                    "font trace provenance: generated metric ruleId missing for {}",
-                                    metric.requested_name
-                                ))
-                            })?,
-                        )?);
+                    if let Some((source, target, rule_id)) = metric.projected_alias() {
+                        provenance.push(metric_alias_provenance(source, target, rule_id)?);
                     }
                     provenance.push(metric_entry_provenance(
                         &metric,

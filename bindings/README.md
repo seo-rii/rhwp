@@ -5,6 +5,7 @@ This directory separates the shared native ABI from language-specific bindings.
 - `Native/`: Rust `cdylib` crate that exposes the C ABI used by bindings.
 - `csharp/`: C# P/Invoke wrapper over the shared native library.
 - `swift/`: Swift Package wrapper over the shared native library.
+- [Flutter](Flutter/GETTING_STARTED.md) — Create a table, edit two cells and reopen HWP/HWPX with the Native worker.
 
 New language bindings are downstream by default. Adding one here requires explicit maintainer
 adoption, a stable compatibility contract, and a tested long-term release path.
@@ -239,9 +240,15 @@ core/renderer를 스레드 사이로 이동하지 않는다. 요청과 읽지 �
 기존 render를 무효화하지 않고 Rust 호출자에게 command 소유권을 돌려준다.
 
 호스트 JSON 요청은 workerCreate{config}, workerSubmit{worker,command},
-workerOpen{worker,replace,password}, workerPoll{worker}, workerCancel{worker,requestId},
+workerOpen{worker,replace,password,pdfLayout}, workerPoll{worker}, workerCancel{worker,requestId},
 workerClose{worker}, workerStatus{worker}, workerRelease{worker}다. workerOpen만 별도 binary data
 span으로 문서 바이트를 받는다. worker handle은 생성한 OS 스레드의 소유다.
+workerOpen의 `pdfLayout`은 선택 항목이며 capability `pdfImportLayouts`가 나열한
+`"fidelity"`(위치를 지킨 본문 글상자) 또는 `"editable"`(인식한 본문을 문단으로)을 받는다. 생략하면
+이전처럼 형식을 자동 판별한다. 지정하면 입력이 PDF인지 확인하고(`%PDF-` 서명, 아니면
+invalidArgument) `PdfImportOptions.layout`에 넣어 `DocumentCore::from_pdf_bytes`로 연다. 입력
+한도와 replace의 문서 ID·revision 검사는 그대로이며 가져오기에 성공한 뒤에만 현재 문서를 바꾼다.
+PDF import가 빠진 빌드는 `pdfImportLayouts`가 빈 배열이고 요청은 unsupported다.
 command는 `{op:"new",replace:null}`, `{op:"info"}`, target을 받는 renderRegion/pageSize/caretRect/
 hitTest/selectionRects/beginEdit/setSelection/replace/IME/undo/redo/prepareSave와 documentId/token을
 받는 acknowledgeSave/cancelSave다. target은 `{documentId,revision}`으로 재열기의 revision0을
@@ -286,6 +293,14 @@ vertical 입력에 전달하고 다른 명령 뒤에는 초기화한다.
 해당 셀에서 조건을 만족하는 첫 문단의 시작에 커서를 둔다.
 표 경계에서는 현재 선택을 반환한다. 이동 결과는 기존 문서 revision과 함께 반환한다.
 
+`textUnitSelection`을 지원하면 `{command:"selectTextUnit",unit:"word",position:TextPosition}`으로
+본문 또는 표 셀의 한 문단 안에서 단어를 선택할 수 있다. 중첩 표는 위치가 가리키는 가장 안쪽
+문단을 사용한다. `unit:"sentence"`는 문장 부호를 포함하고 양끝 공백을 제외한 문장을 선택한다.
+단어 선택은 유니코드 경계에 따라 문장 부호와 기호도 각각의 단위로 선택한다. 공백 시작점은
+바로 앞 단위를 선택하고 공백 내부에서는 캐럿을 유지한다. 문단 끝은 마지막 단위에 속한다.
+문장 사이의 공백은 바로 앞 문장에 속한다. 결과는 앞에서 뒤로 향하는 선택이며 문서 revision,
+저장 상태, 실행 취소와 다시 실행 기록을 그대로 유지한다.
+
 `imeContext`는 조합 중에도 읽을 수 있는 최대4096 scalar 주변 문맥과 scalar cursor/anchor,
 선택 텍스트 및 truncation 정보를 반환한다. worker는 target, 동기 세션은 expectedRevision을
 받는다. OS API가 UTF-16을 쓰면 adapter에서 변환하고 surrogate 중간으로 커서를 만들지 않는다.
@@ -296,14 +311,27 @@ vertical 입력에 전달하고 다른 명령 뒤에는 초기화한다.
 
 호스트 기능 목록의 `basicTextFormatting`으로 지원을 확인할 수 있다.
 `executeCommand`에서 `{command:"formatCharacters",bold:true,fontSize:1500}`은 선택한 글자의 서식을
-바꾼다. `bold`와 `fontSize`는 각각 생략할 수 있으며 하나 이상 필요하다. 크기는
-HWPUNIT 단위(1pt = 100 HWPUNIT, 범위 1–409600)다.
+바꾼다. 변경할 속성을 하나 이상 지정한다. 크기는 HWPUNIT 단위(1pt = 100 HWPUNIT, 범위
+1–409600)다. `characterDecorationFormatting` 기능이 있으면 불리언 속성 `italic`, `underline`,
+`strikethrough`도 지정할 수 있다. `selectionFormatting`은 각 속성이 선택 범위에서 동일하면
+`{kind:"uniform",value:...}`, 서로 다르면 `{kind:"mixed"}`를 반환한다.
+선택 범위가 캐럿 하나일 때는 같은 문단의 앞 글자 서식을 반환한다. 문단 처음에서는 첫 글자의
+서식을 사용하고, 빈 문단에서는 문단에 설정된 기본 글자 서식을 사용한다.
+`characterHighlightFormatting` 기능은 형광펜의 `shadeColor`를 `#RRGGBB` 값으로 적용한다.
+`#FFFFFF`로 지울 수 있으며, 해당 범위의 형광펜이 비어 있으면 조회값은 null이다.
 `{command:"setParagraphAlignment",alignment:"right"}`는 선택 또는 캐럿이 있는 문단을 정렬한다.
 정렬값은 `justify`, `left`, `right`, `center`, `distribute`, `split`이다.
 
 두 명령은 본문 또는 중첩 표의 단일 텍스트 문단을 대상으로 한다. 글자 서식은 비어 있지 않은
 선택이 필요하다. 보호된 셀과 편집할 수 없는 컨트롤이 있는 문단은 거부한다. 변경 시 선택을
 유지하면서 revision과 undo를 한 번 갱신하며, 현재 서식과 같은 값은 history를 유지한다.
+
+`paragraphStyles` 기능은 현재 편집 선택에 적용할 수 있는 문단 스타일을 조회하고 적용한다.
+worker 조회는 `target`, 동기 세션 조회는 `expectedRevision`을 받으며 둘 다 현재 `selection`이 필요하다.
+응답은 `currentStyleId`와 `styles: [{id, name}]`를 반환한다. `currentStyleId`는 현재 스타일을
+목록에서 찾을 수 없으면 null이다. `{command:"applyParagraphStyle",styleId:1}`은 본문 또는
+최상위 표 셀의 단일 문단에 스타일을 적용한다. 직접 지정한 글자 및 문단 모양과 선택은 유지하며,
+변경은 한 번의 undo로 되돌릴 수 있다. 현재 스타일을 다시 적용해도 revision은 바뀌지 않는다.
 
 ### Native clipboard (P61)
 
@@ -331,7 +359,11 @@ session의 `accessibility` 요청은 `request:{}`를 기본으로 본문·표 �
 
 요청은 최대 1000 nodes/UTF-8 text 1 MiB/깊이 32/방문 10000개로 제한합니다. `geometry:true`는 기존 core caret/selection query를 사용하며 최대 128 query/256 selection rect와 개별 문단 64 KiB 등 추가 상한을 적용합니다. `complete`, `truncated`, `limitations`를 확인해야 합니다. 노드 key는 revision+주소로 구성되며 revision 사이 identity를 보장하지 않습니다. worker는 완료를 읽을 때까지 snapshot에 8 MiB byte credit을 예약하며 이는 layout/Skia 전체 RSS 상한이 아닙니다.
 
-`native_scalar_to_utf16`/`native_utf16_to_scalar`는 OS adapter offset 변환을 지원하고 surrogate 내부 주소는 거절합니다. 이 API는 OS 접근성 등록이나 screen reader 지원의 증거가 아닙니다. header/footer·notes·shape text·읽기 순서 추론과 OS adapter 연결은 후속입니다.
+`native_scalar_to_utf16`/`native_utf16_to_scalar`는 OS adapter offset 변환을 지원하고 surrogate 내부 주소는 거절합니다. 이 API는 OS 접근성 등록이나 screen reader 지원의 증거가 아닙니다. header/footer·notes·shape text·읽기 순서 추론과 OS adapter 연결은 후속입니다. 글자가 없는 머리말·꼬리말·바탕쪽은 누락으로 보고하지 않습니다.
+
+`accessibilityPageTextRanges:true`인 호스트는 `request.page`에 그 쪽에 배치된 글만 반환합니다. 여러 쪽에 걸친 문단은 쪽마다 겹치지 않는 조각으로 나뉘며, 모든 쪽의 조각을 순서대로 이으면 원문이 됩니다. 노드의 `start`·`end`는 문단 전체를 기준으로 한 scalar 주소이고 `text`는 그 사이의 글입니다. `pageFragment`는 문단 전체 길이 `paragraphLength`, 앞뒤 쪽으로 이어지는지 나타내는 `continuedFromPreviousPage`·`continuesOnNextPage`, 이어지는 표에서 다시 그려진 제목 행인지 나타내는 `repeatedHeader`, 글 사이에 놓인 인라인 개체의 위치 `inlineOffsets`를 담습니다. 노드 순서는 표와 셀의 구조 순서입니다.
+
+한도에 걸려 노드가 남으면 `nextNodeOffset`이 반환됩니다. 같은 `page`와 `nodeOffset`으로 다시 요청하면 이어서 읽습니다. 한 조각이 텍스트 한도보다 길면 `textComplete:false`로 잘린 노드를 반환하므로 한도를 늘려 그 노드를 다시 읽어야 합니다. `nodeOffset`은 `page`와 함께만 쓸 수 있고 revision이 바뀌면 처음부터 다시 읽어야 합니다. `page`가 없는 문서·`range` 조회는 기존 문단 범위와 C ABI를 유지합니다. 글자가 없는 머리말·꼬리말·바탕쪽은 누락 경고에서 제외합니다.
 
 
 ### Native Qt 창 예제 (P63)
