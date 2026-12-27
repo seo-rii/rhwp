@@ -37,7 +37,7 @@ review_impl은 생략한다. 처리 순서는 리뷰·오늘할일 trailing → 
 | 계약 범위 | 공통 명령 경계가 raw WASM·별도 저장 API까지 보호한다고 주장하지 않는다. document-agent의 기존 recovered와 v1 검사를 구분한다. 호스트의 오류 소유권 검사·저장 차단·복구 UX 책임을 문서화했다. |
 
 [계약 문서](../../tech/studio_command_error_contract.md)와
-[구현·검증 보고](../../report/task_m100_8104_report.md)의 주장을 실제 검사 내용과 대조했다.
+[구현·검증 보고](../../report/archives/task_m100_8104_report.md)의 주장을 실제 검사 내용과 대조했다.
 RuntimeError는 실패 주입이며 실제 엔진 panic 발생 증거로 승격하지 않았다.
 
 ## 검증 입력과 결과
@@ -84,6 +84,6 @@ Rust 미변경에 따른 skipped job과 실행된 frontend package gate를 구�
 신규 오류가 아니었다. 변경 문서의 링크·메타데이터 검사 결과는 구현 보고에 기록했다.
 현재 base는 구현 검증 기준과 동일하여 리베이스 기능 보존 추가 검증은 비해당이다.
 
-호스트 앱 소비 구현·번들 반영·배포는 [alhangeul-macos #594](https://github.com/postmelee/alhangeul-macos/issues/594)의
+호스트 앱 소비 구현·번들 반영·배포는
 별도 범위다. 이번 승인과 merge를 해당 앱 배포 완료로 보고하지 않는다. issue close·외부 comment는
 이번 merge 명령에 포함하지 않으며, 실제 merge 결과는 작업 대화와 GitHub PR 상태로 확인한다.

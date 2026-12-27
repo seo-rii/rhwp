@@ -256,6 +256,7 @@ fn try_serialize_section_inner<S: crate::storage::Storage>(
             }
         }
     }
+    super::shadow_margin_metadata::finish_section(&records);
     super::record_writer::try_write_records(&records, storage)
 }
 
@@ -913,7 +914,7 @@ fn guide_residue_for<'a>(
     if f.is_dirty() {
         return None;
     }
-    let residue = f.guide_residue.as_ref()?;
+    let residue = f.guide_residue.as_deref()?;
     if residue.text.is_empty() {
         return None;
     }
@@ -1409,6 +1410,17 @@ fn try_serialize_para_text_with_slots<S: crate::storage::Storage>(
                 }
                 prev_end = offset + 1;
             }
+            // [#10343] 짝 없는 서로게이트는 원래 코드 단위로 되돌린다. `□` 로 저장하면
+            // 다시 열 때 전진 0 계약을 잃는다.
+            '\u{25A1}' => {
+                let unit = para
+                    .unpaired_surrogates
+                    .iter()
+                    .find_map(|&(position, unit)| (position == i).then_some(unit))
+                    .unwrap_or(0x25A1);
+                storage.push(&mut code_units, unit)?;
+                prev_end = offset + 1;
+            }
             c => {
                 let mut buf = [0u16; 2];
                 let encoded = c.encode_utf16(&mut buf);
@@ -1705,6 +1717,11 @@ fn field_end_marker(ctrl: &Control) -> FieldEndMarker {
                 trace_index: None,
             }
         }
+        Control::Field(field) if field.ctrl_id == tags::FIELD_UNKNOWN => FieldEndMarker {
+            ctrl_id: tags::revision_marker(&field.command).unwrap_or(field.ctrl_id),
+            memo_index: field.memo_index,
+            trace_index: None,
+        },
         Control::Field(field) => FieldEndMarker {
             ctrl_id: field.ctrl_id,
             memo_index: 0,
@@ -1733,6 +1750,11 @@ fn push_field_end_ctrl(code_units: &mut Vec<u16>, marker: FieldEndMarker) {
             0x0000,
             0x0004,
         ]);
+    } else if tags::is_revision_marker(marker.ctrl_id) {
+        // 교정부호 끝 표식은 시작 ID의 하위 세 바이트와 여섯 번째 단위의 순번을 쓴다.
+        let start = code_units.len();
+        push_extended_ctrl(code_units, 0x0004, marker.ctrl_id & 0x00ff_ffff);
+        code_units[start + 5] = marker.memo_index as u16;
     } else {
         push_extended_ctrl(code_units, 0x0004, marker.ctrl_id);
     }

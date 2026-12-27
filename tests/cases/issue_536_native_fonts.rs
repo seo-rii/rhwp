@@ -1,5 +1,7 @@
 //! Native host font supply contracts; these fixtures do not establish Hancom
 //! layout fidelity or coverage beyond the observed synthetic characters.
+//! #10262 관계형 회귀는 합성 TTC의 원본 복사 횟수를 검사한다. 시각 측정은 비해당이다.
+//! 주석 갱신 2026-12-13T12:31:32+09:00. 직전 파일 커밋 2026-12-04T15:03:33+09:00 (4996088b73a).
 #![cfg(not(target_arch = "wasm32"))]
 
 use rhwp::native_host::{NativeDocumentSession, NativeHostError};
@@ -31,6 +33,22 @@ mod native {
     const ITALIC: &[u8] = include_bytes!("../fixtures/fonts/RHWPHostFixture-Italic.ttf");
     const COLLECTION: &[u8] = include_bytes!("../fixtures/fonts/RHWPHostFixture.ttc");
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn workers_share_the_default_system_family_snapshot() {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let _first = SkiaLayerRenderer::new();
+                    let _second = SkiaLayerRenderer::new();
+                    rhwp::diagnostics::perf_counters::thread_skia_family_enumerations()
+                })
+            })
+            .collect();
+        // A parallel case may already have initialized the process-wide list.
+        let calls: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(calls <= 1, "enumerated system families {calls} times");
+    }
 
     struct Directory(PathBuf);
 
@@ -80,6 +98,88 @@ mod native {
         }
         core.set_document(document);
         core
+    }
+
+    #[test]
+    fn adjacent_text_runs_match_the_face_rendered_in_isolation() {
+        use rhwp::{
+            paint::{LayerNode, PageLayerTree, PaintOp},
+            renderer::{
+                render_tree::{BoundingBox, TextRunNode},
+                TextStyle,
+            },
+        };
+
+        let renderer = SkiaLayerRenderer::new()
+            .try_with_font_data(&[
+                REGULAR.to_vec(),
+                ITALIC.to_vec(),
+                include_bytes!("../fixtures/fonts/RHWPExactKerningSmoke.ttf").to_vec(),
+            ])
+            .unwrap();
+        let render = |styles: &[(&str, bool)]| {
+            let ops = styles
+                .iter()
+                .enumerate()
+                .map(|(i, &(family, italic))| {
+                    PaintOp::text_run(
+                        BoundingBox::new(32.0 * i as f64 + 4.0, 4.0, 24.0, 24.0),
+                        TextRunNode {
+                            text: "A".into(),
+                            style: TextStyle {
+                                font_family: family.into(),
+                                italic,
+                                font_size: 20.0,
+                                ..Default::default()
+                            },
+                            char_shape_id: None,
+                            para_shape_id: None,
+                            section_index: None,
+                            para_index: None,
+                            char_start: None,
+                            cell_context: None,
+                            is_para_end: false,
+                            is_line_break_end: false,
+                            rotation: 0.0,
+                            is_vertical: false,
+                            char_overlap: None,
+                            border_fill_id: 0,
+                            baseline: 20.0,
+                            field_marker: Default::default(),
+                            layout_positions: None,
+                            display_text: None,
+                        },
+                    )
+                })
+                .collect();
+            let width = 32.0 * styles.len() as f64;
+            let bounds = BoundingBox::new(0.0, 0.0, width, 32.0);
+            let tree = PageLayerTree::new(width, 32.0, LayerNode::leaf(bounds, None, ops));
+            renderer
+                .render_pixels_with_options(&tree, Default::default())
+                .unwrap()
+                .bytes
+        };
+        let faces = [
+            ("RHWP Host Fixture", false),
+            ("RHWP Host Fixture", true),
+            ("RHWP Kerning Boundary", false),
+        ];
+        let isolated = faces.map(|face| render(&[face]));
+        assert_ne!(
+            isolated[0], isolated[1],
+            "regular and italic fixture outlines"
+        );
+        assert_ne!(isolated[0], isolated[2], "different fixture families");
+
+        let order = [0, 0, 1, 2, 0];
+        let actual = render(&order.map(|index| faces[index]));
+        assert_eq!(actual.len(), order.len() * 32 * 32 * 4);
+        for (row, actual_row) in actual.chunks_exact(32 * 4 * order.len()).enumerate() {
+            for (cell, index) in actual_row.chunks_exact(32 * 4).zip(order) {
+                assert_eq!(cell, &isolated[index][row * 32 * 4..(row + 1) * 32 * 4]);
+            }
+        }
     }
 
     #[test]
@@ -229,13 +329,17 @@ mod native {
 
     #[test]
     fn all_collection_faces_must_load_and_broken_later_face_rejects_whole_replacement() {
+        use rhwp::diagnostics::perf_counters::thread_skia_font_source_copies;
+
         let directory = Directory::new();
         let collection = directory.file("faces.ttc", COLLECTION);
         let mut session = NativeDocumentSession::new_blank().unwrap();
+        let before = thread_skia_font_source_copies();
         session
             .set_font_sources(std::slice::from_ref(&collection), None)
             .unwrap();
         assert_eq!(session.font_state().sources[0].face_count, 3);
+        assert_eq!(thread_skia_font_source_copies() - before, 1);
         let state = session.font_state().clone();
         let mut broken = COLLECTION.to_vec();
         broken[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
