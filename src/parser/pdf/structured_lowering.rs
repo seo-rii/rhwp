@@ -37,6 +37,18 @@ struct SourceStyles {
 
 type GlyphWidthKey = (u32, usize, char, Option<(u8, i8)>);
 
+fn has_type3_empty_character(page: &ExtractedPage, span: usize) -> bool {
+    page.span_fonts[span].as_ref().is_some_and(|font| {
+        page.spans[span]
+            .text
+            .chars()
+            // Whitespace already has no outline and the structured path fits
+            // its observed advance. Only empty non-whitespace glyphs need a
+            // separate invisible paint shape to suppress fallback ink.
+            .any(|ch| !ch.is_whitespace() && font.type3_empty_unicode.binary_search(&ch).is_ok())
+    })
+}
+
 type StyleCheckpoint = (usize, usize, usize, usize);
 fn checkpoint(doc: &Document, typography: &std::cell::RefCell<Vec<Value>>) -> StyleCheckpoint {
     (
@@ -1545,6 +1557,17 @@ impl TableBuilder<'_> {
             .any(|&i| super::text_clip::has_nonrectangular(page.span_clips[i].as_deref()))
         {
             return Err("source text clip requires positional editable owner".into());
+        }
+        if page
+            .recognition
+            .cells
+            .iter()
+            .filter(|((table, _), _)| *table == candidate)
+            .flat_map(|(_, region)| &region.paragraphs)
+            .flat_map(|p| &p.span_indices)
+            .any(|&i| has_type3_empty_character(page, i))
+        {
+            return Err("mixed Type3 paint requires per-character positional owner".into());
         }
         let fixed_lines = true;
         let mut stroke_styles = BTreeSet::new();

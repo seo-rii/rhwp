@@ -118,7 +118,7 @@ internal sealed partial class NativeWorkerDispatcher
         ApplyEdit(expected, new { op = "undo", target = expected }, cancellation, checkBlankAfterUndo: true);
 
     public Task<EditResult> RedoAsync(DocumentTarget expected, CancellationToken cancellation) =>
-        ApplyEdit(expected, new { op = "redo", target = expected }, cancellation);
+        ApplyEdit(expected, new { op = "redo", target = expected }, cancellation, HistoryAction.Redo);
 
     public Task<ImeEditContext> ReadImeEditContextAsync(DocumentTarget expected, CancellationToken cancellation) =>
         Dispatch(token => Read<ImeEditContext>(Submit(EnsureWorker(),
@@ -168,7 +168,8 @@ internal sealed partial class NativeWorkerDispatcher
             return edited;
         }, cancellation);
 
-    private EditResult AdoptEditOutcome(DocumentTarget expected, JsonElement reply)
+    private EditResult AdoptEditOutcome(DocumentTarget expected, JsonElement reply,
+        HistoryAction action = HistoryAction.Edit)
     {
         EditOutcome outcome = Read<EditOutcome>(reply.GetProperty("outcome"));
         if (outcome.Revision < expected.Revision)
@@ -179,10 +180,7 @@ internal sealed partial class NativeWorkerDispatcher
         // advances the dispatcher target even when a caller canceled its wait.
         target = current;
         if (outcome.HistoryChanged)
-        {
-            committedRevision = outcome.Revision;
-            dirty = true;
-        }
+            AdvanceSaveHistory(action);
 
         return new EditResult(current, outcome);
     }

@@ -1,7 +1,7 @@
 //! 일반/TAC 표 하나의 포맷·배치 선택과 후행 표 지연 등록 조정.
 //! 배치 알고리즘은 기존 엔진 경로를 호출하며 각주 수집·반복 중단은 부모가 소유한다.
 use super::super::paragraph::metrics::FormattedParagraph;
-use super::super::{preceding_stored_vpos, FormattedTable, TypesetEngine, TypesetState};
+use super::super::{preceding_stored_line, FormattedTable, TypesetEngine, TypesetState};
 use crate::model::{
     control::Control,
     paragraph::{ColumnBreakType, Paragraph},
@@ -262,6 +262,7 @@ pub(in crate::renderer::typeset) fn place(
         measured_tables,
         styles,
         composed,
+        para_idx.checked_sub(1).and_then(|i| paragraphs_all.get(i)),
         next_para,
         is_column_top,
     );
@@ -347,7 +348,7 @@ pub(in crate::renderer::typeset) fn place(
             styles,
             composed,
             next_para,
-            preceding_stored_vpos(paragraphs_all, para_idx),
+            preceding_stored_line(paragraphs_all, para_idx),
         );
     } else if !crate::renderer::float_placement::is_textless_coanchored_float_host(para)
         // [#7687] 양수 오프셋 표를 품은 글자 없는 다중 자리차지 host 는 lane 적층이 아니라
@@ -389,16 +390,31 @@ pub(in crate::renderer::typeset) fn place(
             is_last_placed,
             paragraphs_all,
             composed_all,
+            true,
         );
+        if engine.table_call_suspended() {
+            return false;
+        }
         let deferred_query =
             super::deferred::CoanchoredTableQuery::new(para, fmt, engine.tac_flow_query());
+        // 보류는 이어진 조각 뒤 남은 자리를 뒤 흐름이 먼저 채우게 하는 것이다(#1686
+        // pr-1674 3쪽: 조각이 쪽 중간에서 끝나고 뒤 문단·표가 그 자리를 채운다). 이어진
+        // 조각이 단을 다 채워 host 저장 줄 하나 들어갈 자리도 없으면 채울 자리가 없다 —
+        // 다음 쪽은 남은 공동 앵커 표부터 배열 순서로 시작한다(성북구 자원순환집행계획
+        // pi261: 5×3 표가 21쪽을 채우고 1×1·5×2 표가 22쪽 맨 위, host 줄은 23쪽).
+        let host_line_px = para.line_segs.first().map_or(0.0, |seg| {
+            crate::renderer::hwpunit_to_px(seg.line_height, engine.dpi)
+        });
+        let continuation_page_has_room = st.remaining_flow_height() >= host_line_px;
         let (page_count, current_items) = st.coanchored_table_page();
-        if deferred_query.should_defer_remaining_coanchored_rowbreak_tables(
-            table,
-            page_count,
-            current_items,
-            pages_before_block_table,
-        ) {
+        if continuation_page_has_room
+            && deferred_query.should_defer_remaining_coanchored_rowbreak_tables(
+                table,
+                page_count,
+                current_items,
+                pages_before_block_table,
+            )
+        {
             let deferred = deferred_query.remaining_controls(
                 para_idx,
                 ctrl_order,
@@ -420,6 +436,7 @@ pub(in crate::renderer::typeset) fn place(
                             measured_tables,
                             styles,
                             composed,
+                            para_idx.checked_sub(1).and_then(|i| paragraphs_all.get(i)),
                             next_para,
                             st.flow_table_column_top(),
                         );
@@ -438,7 +455,12 @@ pub(in crate::renderer::typeset) fn place(
                     }
                 }
                 let page = st.stored_tac_page(paragraphs_all);
-                if page.profile.hwp5_stored_pagination_layout() && !page.profile.session_edited() {
+                // HWP 5와 HWPX 모두 다음 저장 줄이 확인한 앵커 줄은 이 단에 남는다.
+                // 뒤로 미룬 형제 표와 함께 옮기거나 배치에서 다시 더하지 않는다.
+                if (page.profile.hwp5_stored_pagination_layout()
+                    || page.profile.hwpx_stored_layout())
+                    && !page.profile.session_edited()
+                {
                     if let Some(advance) = next_para.and_then(|next| {
                         let before = styles
                             .para_styles

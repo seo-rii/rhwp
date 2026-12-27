@@ -30,6 +30,7 @@ mod matrix_geometry;
 mod matrix_row_frame;
 mod paren_geometry;
 mod plain_matrix_geometry;
+mod relation_geometry;
 mod script_geometry;
 mod source_font_advance;
 mod source_font_symbol;
@@ -46,8 +47,8 @@ mod variable_style;
 pub(crate) use variable_style::is_styled_variable;
 
 pub use super::box_types::{FontGlyphPaint, LayoutBox, LayoutKind};
-pub(super) fn supports_implicit_legacy(node: &EqNode) -> bool {
-    implicit_legacy::supports(node)
+pub(super) fn supports_implicit_legacy(node: &EqNode, allow_newline: bool) -> bool {
+    implicit_legacy::supports(node, allow_newline)
 }
 
 /// 수식 레이아웃 계산기
@@ -70,8 +71,10 @@ pub struct EqLayout {
     source_variable_glyphs: bool,
     /// 다른 수식 구조에 속하지 않는 정렬 묶음의 자체 leading.
     standalone_eqalign: bool,
+    align_equation_rows_independently: bool,
     legacy_hft_metrics: bool,
     implicit_legacy_font: bool,
+    legacy_ole: bool,
 }
 
 /// 비율 상수
@@ -158,8 +161,10 @@ impl EqLayout {
             variable_bold: false,
             source_variable_glyphs: true,
             standalone_eqalign: false,
+            align_equation_rows_independently: false,
             legacy_hft_metrics: false,
             implicit_legacy_font: false,
+            legacy_ole: false,
         }
     }
 
@@ -194,8 +199,25 @@ impl EqLayout {
             variable_bold: false,
             source_variable_glyphs: true,
             standalone_eqalign: false,
+            align_equation_rows_independently: equation.align_equation_rows_independently,
             legacy_hft_metrics: super::uses_legacy_hft_metrics(equation),
             implicit_legacy_font: equation.uses_implicit_legacy_font(),
+            legacy_ole: false,
+        }
+    }
+
+    /// HwpEq5x Contents의 논리 격자는 물리 OLE extent와 독립적이다.
+    /// 한컴 Print는 16px 본체를 먼저 조판한 후 외곽 상자에 X/Y를 각각 투영한다.
+    pub(crate) fn for_legacy_ole() -> Self {
+        let equation = crate::model::control::Equation {
+            font_size: 1200,
+            version_info: "Equation Version 60".to_owned(),
+            font_name: "HYhwpEQ".to_owned(),
+            ..Default::default()
+        };
+        Self {
+            legacy_ole: true,
+            ..Self::for_equation(&equation, 96.0)
         }
     }
 
@@ -227,7 +249,7 @@ impl EqLayout {
 
     /// AST를 레이아웃 박스로 변환
     pub fn layout(&self, node: &EqNode) -> LayoutBox {
-        let implicit = self.implicit_legacy_font && implicit_legacy::supports(node);
+        let implicit = self.implicit_legacy_font && implicit_legacy::supports(node, true);
         let root = Self {
             implicit_legacy_font: implicit,
             legacy_math_face: self.legacy_math_face && (!self.implicit_legacy_font || implicit),
@@ -237,7 +259,13 @@ impl EqLayout {
             standalone_eqalign: matrix_geometry::is_standalone_eqalign(node),
             ..*self
         };
-        let result = root.layout_node(node, self.font_size);
+        let mut result = root.layout_node(node, self.font_size);
+        if self.legacy_ole {
+            // 옛 편집기의 우측·하단 1px 프레임 여유도 extent의 일부다.
+            result.width += 1.0;
+            result.height += 1.0;
+            return result;
+        }
         if implicit {
             return legacy::root(
                 implicit_legacy::line_frame(result, self.font_size),
@@ -552,12 +580,18 @@ impl EqLayout {
         });
         let display_text =
             variable_style::display_text(text, self.variable_italic, self.variable_bold);
-        let w = if has_cjk && self.hancom_cjk_advance {
+        let source_symbol =
+            self.hancom_cjk_advance && text.chars().any(|ch| source_symbol_advance(ch).is_some());
+        let w = if (has_cjk || source_symbol) && self.hancom_cjk_advance {
             let advance = (fs * 48.0 / self.dpi).round().max(1.0) * self.dpi / 48.0;
             text.chars()
                 .map(|ch| {
                     if super::text_has_cjk(&ch.to_string()) {
                         advance
+                    } else if let Some((units, upm)) = source_symbol_advance(ch) {
+                        // 한글과 같은 논리 글자 크기 격자에서 face 전진을 반올림한다.
+                        let logical_size = advance * 96.0 / self.dpi;
+                        (logical_size * f64::from(units) / f64::from(upm)).round() * self.dpi / 96.0
                     } else {
                         estimate_text_width(&ch.to_string(), fs, false)
                     }
@@ -581,6 +615,9 @@ impl EqLayout {
     }
 
     fn layout_number(&self, text: &str, fs: f64) -> LayoutBox {
+        if let Some(layout) = self.layout_decimal(text, fs) {
+            return layout;
+        }
         if let Some(layout) =
             self.layout_hancom_glyphs(text, super::hancom_glyphs::Role::Number, fs, 0.0)
         {
@@ -681,6 +718,11 @@ impl EqLayout {
     }
 
     fn layout_math_symbol(&self, text: &str, fs: f64) -> LayoutBox {
+        if self.legacy_ole && text == "|" {
+            // 옛 OLE 수식의 vert는 선 자체의 잉크 폭이 아닌 한 em 슬롯을
+            // 소비한다. 선을 그 슬롯 가운데에 두고 뒤 분수의 전진을 유지한다.
+            return self.centered_symbol(text, fs, fs);
+        }
         if (self.hancom_math_face || self.hancom_eqn)
             && !self.legacy_math_face
             && !self.legacy_hft_metrics
@@ -854,6 +896,11 @@ impl EqLayout {
         under: &Option<Box<EqNode>>,
         fs: f64,
     ) -> LayoutBox {
+        if let Some(relation) =
+            self.layout_hyhwpeq_arrow_relation(arrow, over, under.as_deref(), fs)
+        {
+            return relation;
+        }
         let small_fs = fs * 0.7;
         let gap = fs * 0.1;
 
@@ -917,12 +964,21 @@ impl EqLayout {
                 fs * 0.5
             }
             SpaceKind::Normal => fs * 0.33,
-            SpaceKind::Thin if self.hancom_math_face || self.implicit_legacy_font => {
+            SpaceKind::Thin
+                if self.hancom_math_face || self.hancom_eqn || self.implicit_legacy_font =>
+            {
                 // 한컴의 명시적 Thin은 BaseUnit/8을 정수 HWPUNIT로 게시한다.
                 let size = super::font_frame_metrics::base_unit_at_dpi(fs, self.dpi);
                 super::super::hwpunit_to_px((size / 8) as i32, self.dpi)
             }
             SpaceKind::Thin => fs * 0.17,
+            SpaceKind::AlignmentSeparator => {
+                if self.align_equation_rows_independently {
+                    0.0
+                } else {
+                    fs * 0.2
+                }
+            }
             SpaceKind::Tab => fs * 1.0,
         };
         LayoutBox {
@@ -1046,6 +1102,20 @@ pub(crate) fn estimate_text_width(text: &str, font_size: f64, italic: bool) -> f
         w *= 1.05;
     }
     w
+}
+
+/// HYhwpEQ 수식에서 수학 PUA가 아닌 기호의 face 전진(단위, UPM).
+/// 한컴 2024 Print(mode4 최종보고서 311·313·314쪽)에 포함된 글꼴 W 배열에서 읽었다.
+/// `§`는 HYhwpEQ 자신의 글리프(W 500/1000 = 512/1024)이고, 수식 face의 cmap에 없는
+/// `‧`(W 173)·원문자(W 1000)는 한글 대체 face 한양신명조로 그린다. 저장 수식 폭
+/// (`제4절,1‧라` 2667HU, `민법#§680` 1200HU)이 같은 논리 격자 반올림과 일치한다.
+fn source_symbol_advance(ch: char) -> Option<(u16, u16)> {
+    match ch {
+        '§' => Some((512, 1024)),
+        '‧' => Some((173, 1000)),
+        '\u{2460}'..='\u{2473}' => Some((1000, 1000)),
+        _ => None,
+    }
 }
 
 /// 비-ASCII 문자의 폭 비율 추정 (font_size 대비)

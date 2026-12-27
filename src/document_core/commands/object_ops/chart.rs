@@ -5,6 +5,9 @@
 //! 봉투(`{"ok":false,"invalid":[…]}`)로 돌려준다. 검증기를 코어와 CLI 두 곳으로 가르지
 //! 않기 위해서다 — CLI 는 이 봉투를 그대로 실어 나른다.
 
+mod conversion;
+
+use conversion::Kind;
 use serde::Deserialize;
 
 use crate::document_core::queries::chart_extract::{
@@ -95,6 +98,17 @@ struct ChartRepresentations {
 }
 
 impl ChartRepresentations {
+    // 두 막대 방향은 PlotKind::Bar를 공유하므로 B3에 필요한 조건을 별도로 확인한다.
+    fn convertible_type(&self) -> Option<Kind> {
+        let kind = conversion::kind(&self.nested.as_ref()?.0)?;
+        if let Some((xml, _)) = &self.zip {
+            if conversion::kind(xml)? != kind {
+                return None;
+            }
+        }
+        Some(kind)
+    }
+
     fn primary(&self) -> Option<(&ChartData, ChartSource)> {
         self.zip
             .as_ref()
@@ -277,6 +291,9 @@ fn chart_data_json(chart: &ChartRef, data: &ChartData, source: ChartSource) -> s
 /// 개수·이름·라벨이 다르면 거부한다. 의도 없이 개수가 어긋난 입력은 여전히 사고다.
 #[derive(Debug, Deserialize)]
 struct ChartEdits {
+    /// [#10687] 명시한 경우에만 도표 종류를 바꾼다. B1·B2의 기존 입력은 유지한다.
+    #[serde(default, rename = "targetType")]
+    target_type: Option<Kind>,
     /// 카테고리 라벨(분산형이면 X). `structure: false` 면 대조만 하고 분산형에서만 기록한다.
     /// `structure: true` 면 목표 라벨이다 — 행 수가 바뀌면 필수.
     #[serde(default)]
@@ -371,7 +388,7 @@ fn validate_values(data: &ChartData, edits: &ChartEdits) -> Vec<serde_json::Valu
                     "reason": "notANumber", "series": i, "point": p, "value": text,
                     "message": format!("계열 {} 점 {} 의 값 `{}` 이 수치가 아닙니다.", i, p, text),
                 }));
-            } else if text != &point.text && point.span.is_none() {
+            } else if text != &point.text && (point.span.is_none() && !point.is_missing()) {
                 out.push(serde_json::json!({
                     "reason": "valueNotPatchable", "series": i, "point": p,
                     "message": format!(
@@ -429,7 +446,7 @@ fn validate_labels(
                         "reason": "notANumber", "series": i, "point": p, "value": text,
                         "message": format!("분산형 X `{}` 이 수치가 아닙니다.", text),
                     }));
-                } else if text != &point.text && point.span.is_none() {
+                } else if text != &point.text && (point.span.is_none() && !point.is_missing()) {
                     out.push(serde_json::json!({
                         "reason": "valueNotPatchable", "series": i, "point": p,
                         "message": format!("계열 {} X {} 는 빈 값이라 치환 대상이 아닙니다.", i, p),
@@ -481,7 +498,9 @@ fn block_resizable(series: &ChartSeries, target: EditTarget) -> bool {
     shape
         .as_ref()
         .is_some_and(|s| s.insert_at.is_some() && s.pt_count.is_some())
-        && points.iter().all(|p| p.element_span.is_some())
+        && points
+            .iter()
+            .all(|p| p.element_span.is_some() || p.is_missing())
 }
 
 fn block_name(scatter: bool, target: EditTarget) -> &'static str {
@@ -656,7 +675,9 @@ fn validate_structure(data: &ChartData, edits: &ChartEdits) -> Vec<serde_json::V
                         // 기존 점 — 라벨을 가진 계열마다 구간이 있어야 한다.
                         for (i, s) in data.series.iter().take(k_new).enumerate() {
                             if let Some(point) = s.labels.get(p) {
-                                if point.text != *text && point.span.is_none() {
+                                if point.text != *text
+                                    && (point.span.is_none() && !point.is_missing())
+                                {
                                     out.push(serde_json::json!({
                                         "reason": "valueNotPatchable", "series": i, "point": p,
                                         "message": format!("계열 {} 라벨 {} 은 빈 값이라 치환 대상이 아닙니다.", i, p),
@@ -681,7 +702,7 @@ fn validate_structure(data: &ChartData, edits: &ChartEdits) -> Vec<serde_json::V
                             "reason": "notANumber", "series": i, "point": p, "value": text,
                             "message": format!("계열 {} 점 {} 의 값 `{}` 이 수치가 아닙니다.", i, p, text),
                         }));
-                    } else if point.span.is_none() {
+                    } else if point.span.is_none() && !point.is_missing() {
                         out.push(serde_json::json!({
                             "reason": "valueNotPatchable", "series": i, "point": p,
                             "message": format!("계열 {} 점 {} 은 빈 값(<c:v/>)이라 제자리 치환 대상이 아닙니다.", i, p),
@@ -1345,11 +1366,22 @@ impl DocumentCore {
         }
 
         let scatter = data.series.first().map(|s| s.axis) == Some(SeriesAxis::Scatter);
-        let (plan, changed) = plan_edits(&data, &edits, scatter);
-
-        // 바뀐 칸이 없으면 **한 바이트도 건드리지 않는다.** 슬롯을 되쓰기만 해도
-        // 중첩 CFB 재포장이 섹터 배치를 바꿔 무편집 왕복의 바이트 동일이 깨진다.
-        if plan.is_empty() {
+        let (plan, mut changed) = plan_edits(&data, &edits, scatter);
+        let conversion = if let Some(to) = edits.target_type {
+            let Some(from) = representations.convertible_type() else {
+                return refused(
+                    "unsupportedChartType",
+                    "이 차트의 서식과 축을 보존하면서 종류를 바꿀 수 없습니다.".to_string(),
+                );
+            };
+            (from != to).then_some((from, to))
+        } else {
+            None
+        };
+        if let Some((from, to)) = conversion {
+            changed.push(serde_json::json!({"kind":"chartType","from":from,"to":to}));
+        }
+        if plan.is_empty() && conversion.is_none() {
             return serde_json::json!({
                 "ok": true, "chart": chart.index + 1,
                 "changedCount": 0, "changed": [], "wrote": [], "dryRun": edits.dry_run,
@@ -1357,16 +1389,32 @@ impl DocumentCore {
             .to_string();
         }
 
-        let zip_patched = match &representations.zip {
-            Some((xml, data)) => match apply_chart_edits(xml, data, &plan) {
-                Ok(v) => Some(v),
-                Err(e) => return refused("chartPatch", e.to_string()),
-            },
-            None => None,
+        // 값 패치 후에 종류를 바꿔서 원본 기준의 편집 위치를 무효화하지 않는다.
+        let patch = |xml: &[u8], data: &ChartData| -> Result<Vec<u8>, String> {
+            let bytes = apply_chart_edits(xml, data, &plan)
+                .map_err(|e| refused("chartPatch", e.to_string()))?;
+            match conversion {
+                Some((from, to)) => conversion::convert(&bytes, from, to).ok_or_else(|| {
+                    refused(
+                        "chartConversion",
+                        "변환 결과의 종류와 축을 확인할 수 없습니다.".to_string(),
+                    )
+                }),
+                None => Ok(bytes),
+            }
         };
-        let nested_patched = match apply_chart_edits(nested_xml, nested_data, &plan) {
-            Ok(v) => v,
-            Err(e) => return refused("chartPatch", e.to_string()),
+        let zip_patched = match representations
+            .zip
+            .as_ref()
+            .map(|(xml, data)| patch(xml, data))
+            .transpose()
+        {
+            Ok(bytes) => bytes,
+            Err(response) => return response,
+        };
+        let nested_patched = match patch(nested_xml, nested_data) {
+            Ok(bytes) => bytes,
+            Err(response) => return response,
         };
 
         // [#5652] self-check — 산출을 다시 읽어 목표 행렬과 같을 때만 쓴다. 스캐너가 못 읽거나
@@ -1411,6 +1459,55 @@ impl DocumentCore {
             }
         }
 
+        // ② 재포장을 **먼저** 시도한다. 실패하면 ①도 쓰지 않아 문서가 원형으로 남는다.
+        let nested_idx = chart.nested_copy.expect("위에서 확인함");
+        let nested_original = self.document.bin_data_content[nested_idx].data.load();
+        let nested_new = match replace_ole_stream(&nested_original, OOXML_STREAM, &nested_patched) {
+            Ok(v) => v,
+            Err(e) => return refused("nestedRepack", e.to_string()),
+        };
+
+        // HWPX 붙여넣기는 XML과 대체 OLE의 공유 여부가 다를 수 있다.
+        // 필요한 슬롯을 모두 확보할 수 있는지 실제 기록 전에 확인한다.
+        let new_part = if let Some(zip_idx) = chart.zip_part {
+            if crate::document_core::commands::bin_data_prune::count_slot_refs(
+                &mut self.document,
+                zip_idx,
+            ) > 1
+            {
+                // src/parser/hwpx/mod.rs가 읽는 Chart/chart1.xml … chart64.xml 범위.
+                let Some(id) = (60001..=60064)
+                    .find(|id| !self.document.bin_data_content.iter().any(|c| c.id == *id))
+                else {
+                    return refused(
+                        "chartPartLimit",
+                        "새 차트 파트 번호가 없습니다.".to_string(),
+                    );
+                };
+                Some(id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let shared_ole = crate::document_core::commands::bin_data_prune::count_slot_refs(
+            &mut self.document,
+            nested_idx,
+        ) > 1;
+        if (new_part.is_some() || shared_ole) && chart_ole_mut(&mut self.document, chart).is_none()
+        {
+            return refused("chartNotFound", "차트 참조가 바뀌었습니다.".to_string());
+        }
+        if shared_ole
+            && (self.document.bin_data_content.len() >= 60000
+                || self.document.next_bin_data_storage_id() == u16::MAX)
+        {
+            return refused(
+                "chartStorageLimit",
+                "대체 OLE를 분리할 저장 공간이 없습니다.".to_string(),
+            );
+        }
         if edits.dry_run {
             return serde_json::json!({
                 "ok": true, "chart": chart.index + 1,
@@ -1420,20 +1517,27 @@ impl DocumentCore {
             .to_string();
         }
 
-        // ② 재포장을 **먼저** 시도한다. 실패하면 ①도 쓰지 않아 문서가 원형으로 남는다.
-        let nested_idx = chart.nested_copy.expect("위에서 확인함");
-        let nested_original = self.document.bin_data_content[nested_idx].data.load();
-        let nested_new = match replace_ole_stream(&nested_original, OOXML_STREAM, &nested_patched) {
-            Ok(v) => v,
-            Err(e) => return refused("nestedRepack", e.to_string()),
-        };
-
         let mut wrote = Vec::new();
         if let (Some(zip_idx), Some(zip_patched)) = (chart.zip_part, zip_patched) {
-            self.document.bin_data_content[zip_idx].data = zip_patched.into();
+            if let Some(id) = new_part {
+                let mut part = self.document.bin_data_content[zip_idx].clone();
+                part.id = id;
+                part.data = zip_patched.into();
+                self.document.bin_data_content.push(part);
+                let ole = chart_ole_mut(&mut self.document, chart).expect("검증한 차트 참조");
+                ole.bin_data_id = id.into();
+                ole.chart_id_ref = Some(format!("Chart/chart{}.xml", id - 60000));
+                self.document.sections[chart.section].raw_stream = None;
+            } else {
+                self.document.bin_data_content[zip_idx].data = zip_patched.into();
+            }
             wrote.push("zipPart");
         }
-        self.document.bin_data_content[nested_idx].data = nested_new.into();
+        if shared_ole {
+            self.move_chart_to_own_slot(chart, nested_idx, nested_new);
+        } else {
+            self.document.bin_data_content[nested_idx].data = nested_new.into();
+        }
         wrote.push("nestedCopy");
 
         // [#4100] `bin_data_epoch` 는 `sourceImageKey`(ImageNode)의 "id→바이트 세션 안정"
@@ -1455,13 +1559,101 @@ impl DocumentCore {
         .to_string()
     }
 
+    /// 편집한 내용을 새 칸에 등록하고 이 차트만 그 칸을 가리키게 한다.
+    fn move_chart_to_own_slot(&mut self, chart: &ChartRef, nested_idx: usize, bytes: Vec<u8>) {
+        let source = &self.document.bin_data_content[nested_idx];
+        let source_storage_id = source.id;
+        let extension = source.extension.clone();
+        let source_entry = self
+            .document
+            .doc_info
+            .bin_data_list
+            .iter()
+            .find(|entry| entry.storage_id == source_storage_id)
+            .cloned();
+        // 끝에 붙은 HWPX 전용 XML 파트는 위치 대신 60000+N으로 참조한다.
+        // HWP 저장 때 이 파트가 빠져도 대체 OLE의 순번이 유지되도록 그 앞에 넣는다.
+        let insert_at = self
+            .document
+            .bin_data_content
+            .iter()
+            .rposition(|c| c.extension != "ooxml_chart")
+            .map_or(0, |i| i + 1);
+        crate::model::bin_data::register_embedded_bin_data(&mut self.document, bytes, &extension);
+        self.document.bin_data_content[insert_at..].rotate_right(1);
+        let position_id = insert_at as u16 + 1;
+        // 새 목록 항목은 원본 칸의 형식(종류, 압축)을 따른다.
+        if let (Some(source_entry), Some(entry)) = (
+            source_entry,
+            self.document.doc_info.bin_data_list.last_mut(),
+        ) {
+            let storage_id = entry.storage_id;
+            *entry = source_entry;
+            entry.raw_data = None;
+            entry.storage_id = storage_id;
+        }
+        if let Some(ole) = chart_ole_mut(&mut self.document, chart) {
+            if let Some(fallback) = ole.chart_switch_fallback.as_mut() {
+                fallback.bin_data_id = u32::from(position_id);
+            } else {
+                ole.bin_data_id = u32::from(position_id);
+            }
+        }
+        if let Some(section) = self.document.sections.get_mut(chart.section) {
+            section.raw_stream = None;
+        }
+    }
+
     fn chart_data_at(&self, chart: &ChartRef) -> String {
         match scan_chart_representations(&self.document, chart) {
             Ok(representations) => {
                 let (data, source) = representations.primary().expect("표현 하나 이상 확인함");
-                chart_data_json(chart, data, source).to_string()
+                let mut result = chart_data_json(chart, data, source);
+                if let Some(kind) = representations.convertible_type() {
+                    result["convertibleType"] = serde_json::json!(kind);
+                }
+                result.to_string()
             }
             Err(response) => response,
         }
+    }
+}
+
+/// [#9895] `ChartRef` 의 컨테이너 경로(`collect_charts` 와 같은 규칙)를 따라 차트 OLE 를 찾는다.
+fn chart_ole_mut<'a>(
+    doc: &'a mut crate::model::document::Document,
+    chart: &ChartRef,
+) -> Option<&'a mut crate::model::shape::OleShape> {
+    use crate::model::control::Control;
+    use crate::model::shape::ShapeObject;
+
+    let mut para = doc
+        .sections
+        .get_mut(chart.section)?
+        .paragraphs
+        .get_mut(chart.paragraph)?;
+    for step in &chart.container {
+        let control = para.controls.get_mut(step.control)?;
+        let paragraphs = match (step.kind, control) {
+            ("textbox", Control::Shape(shape)) => {
+                &mut shape.drawing_mut()?.text_box.as_mut()?.paragraphs
+            }
+            ("tableCell", Control::Table(table)) => {
+                &mut table.cells.get_mut(step.cell?)?.paragraphs
+            }
+            ("header", Control::Header(header)) => &mut header.paragraphs,
+            ("footer", Control::Footer(footer)) => &mut footer.paragraphs,
+            ("footnote", Control::Footnote(note)) => &mut note.paragraphs,
+            ("endnote", Control::Endnote(note)) => &mut note.paragraphs,
+            _ => return None,
+        };
+        para = paragraphs.get_mut(step.paragraph)?;
+    }
+    match para.controls.get_mut(chart.control)? {
+        Control::Shape(shape) => match shape.as_mut() {
+            ShapeObject::Ole(ole) => Some(ole.as_mut()),
+            _ => None,
+        },
+        _ => None,
     }
 }
