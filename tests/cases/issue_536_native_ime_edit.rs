@@ -117,7 +117,7 @@ fn native_ime_batch_preserves_unmodified_formatting_across_save_and_history() {
             NativeEditCommand::FormatCharacters(NativeCharacterFormatting {
                 bold: Some(true),
                 font_size: Some(2000),
-                ..Default::default()
+                ..NativeCharacterFormatting::default()
             }),
         )
         .unwrap();
@@ -203,7 +203,7 @@ fn native_ime_invalid_surrogates_offsets_text_and_selection_preserve_redo() {
         commit(replace(2, 3, "x")),
         commit(replace(3, 2, "x")),
         commit(replace(0, 99, "x")),
-        commit(replace(0, 0, "\n")),
+        commit(replace(0, 0, "\u{0000}")),
         NativeImeEdit::Commit {
             replacement: replace(0, 0, ""),
             selection: Some(NativeImeUtf16Selection {

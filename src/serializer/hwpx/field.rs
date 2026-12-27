@@ -41,6 +41,25 @@ pub fn field_begin_open_tag(field: &Field) -> String {
     let name = xml_escape_attr(field.ctrl_data_name.as_deref().unwrap_or(""));
     // [#task-m100] 원본 `fieldid` 속성 보존 — id 와 별개 값일 수 있어(#1512) 생략하면
     // 왕복 시 영구 손실된다. 없으면(None) 속성 자체를 생략(#1391 자기닫힘 태그 호환).
+    if let (tags::FIELD_UNKNOWN, Some(marker)) =
+        (field.ctrl_id, tags::revision_marker(&field.command))
+    {
+        let order = if field.memo_index == 0 {
+            -1
+        } else {
+            i64::from(field.memo_index)
+        };
+        return format!(
+            r#"<hp:fieldBegin id="{}" type="{}" name="{}" editable="{}" dirty="{}" zorder="{}" fieldid="{}""#,
+            id_str,
+            ft,
+            name,
+            bool01(field.is_editable_in_form()),
+            bool01(field.is_dirty()),
+            order,
+            field.instance_id.unwrap_or(marker),
+        );
+    }
     match field.instance_id {
         Some(fieldid) => format!(
             r#"<hp:fieldBegin id="{}" type="{}" name="{}" editable="{}" dirty="{}" fieldid="{}""#,
@@ -146,17 +165,41 @@ pub fn write_field_end_full<W: Write>(
 ///
 /// command 가 MEMO 형식이 아니면 `None` — 호출부는 기존 경로를 탄다.
 pub fn memo_field_children_xml(field: &Field) -> Option<String> {
-    if field.field_type != FieldType::Unknown
-        || field.raw_type.is_some()
-        || field.raw_parameters_xml.is_some()
+    if field.field_type != FieldType::Unknown {
+        return None;
+    }
+    let mut children = generated_memo_parameters(field)?;
+    children.push_str(concat!(
+        r#"<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP" "#,
+        r#"linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" "#,
+        r#"hasTextRef="0" hasNumRef="0">"#,
+        r#"<hp:p id="0" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">"#,
+        r#"<hp:run charPrIDRef="0"/>"#,
+        r#"<hp:linesegarray><hp:lineseg textpos="0" vertpos="0" vertsize="1000" "#,
+        r#"textheight="1000" baseline="850" spacing="600" horzpos="0" horzsize="42524" "#,
+        r#"flags="393216"/></hp:linesegarray>"#,
+        r#"</hp:p></hp:subList>"#,
+    ));
+    Some(children)
+}
+
+/// HWP 메모 명령에서만 합성한다. 원본 매개변수가 있으면 해당 원문이나 트리가 우선한다.
+/// #5866의 미분류 필드 승격과 메모 본문을 가진 필드의 기존 기본값·이스케이프를 유지한다.
+pub(crate) fn generated_memo_parameters(field: &Field) -> Option<String> {
+    if field.raw_parameters_xml.is_some()
         || !field.parameters.is_empty()
         || !field.command.starts_with("MEMO/")
     {
         return None;
     }
+    let (default_number, escape): (&str, fn(&str) -> String) = match field.field_type {
+        FieldType::Unknown if field.raw_type.is_none() => ("1", xml_escape_attr),
+        FieldType::Memo => ("0", super::utils::xml_escape),
+        _ => return None,
+    };
     let tokens: Vec<&str> = field.command.split('/').collect();
     let memo_shape_id_ref = tokens.get(1).copied().unwrap_or("65535");
-    let number = tokens.get(2).copied().unwrap_or("1");
+    let number = tokens.get(2).copied().unwrap_or(default_number);
     let author = tokens.get(5).copied().unwrap_or("");
     let date = crate::model::memo_time::date(&field.command);
     Some(format!(
@@ -169,24 +212,15 @@ pub fn memo_field_children_xml(field: &Field) -> Option<String> {
             r#"<hp:stringParam name="Author">{author}</hp:stringParam>"#,
             r#"<hp:stringParam name="MemoShapeIDRef">{shape}</hp:stringParam>"#,
             r#"{date}</hp:parameters>"#,
-            r#"<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP" "#,
-            r#"linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" "#,
-            r#"hasTextRef="0" hasNumRef="0">"#,
-            r#"<hp:p id="0" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">"#,
-            r#"<hp:run charPrIDRef="0"/>"#,
-            r#"<hp:linesegarray><hp:lineseg textpos="0" vertpos="0" vertsize="1000" "#,
-            r#"textheight="1000" baseline="850" spacing="600" horzpos="0" horzsize="42524" "#,
-            r#"flags="393216"/></hp:linesegarray>"#,
-            r#"</hp:p></hp:subList>"#,
         ),
         count = if date.is_some() { 7 } else { 6 },
         date = date
             .map(|d| format!(r#"<hp:stringParam name="CreateDateTime">{d}</hp:stringParam>"#))
             .unwrap_or_default(),
-        command = xml_escape_attr(&field.command),
-        number = xml_escape_attr(number),
-        author = xml_escape_attr(author),
-        shape = xml_escape_attr(memo_shape_id_ref),
+        command = escape(&field.command),
+        number = escape(number),
+        author = escape(author),
+        shape = escape(memo_shape_id_ref),
     ))
 }
 
@@ -620,6 +654,10 @@ mod tests {
     ///   원본과 완전히 일치한다. **밑줄 있는 `TABLE_OF_CONTENTS` 는 열거 밖이라 본문을
     ///   버린다** — #2845 가 시험한 값이 그것이었다(철자 문제였다).
     const HANCOM_MEASURED_FIELD_TYPES: &[&str] = &[
+        // 한글 2024 HWP → HWPX 재저장 결과 (2620875, 3203509, 103674).
+        "PROOFREADING_MARKS_ATTACH",
+        "PROOFREADING_MARKS_SIGN",
+        "PROOFREADING_MARKS_LINE",
         "PROOFREADING_MARKS_DELETE",
         "PROOFREADING_MARKS_SIMPLECHANGE",
         "TABLEOFCONTENTS",

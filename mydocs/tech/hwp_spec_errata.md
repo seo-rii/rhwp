@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/hwp_spec_errata.md
-last_verified: 2026-11-12
+last_verified: 2026-12-12
 ---
 
 # HWP 5.0 스펙 문서 정오표
@@ -44,9 +44,9 @@ last_verified: 2026-11-12
 
 | 항목 | 내용 |
 |------|------|
-| 스펙 위치 | 표 67 (문단 리스트 헤더) |
-| 스펙 기술 | UINT32 속성 필드에서 bit 0\~2=텍스트 방향, bit 3\~4=줄바꿈, bit 5\~6=세로 정렬 |
-| 실제 구현 | 비트 위치가 **상위 16비트**에 존재: bit 16\~18=텍스트 방향, bit 19\~20=줄바꿈, bit 21\~22=세로 정렬 |
+| 스펙 위치 | revision 1.3 표 65 (문단 리스트 헤더) |
+| 스펙 기술 | INT16 문단 수 + UINT32 속성(6바이트), 속성 bit 0\~2=텍스트 방향, bit 3\~4=줄바꿈, bit 5\~6=세로 정렬 |
+| 실제 저장 및 모델 | 현대 한컴 저장본은 문단 수 슬롯 4바이트와 UINT32 속성 4바이트를 사용한다. 기존 모델이 offset 2에서 `list_attr`를 읽으므로 실제 속성의 낮은 16비트가 모델의 상위 16비트에 위치한다. 실제 속성 비트 번호는 스펙과 일치한다. |
 | 검증 방법 | `list_attr=0x00200000` (bit 21 설정) → 세로정렬=Center(1). 스펙대로 bit 5\~6을 읽으면 항상 0(Top)이 됨 |
 | 추출 공식 | `text_direction = (list_attr >> 16) & 0x07`, `vertical_align = (list_attr >> 21) & 0x03` |
 | 수정 파일 | `src/parser/control.rs` |
@@ -151,10 +151,10 @@ last_verified: 2026-11-12
 
 | 항목 | 내용 |
 |------|------|
-| 스펙 위치 | 표 67 (문단 리스트 헤더), 표 82 (셀 속성) |
+| 스펙 위치 | revision 1.3 표 65 (문단 리스트 헤더), 셀 속성 |
 | 스펙 기술 | **정의 없음** (HWP 5.0 스펙에 누락) |
 | HWPML 3.0 스펙 | `Header` 속성으로 문서화: "제목 셀인지 여부, default=false" |
-| 실제 비트 위치 | LIST_HEADER의 확장 속성(bytes 6-7)에서 **bit 2** (= hwplib property bit 18) |
+| 실제 비트 위치 | offset 4의 UINT32 속성 bit 18이며, 기존 모델의 `list_header_width_ref`(bytes 6-7)에서는 bit 2에 해당한다. |
 | hwplib 매핑 | `ListHeaderPropertyForCell`: bit16=안여백지정, bit17=셀보호, **bit18=제목셀**, bit19=양식모드 |
 | 동작 규칙 | `表.repeat_header=true` AND 행0에 `is_header=true` 셀이 있어야 제목행 반복 |
 | 우리 코드에서의 추출 | `cell.is_header = (cell.list_header_width_ref & 0x04) != 0;` |
@@ -184,6 +184,7 @@ HasMargin) 모두에서 무시**하며, 재저장 시 원값 그대로 보존 �
 | 변환 공식 | `실제값 = 비례값 / 합계(32768) × body_width` |
 | 검증 데이터 | KTX.hwp: w0=13722, g0=590, w1=18456, g1=0 → 합계=32768. col0_width=13722/32768×79652=33363 HU=117.7mm (HWP 대화상자와 일치) |
 | 바이트 순서 | 스펙: `[attr][spacing][widths...]`, 실제(hwplib): same_width=false → `[attr][attr2][w0+g0][w1+g1]...` |
+| 1단 (#8406) | bit 12(너비 동일)가 꺼져 있으면 1단이어도 너비·간격 쌍 배치 `[attr][attr2][w0][g0]` 다. 한/글 2010 저장본 `samples/issue5057/21484591-gimcheon-sewage-ordinance.hwp` 3구역의 1단 레코드가 bit 12 off·쌍(w=32768, g=0)이고, bit 12 를 끈 채 너비 동일 배치 `[attr][spacing][attr2]` 로 저장한 1단은 한/글이 쌍으로 읽어 단 너비 0 으로 글자마다 줄을 바꾼다(PDF 편집 가져오기 1쪽 저장본이 한/글 2024 Print 5쪽). 한컴의 1단 쌍은 bit 12에 따라 읽고 쓴다. 이전 rhwp가 저장한 bit 12 off·12바이트 1단 본문은 기존 간격·구분선 배치로 읽고, 너비 쌍이 없으면 bit 12를 켜 기존 간격을 같은 너비 배치로 저장한다. 기본 단 정의(0단)는 간격·구분선 배치를 유지한다. |
 | HWPML 3.0 차이 | HWPX에서는 Width, Gap이 HWPUNIT 절대값 |
 | 수정 파일 | `src/parser/body_text.rs`, `src/model/page.rs`, `src/renderer/page_layout.rs`, `src/serializer/control.rs` |
 | 참조 문서 | `troubleshootings/column_def_proportional_widths.md` |
@@ -207,13 +208,13 @@ HasMargin) 모두에서 무시**하며, 재저장 시 원값 그대로 보존 �
 
 ---
 
-## 13. CommonObjAttr — prevent_page_break 필드 미기재
+## 13. CommonObjAttr — prevent_page_break 필드 위치
 
 | 항목 | 내용 |
 |------|------|
-| 스펙 위치 | 표 72 (공통 객체 속성) |
-| 스펙 기술 | attr(UINT32) 이후 필드 나열에 `prevent_page_break` **없음** |
-| 실제 구현 | attr 이후에 INT32 `prevent_page_break` 4바이트 존재 |
+| 스펙 위치 | revision 1.3 표 69 (개체 공통 속성) |
+| 스펙 기술 | instance ID 뒤 INT32 쪽나눔 방지 on(1) / off(0), 이후 개체 설명문 길이 |
+| 실제 구현 | 스펙과 같은 위치에 `prevent_page_break` 4바이트를 읽고 쓴다. |
 | 위반 시 결과 | 이 필드를 생략하면 이후 모든 필드(개체 설명문 길이 + 데이터)의 오프셋이 4바이트 밀림 → 파일 구조 손상 |
 | 수정 파일 | `src/serializer/control.rs`, `src/parser/control.rs`, `src/model/shape.rs` |
 | 참조 문서 | `troubleshootings/picture_save_hancom_compatibility.md` §1 |
@@ -388,55 +389,65 @@ HasMargin) 모두에서 무시**하며, 재저장 시 원값 그대로 보존 �
 
 
 
-## 25. 문단번호 시작 방식 — `numbering_id` 시스템의 암묵적 동작
+## 25. 문단 번호의 시작과 이어 가기
 
 | 항목 | 내용 |
 |------|------|
-| 스펙 위치 | 표 40 (문단 번호), 표 45 (ParaShape의 `numbering_id`), `nwno` 컨트롤 (표 146) |
-| 스펙 기술 | 시작 방식(앞 번호 이어/이전 번호 이어/새 번호 시작)에 대한 **명시적 속성 필드가 스펙에 없음** |
-| 실제 동작 | 별도 구현이 아닌 `numbering_id` 시스템의 **자연스러운 부산물**. 같은 id = 이어서, 다른 id = 리셋, 이전 id 복귀 = 복원. 대화상자의 라디오 버튼은 이 동작에 이름을 붙인 것 |
+| 사양 위치 | HWP 5.0 revision 1.3 표 38(문단 번호), 표 43·44(문단 모양과 수준), 표 143·144(자동 번호와 새 번호 지정) |
+| 저장 정보 | 문단 모양이 가리키는 번호 정의 ID와 각 수준의 시작 번호 |
 | 한컴 도움말 | `format/numberbullet/numberbullet(new_number).htm` |
-| 검증 파일 | `samples/para-head-num.hwp`, `samples/para-head-num-2.hwp` |
+| 검증 파일 | `samples/para-head-num.hwp`, `samples/para-head-num-2.hwp`, `samples/issue10073/numbering-5024-start-26.hwp` |
 | 발견일 | 2026-03-19 |
+| 보완일 | 2026-12-13 (#10073, PR #10241) |
 
 ### 저장 메커니즘
 
-HWP는 시작 방식을 별도 필드로 저장하지 않고, **`numbering_id` 값의 변경/유지/복귀 패턴**으로 표현한다.
+문단 번호 목록은 문단 모양의 `numbering_id`로 구별한다. HWPX에서는
+`hh:heading/@idRef`가 번호 정의를 가리킨다. 시작 방식 자체를 저장하는 별도 필드는 없다.
 
-| 시작 방식 | 한컴 동작 | HWP 바이너리 표현 |
-|----------|----------|------------------|
-| **앞 번호 목록에 이어** | 직전 번호 문단에서 이어서 +1 | 이전 문단과 **같은 `numbering_id`** 유지 |
-| **새 번호 목록 시작** | 카운터를 리셋하고 새 번호부터 시작 | **다른 `numbering_id`**로 변경 (새 Numbering 정의 생성) |
-| **이전 번호 목록에 이어** | 중간에 다른 번호가 끼어도 이전 카운터 복원 | **이전에 사용한 `numbering_id`**로 복귀 |
-| **명시적 번호 지정** | 지정 값으로 카운터 설정 | `nwno` 컨트롤 삽입 (표 146) |
+| 시작 방식 | 저장·표시 동작 |
+|----------|----------------|
+| 앞 번호 목록에 이어 | 직전 번호 문단과 같은 ID를 사용해 해당 수준의 번호를 잇는다. |
+| 새 번호 목록 시작 | 새 번호 정의를 가리킨다. 지정값은 그 정의의 해당 수준에 기록한다. |
+| 이전 번호 목록에 이어 | 중간에 다른 목록이 끼어도 이전 ID로 복귀해 해당 계수기를 이어 간다. |
 
-### 렌더링 구현
+표 38에서 5.0.2.5 이전 문단 번호 레코드는 7수준 정보 뒤의 `UINT16` 시작 번호에서
+끝난다. 한컴 2020 인쇄에서 0·1은 1부터, 26은 26부터 표시됐다. 수준별 시작 번호 배열이
+없으면 첫 수준에 이 규칙을 적용하고 나머지 수준은 1부터 센다. 배열이 있으면 각 수준의
+저장값을 사용한다. HWPX의 정의 시작값은 `hh:numbering/@start`에, 수준별 시작값은
+`hh:paraHead/@start`에 들어간다.
 
-`NumberingState`에 `history: HashMap<u16, [u32; 7]>`로 numbering_id별 카운터를 보존한다.
+표 144의 새 번호 지정 제어 `nwno`가 참조하는 표 143의 번호 종류는 쪽·각주·미주·그림·표·수식이다.
+이 제어의 값을 문단 목록의 시작 번호로 쓰지 않는다.
 
-```
-advance(numbering_id, level):
-  if numbering_id 변경:
-    history[old_id] ← 현재 카운터 저장
-    if history[new_id] 있음:
-      카운터 ← history[new_id] 복원 (이전 번호 이어)
-    else:
-      카운터 ← 상위 레벨(0..level) 상속 + 현재 레벨 이하 리셋 (새 번호 시작)
-  카운터[level] += 1
-  하위 레벨 리셋
-```
+### 렌더링과 편집
 
-### 대화상자 바인딩
+`NumberingState`는 수준별 순번과 명시적으로 재시작한 값을 목록 ID별로 기억한다.
+새 ID의 첫 문단에서는 상위 수준을 물려받고 현재 수준과 하위 수준을 초기화한다.
+계수기를 한 칸 전진한 뒤 해당 수준의 시작값을 한 번만 적용한다. 상위 수준을 진행하면
+하위 수준의 순번과 명시적 시작값을 초기화한다.
 
-읽기: `get_para_properties_at_native`에서 이전 문단 역순 스캔으로 판별
-- 직전 번호 문단과 같은 id → mode=0 (앞 번호 이어)
-- 이전에 같은 id 사용 이력 있음 → mode=1 (이전 번호 이어)
-- 해당 id 첫 등장 → mode=2 (새 번호 시작)
+본문 명령 `set_numbering_restart_native`는 앞 목록 연결(0)과 이전 목록 복귀(1)에 기존 ID를 쓴다.
+새 목록 시작(2)에서는 번호 정의를 복제하고 현재 문단부터 같은 목록이 이어지는 범위의
+문단 모양을 바꾼다. `get_para_properties_at_native`는 이전에 나온 ID와 정의의 수준별
+시작값을 조회한다.
 
-쓰기: 시작 방식 변경 시 `numbering_id`를 조작
-- "앞 번호 이어" → 이전 문단의 `numbering_id` 유지
-- "새 번호 시작" → 새 Numbering 정의 생성 → 다른 `numbering_id` 할당
-- "이전 번호 이어" → 이전에 사용한 `numbering_id`로 복귀
+### 한컴 2020 인쇄 대조 (#10241)
+
+첫 수준이 26부터 시작하는 공개 표본을 바탕으로 두 번째 번호 정의의 시작값과 문단 참조를
+바꾼 네 문단짜리 HWPX를 인쇄했다. 첫째 수준은 숫자, 둘째 수준은 가나다 순서다.
+수준은 문단 모양의 0 기반 값으로 적었다.
+
+| 문단별 번호 ID | 문단별 수준 | 두 번째 정의의 1·2수준 시작값 | 표시 순서 |
+|---|---|---|---|
+| 1, 2, 2, 2 | 0, 0, 0, 0 | 1, 1 | 26. 1. 2. 3. |
+| 1, 2, 2, 2 | 0, 0, 0, 0 | 9, 1 | 26. 9. 10. 11. |
+| 1, 2, 2, 2 | 0, 0, 0, 0 | 26, 1 | 26. 26. 27. 28. |
+| 1, 2, 1, 1 | 0, 0, 0, 0 | 9, 1 | 26. 9. 27. 28. |
+| 1, 2, 2, 2 | 0, 0, 1, 0 | 9, 1 | 26. 9. 가. 10. |
+| 1, 2, 2, 1 | 0, 1, 1, 0 | 26, 9 | 26. 자. 차. 27. |
+
+[PR #10241 검토와 인쇄 대조 기록](../pr/archives/pr_10241_review.md)
 
 ### 검증 예시 (para-head-num-2.hwp)
 
@@ -570,7 +581,7 @@ InFrontOfText(글앞으로, text_wrap=3) / BehindText(글뒤로, text_wrap=2) �
 | 소비 계약 | 단 안의 명시적 정지는 보존한다. 더 좁은 셀 밖의 정지는 기존 가용 프레임 계약을 따른다. 자동 우측 탭·저장 전진·교차 런의 정렬 단위도 구분한다. |
 | 실제 진단 | 같은 source의 Native paint에서 원본 정지를 소비하면 편람 280쪽 미대응이 164→0픽셀이다. 제품 구현의 최종 검증과 구분한다. |
 | 원 해결 추적 | Task #279·PR #282, Task #874·PR #1021, 공통 측정 통합 `b9075217cc` |
-| 현재 계획 | [같은 런의 오른쪽 탭](../plans/issue_8153_inline_right_tab_20261026.md) |
+| 현재 계획 | [같은 런의 오른쪽 탭](../plans/archives/issue_8153_inline_right_tab_20261026.md) |
 
 공식 단위·속성·원본 저장값을 우선하고 같은 원본의 독립 출력으로 적용 범위를 확인한다.
 개별 문서에서 필요한 프레임 보정을 사양의 모든 탭에 적용되는 규칙으로 승격하지 않는다.
@@ -792,10 +803,10 @@ HWPX에서는 같은 값이 `<hh:paraPr>` 아래 `<hh:border>`의 `connect="1|0"
 - 취소선 없음: 모양에 표 25 의 **3D 계열 placeholder** (실측 15 = "3D 단선",
   13 = "두꺼운 3D" 등)가 들어온다.
 - 실제 취소선: 모양이 **선 종류 0~12** (실선~물결 2중선 13종 — HWPX
-  `SOLID`~`DOUBLE_WAVE` 와 1:1).
+  `SOLID`~`DOUBLEWAVE`에 대응).
 
 HWPX 는 같은 현상을 `strikeout shape="3D"` placeholder 로 드러내며, PR #154
-에서 이름 화이트리스트(`is_real_strike_shape`)로 해소된 것과 동일 구조다.
+에서 실제 선 이름만 허용해 해소한 것과 같은 구조다.
 
 ### 기준 샘플
 
@@ -818,6 +829,25 @@ HWPX 는 같은 현상을 `strikeout shape="3D"` placeholder 로 드러내며, P
 - `cargo test --profile release-test --test hwp5_strikeout_shape_parity`
   (HWP5↔HWPX 자기정합, 수정 전 실패)
 - `parse_char_shape` 유닛: bits 0/1/3 × 모양 0/1/12/13/15 경계 전수
+
+<a id="character-lines"></a>
+### 가운데 선 호환 필드와 중복 취소선 (#10416)
+
+표 33의 밑줄 위치 비트 2~3에서 정의하지 않은 값 2도 한/글 2024의 HWP 저장본에 나타난다.
+[시험 문서](../../samples/issue10416/character-lines.hwpx)를
+한/글 2024에서 HWP로 변환했다. [글자 모양 원시 레코드 10개](../../tests/fixtures/char_shapes/issue_10416_hancom_records.bin)에서 다음 값을 확인했다.
+
+| 문단 | HWPX 입력 | HWP attr | 인쇄 |
+| --- | --- | --- | --- |
+| 2 | 파란 가운데 실선 | `0x00000008` | 파란 가운데 실선 |
+| 3 | 파란 가운데 실선과 빨간 점선 취소선 | `0x08040008` | 파란 가운데 실선 |
+| 4 | 빨간 실선 취소선 | `0x00040008` | 빨간 취소선 한 줄 |
+| 10 | 비활성 취소선 `3D` | `0x3c0400f8` | 선 없음 |
+
+위치 2만 보고 선을 활성화하면 10번 문단에 가짜 선이 생긴다. 모양 비트 4~7도 실제 선인지 확인한다.
+4번 문단처럼 한/글의 취소선 값 1에 같은 모양과 색이 복제된 경우에는 취소선을 껐을 때 선이 남지 않도록
+한 번만 읽는다. 3번 문단은 두 속성이 다르므로 각각 유지한다. 이 결과는 확인한 프로그램의 호환 동작이다.
+[한컴 모델과 보존 스키마의 차이](owpml_conformance_observations.md)도 함께 참조한다.
 
 ---
 
@@ -1069,6 +1099,31 @@ IR `SolidFill.pattern_type`은 HWP 저장값을 그대로 둔다. HWPX 파서·�
 `src/renderer/layout/paragraph_layout/list_marker_geometry.rs`의
 `unreferenced_bullet_marker_style`이 소유하며 줄 나눔·배치·paint가 같은 결과를 소비한다.
 기울임·밑줄 등 다른 꾸밈은 독립 근거가 없어 끝 모양을 그대로 쓴다.
+
+## 42. 개체 요소 속성 (표 83) — 현재 높이의 부호
+
+- **발견일**: 2026-12-12, planet6897/rhwp-issue-docs#1243 → edwardkim/rhwp#10242.
+- **분류**: 사양 오류(자료형). 표 83 은 「개체의 현재 높이」를 `UINT32` 로 적지만, 한/글은
+  렌더링 행렬(표 84)의 세로 배율이 음수인(세로로 뒤집힌) 개체에 `초기 높이 × 세로 배율` 을
+  **부호 있는 32비트 값**으로 그대로 저장한다. 원문 PDF는 변경하지 않는다.
+- **확인한 동작**: 표시·조판 높이는 그 값의 **크기**다. 한/글은 글자처럼 취급한 개체를 이 크기로
+  줄 기준선에 정렬하고, 저장 줄 높이도 이 크기로 만든다.
+
+### 근거
+
+`samples/issue10242/ulsan_edu_service_charter.hwp`(SHA-256 앞 16자리 `2aa5676c204ec95f`, 한/글 2022 저장)
+9쪽 문단 161 의 글자처럼 취급한 둥근 사각형: 프레임(CommonObjAttr) 높이 25318HU, 초기 높이 9159,
+렌더링 행렬 `[1.125, 0, 0; 0, -2.995, 27435]`, 현재 높이 바이트 `0xFFFF94D6`(= -27434).
+같은 문단의 저장 줄 높이는 27435HU 이고, 한/글 2020 Print
+`pdf/issue10242/ulsan_edu_service_charter-hancom2020.pdf` 는 상자를 줄 위끝(본문 위 + vpos 34563HU)부터
+365.8px(27434HU) 높이로 그린다. 부호 없는 값으로 읽어 버리면(또는 음수를 무시하면) 프레임 25318HU 로
+정렬해 상자가 24px 아래로 내려간다.
+
+구현은 `ShapeComponentAttr::signed_current_height_hu` 가 부호 있는 값을 읽고
+`ShapeObject::flow_height_hu` 가 그 크기를 조판·그리기 높이로 쓴다. 현재 폭은 같은 부호 저장을
+확인한 실물이 아직 없어 바꾸지 않았다.
+
+---
 
 ## 검증 원칙
 

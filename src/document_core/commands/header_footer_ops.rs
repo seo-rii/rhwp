@@ -432,6 +432,7 @@ impl DocumentCore {
             .skip(actual_offset)
             .take(count)
             .collect();
+        let restore_text = hf_para.deleted_restore_text(actual_offset, count);
         hf_para.delete_text_at_removing_owned_controls(actual_offset, count);
 
         // 리플로우
@@ -456,10 +457,19 @@ impl DocumentCore {
                 inserted_end_para: hf_para_idx,
                 inserted_end_offset: actual_offset,
             });
+        let restore_field = if restore_text != deleted_text {
+            format!(
+                ",\"restoreText\":\"{}\"",
+                super::super::helpers::json_escape(&restore_text)
+            )
+        } else {
+            String::new()
+        };
         Ok(super::super::helpers::json_ok_with(&format!(
-            "\"charOffset\":{},\"deletedText\":\"{}\"",
+            "\"charOffset\":{},\"deletedText\":\"{}\"{}",
             actual_offset,
-            super::super::helpers::json_escape(&deleted_text)
+            super::super::helpers::json_escape(&deleted_text),
+            restore_field
         )))
     }
 
@@ -909,7 +919,7 @@ impl DocumentCore {
         }
         self.sync_master_page_edit(section_idx, apply_to);
         self.document.sections[section_idx].raw_stream = None;
-        self.rebuild_section(section_idx);
+        self.rebuild_section_deferred_in_batch(section_idx);
         for (hf_para_idx, range_start, range_end) in changed_paragraphs {
             self.event_log.push(DocumentEvent::CharFormatChanged {
                 section: section_idx,
@@ -952,14 +962,16 @@ impl DocumentCore {
                 ))
             })?;
 
-        self.document.sections[section_idx].paragraphs[pi]
-            .controls
-            .remove(ci);
-        // 컨트롤 1개 = UTF-16 8 code units → char_count 갱신
-        self.document.sections[section_idx].paragraphs[pi].char_count =
-            self.document.sections[section_idx].paragraphs[pi]
-                .char_count
-                .saturating_sub(8);
+        // 컨트롤의 8유닛 자리, 뒤 누름틀 범위의 컨트롤 번호, `char_count`를 함께 거둔다.
+        // 컨트롤만 빼면 같은 문단의 뒤 컨트롤이 앞으로 당겨 읽힌다(#9948).
+        self.document.sections[section_idx].paragraphs[pi].remove_control(ci);
+        Self::remap_active_field_root_control(&mut self.active_field, section_idx, pi, |index| {
+            match index.cmp(&ci) {
+                std::cmp::Ordering::Less => Some(index),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(index - 1),
+            }
+        });
         self.document.sections[section_idx].raw_stream = None;
         self.mark_section_dirty(section_idx);
         self.paginate_if_needed();
@@ -1143,8 +1155,7 @@ impl DocumentCore {
         let available_width = {
             let section = &self.document.sections[section_idx];
             let page_def = &section.section_def.page_def;
-            let text_width =
-                page_def.width as i32 - page_def.margin_left as i32 - page_def.margin_right as i32;
+            let text_width = page_def.layout_stored_body_width();
             hwpunit_to_px(text_width, self.dpi)
         };
 
@@ -1267,7 +1278,7 @@ impl DocumentCore {
 
         self.sync_master_page_edit(section_idx, apply_to);
         self.document.sections[section_idx].raw_stream = None;
-        self.rebuild_section(section_idx);
+        self.rebuild_section_deferred_in_batch(section_idx);
         self.event_log.push(DocumentEvent::ParaFormatChanged {
             section: section_idx,
             para: 0,
@@ -1276,7 +1287,7 @@ impl DocumentCore {
     }
 
     /// 머리말/꼬리말 문단에 필드 마커를 삽입한다.
-    /// field_type: 1=쪽번호(\u{0015}), 2=총쪽수(\u{0016}), 3=파일이름(\u{0017})
+    /// field_type: 1=쪽번호(\u{0015}), 2=총쪽수(\u{0016}), 3=파일이름(\u{0017}), 4=현재 날짜, 5=만든 날짜
     pub fn insert_field_in_hf_native(
         &mut self,
         section_idx: usize,
@@ -1286,6 +1297,21 @@ impl DocumentCore {
         char_offset: usize,
         field_type: u8,
     ) -> Result<String, HwpError> {
+        if matches!(field_type, 4 | 5) {
+            let options = if field_type == 4 {
+                r#"{"kind":"date"}"#
+            } else {
+                r#"{"kind":"docDate"}"#
+            };
+            return self.insert_date_field_in_hf_native(
+                section_idx,
+                is_header,
+                apply_to,
+                hf_para_idx,
+                char_offset,
+                options,
+            );
+        }
         let marker = match field_type {
             1 => "\u{0015}", // 현재 쪽번호
             2 => "\u{0016}", // 총 쪽수
@@ -1326,6 +1352,54 @@ impl DocumentCore {
             "\"charOffset\":{},\"insertedAt\":{},\"insertedLength\":1",
             new_offset, inserted_at
         )))
+    }
+
+    /// 머리말/꼬리말에 한컴 날짜 코드를 삽입한다.
+    pub fn insert_date_field_in_hf_native(
+        &mut self,
+        section_idx: usize,
+        is_header: bool,
+        apply_to: u8,
+        hf_para_idx: usize,
+        char_offset: usize,
+        options_json: &str,
+    ) -> Result<String, HwpError> {
+        let (field, value, created_at) = self.prepare_date_field(options_json)?;
+        let field_id = field.field_id;
+        let para = self.get_hf_paragraph_mut(section_idx, is_header, apply_to, hf_para_idx)?;
+        let inserted_at = crate::document_core::queries::field_query::insert_date_field_model(
+            para,
+            char_offset,
+            field,
+            &value,
+        )?;
+        if let Some(created_at) = created_at {
+            self.update_document_summary(
+                crate::document_core::queries::document_info::DocumentSummary {
+                    created_at: Some(created_at),
+                    ..Default::default()
+                },
+            );
+        }
+        self.reflow_hf_paragraph(section_idx, is_header, apply_to, hf_para_idx);
+        self.sync_master_page_edit(section_idx, apply_to);
+        self.document.sections[section_idx].raw_stream = None;
+        self.mark_section_dirty(section_idx);
+        self.paginate_if_needed();
+        let length = value.chars().count();
+        self.event_log
+            .push(DocumentEvent::HeaderFooterTextReplaced {
+                section: section_idx,
+                is_header,
+                apply_to,
+                start_para: hf_para_idx,
+                start_offset: inserted_at,
+                end_para: hf_para_idx,
+                end_offset: inserted_at,
+                inserted_end_para: hf_para_idx,
+                inserted_end_offset: inserted_at + length,
+            });
+        Ok(serde_json::json!({"ok":true,"fieldId":field_id,"charOffset":inserted_at+length,"insertedAt":inserted_at,"insertedLength":length}).to_string())
     }
 
     /// 머리말/꼬리말 마당(템플릿)을 적용한다.
@@ -1435,14 +1509,14 @@ impl DocumentCore {
         if layout == 4 || layout == 5 {
             let section = &self.document.sections[section_idx];
             let page_def = &section.section_def.page_def;
-            let text_width =
-                page_def.width as i32 - page_def.margin_left as i32 - page_def.margin_right as i32;
+            let text_width = page_def.layout_stored_body_width();
 
             let new_td = TabDef {
                 raw_data: None,
                 attr: 0,
                 tabs: vec![TabItem {
                     position: text_width as u32,
+                    hwpx_case_position_char: false,
                     tab_type: 1, // 오른쪽 정렬 탭
                     fill_type: 0,
                 }],
@@ -1499,9 +1573,9 @@ fn is_hf_field_marker(ch: char) -> bool {
     matches!(ch, '\u{0015}'..='\u{0017}')
 }
 
-/// 저장할 문서에 머리말/꼬리말 필드 마커가 있는지 — 없으면 저장 사본을 만들 필요가 없다.
+/// 저장할 문서에 머리말/꼬리말·바탕쪽 필드 마커가 있는지 — 없으면 저장 사본을 만들 필요가 없다.
 pub(crate) fn has_header_footer_field_markers(document: &crate::model::document::Document) -> bool {
-    document
+    let header_footer = document
         .sections
         .iter()
         .flat_map(|section| section.paragraphs.iter())
@@ -1510,11 +1584,52 @@ pub(crate) fn has_header_footer_field_markers(document: &crate::model::document:
             Control::Header(header) => header.paragraphs.as_slice(),
             Control::Footer(footer) => footer.paragraphs.as_slice(),
             _ => &[],
-        })
+        });
+    let master_pages = document
+        .sections
+        .iter()
+        .flat_map(|section| section.section_def.master_pages.iter())
+        .flat_map(|master| master.paragraphs.iter());
+    header_footer
+        .chain(master_pages)
         .any(|para| para.text.chars().any(is_hf_field_marker))
 }
 
+/// 필드 마커를 낮출 문단: 머리말/꼬리말, 그다음 바탕쪽.
+///
+/// 바탕쪽은 두 곳에 있다. HWPX 저장과 HWP 확장 바탕쪽은 구역의 `section_def` 를, HWP 기본
+/// 바탕쪽은 문단 안 구역 정의 컨트롤 사본을 쓴다(`sync_master_page_edit` 가 맞춰 둔다).
+/// 두 사본을 모두 낮춰야 어느 형식으로 저장해도 필드가 남는다.
+fn hf_field_paragraphs_mut(document: &mut crate::model::document::Document) -> Vec<&mut Paragraph> {
+    let mut header_footer = Vec::new();
+    let mut master_pages = Vec::new();
+    for section in &mut document.sections {
+        for master in &mut section.section_def.master_pages {
+            master_pages.extend(master.paragraphs.iter_mut());
+        }
+        for ctrl in section
+            .paragraphs
+            .iter_mut()
+            .flat_map(|para| para.controls.iter_mut())
+        {
+            match ctrl {
+                Control::Header(header) => header_footer.extend(header.paragraphs.iter_mut()),
+                Control::Footer(footer) => header_footer.extend(footer.paragraphs.iter_mut()),
+                Control::SectionDef(section_def) => {
+                    for master in &mut section_def.master_pages {
+                        master_pages.extend(master.paragraphs.iter_mut());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    header_footer.extend(master_pages);
+    header_footer
+}
+
 /// 저장 사본의 머리말/꼬리말 필드 마커를 한컴이 만든 머리말과 같은 컨트롤로 바꾼다.
+/// 바탕쪽 문단도 같은 편집 API로 마커를 받으므로 함께 바꾼다(#9873).
 ///
 /// 편집 중에는 필드가 마커 한 글자다 — 되돌리기(#3212)·캐럿(#3216)·파일 이름 갱신(#1144)이
 /// 모두 그 한 글자에 기대므로 편집 문서는 그대로 두고 저장 사본에서만 바꾼다. 마커를 그대로
@@ -1543,17 +1658,7 @@ pub(crate) fn lower_header_footer_field_markers(
     }
     let mut next_field_id = max_field_id.saturating_add(1);
 
-    let hf_paragraphs = document
-        .sections
-        .iter_mut()
-        .flat_map(|section| section.paragraphs.iter_mut())
-        .flat_map(|para| para.controls.iter_mut())
-        .flat_map(|ctrl| match ctrl {
-            Control::Header(header) => header.paragraphs.iter_mut(),
-            Control::Footer(footer) => footer.paragraphs.iter_mut(),
-            _ => Default::default(),
-        });
-    for para in hf_paragraphs {
+    for para in hf_field_paragraphs_mut(document) {
         let markers: Vec<(usize, char)> = para
             .text
             .chars()
