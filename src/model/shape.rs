@@ -1155,6 +1155,29 @@ pub struct GroupShape {
     pub children: Vec<ShapeObject>,
     /// 캡션
     pub caption: Option<Caption>,
+    /// HWPX로 다시 저장할 때 `children` 사이의 제자리에 쓸 원문 개체. 원본 순서대로 놓인다.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preserved_children: Vec<PreservedGroupChild>,
+}
+
+impl GroupShape {
+    /// 이 묶음이나 안쪽 묶음에 원문으로만 보관한 자식이 있는지 여부.
+    pub fn has_preserved_children(&self) -> bool {
+        !self.preserved_children.is_empty()
+            || self
+                .children
+                .iter()
+                .any(|c| matches!(c, ShapeObject::Group(g) if g.has_preserved_children()))
+    }
+}
+
+/// 그리지는 못하지만 원문을 보관하는 묶음 자식(`hp:textart`, `hp:unknownObj`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PreservedGroupChild {
+    /// 원문 앞에 놓인 `children`의 개수.
+    pub after_children: usize,
+    /// 요소 전체의 원문.
+    pub xml: String,
 }
 
 /// 캡션 정보
@@ -1172,6 +1195,8 @@ pub struct Caption {
     pub max_width: HwpUnit,
     /// 캡션 폭에 마진 포함 여부 (가로 방향일 때만 사용)
     pub include_margin: bool,
+    /// 줄바꿈 방식 (LIST_HEADER bit 19~20: 0 BREAK, 1 SQUEEZE, 2 KEEP). 셀의 `line_wrap` 과 같다.
+    pub line_wrap: u8,
     /// 문단 리스트
     pub paragraphs: Vec<Paragraph>,
 }
@@ -1335,6 +1360,17 @@ pub enum OleDrawingAspect {
     DocPrint,
 }
 
+/// OLE 개체 종류 (HWP5 표 119 bit 16~21, HWPX `hp:ole@objectType`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub enum OleObjectType {
+    #[default]
+    Unknown,
+    Embedded,
+    Link,
+    Static,
+    Equation,
+}
+
 /// OLE 개체 (HWPTAG_SHAPE_COMPONENT_OLE)
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct OleShape {
@@ -1350,6 +1386,12 @@ pub struct OleShape {
     pub flags: u8,
     /// 표시 방식
     pub drawing_aspect: OleDrawingAspect,
+    /// 개체 종류
+    pub object_type: OleObjectType,
+    /// 모니커 할당 여부 (HWPX `hasMoniker`)
+    pub has_moniker: bool,
+    /// 수식 OLE 의 기준선. HWP5 bit 9~15 와 HWPX `eqBaseLine` 이 같은 값을 쓴다(0 은 기본값).
+    pub eq_baseline: u8,
     /// BinData 참조 ID (`BinData/BIN000N.OLE`)
     pub bin_data_id: u32,
     /// 프리뷰 이미지 (단계 4 이후 선택적 채움)
@@ -1377,6 +1419,74 @@ pub struct OleShape {
     /// 원산 파일 실측: id=2141242094 / instid=1067500271). 종전에는 `instid` 만
     /// 파싱해 재방출 `id` 가 instance_id(또는 "0")로 되쓰였다. HWP5 출신은 None.
     pub hwpx_ole_id: Option<u32>,
+}
+
+impl OleShape {
+    /// HWP5 OLE 속성(표 119)에서 모델이 해석하는 자리: 표시 방식·모니커·기준선·개체 종류.
+    const HWP5_PROPERTY_MASK: u32 = 0x003F_FFFF;
+
+    /// HWP5 OLE 속성(표 119)을 모델 필드로 옮긴다.
+    pub(crate) fn apply_hwp5_property(&mut self, property: u32) {
+        self.drawing_aspect = match property & 0xFF {
+            2 => OleDrawingAspect::Thumbnail,
+            4 => OleDrawingAspect::Icon,
+            8 => OleDrawingAspect::DocPrint,
+            _ => OleDrawingAspect::Content,
+        };
+        self.has_moniker = property & (1 << 8) != 0;
+        self.eq_baseline = ((property >> 9) & 0x7F) as u8;
+        self.object_type = match (property >> 16) & 0x3F {
+            1 => OleObjectType::Embedded,
+            2 => OleObjectType::Link,
+            3 => OleObjectType::Static,
+            4 => OleObjectType::Equation,
+            _ => OleObjectType::Unknown,
+        };
+    }
+
+    /// 모델 필드로 HWP5 OLE 속성(표 119)을 만든다. 해석하지 않는 비트는 읽은 레코드의 값을
+    /// 잇고, 모델이 읽은 값 그대로면 원본 속성을 그대로 돌려준다.
+    pub(crate) fn hwp5_property(&self) -> u32 {
+        let source = self
+            .raw_tag_data
+            .first_chunk::<4>()
+            .map(|bytes| u32::from_le_bytes(*bytes));
+        if let Some(property) = source {
+            let mut decoded = OleShape::default();
+            decoded.apply_hwp5_property(property);
+            if (
+                decoded.drawing_aspect,
+                decoded.has_moniker,
+                decoded.eq_baseline,
+                decoded.object_type,
+            ) == (
+                self.drawing_aspect,
+                self.has_moniker,
+                self.eq_baseline,
+                self.object_type,
+            ) {
+                return property;
+            }
+        }
+        let aspect: u32 = match self.drawing_aspect {
+            OleDrawingAspect::Content => 1,
+            OleDrawingAspect::Thumbnail => 2,
+            OleDrawingAspect::Icon => 4,
+            OleDrawingAspect::DocPrint => 8,
+        };
+        let object_type: u32 = match self.object_type {
+            OleObjectType::Unknown => 0,
+            OleObjectType::Embedded => 1,
+            OleObjectType::Link => 2,
+            OleObjectType::Static => 3,
+            OleObjectType::Equation => 4,
+        };
+        source.unwrap_or(0) & !Self::HWP5_PROPERTY_MASK
+            | aspect
+            | u32::from(self.has_moniker) << 8
+            | u32::from(self.eq_baseline & 0x7F) << 9
+            | object_type << 16
+    }
 }
 
 #[cfg(test)]
