@@ -82,6 +82,10 @@ pub struct Paragraph {
     /// 각 항목은 해당 LineSeg의 text_start와 결합하며, 줄 교체 시 함께 교체한다.
     #[serde(skip_serializing)]
     pub layout_space_metrics: Vec<(u32, SpaceMetric)>,
+    /// 현재 칸 줄이 문서를 열 때 만든 것인가(원본에 줄이 없거나 낡은 문단). 이 세션의 편집이 다시
+    /// 나눈 줄과 구분해, 편집하지 않은 표의 저장 높이를 지킨다. 줄을 교체하면 지우며 직렬화하지 않는다.
+    #[serde(skip_serializing)]
+    pub layout_lines_from_load: bool,
     /// 정규화가 개체 흐름에서 이미 확정한 줄 기하. 파일의 저장 줄 권위와 구분한다.
     /// 재조판 입력을 무효화하거나 줄을 교체하면 지우며, 직렬화하지 않는다.
     #[serde(skip_serializing)]
@@ -477,6 +481,14 @@ impl LineSeg {
                 == Self::TAG_MISSING_LINESEG_PLACEHOLDER
     }
 
+    /// 글자 크기로 만든 줄 상자인가. 그런 상자의 기준선은 높이의 85%다.
+    ///
+    /// 글꼴 테두리로 만든 줄은 기준선 비율이 다르다(12pt 글의 줄 1561, 기준선 1211). 그런 줄은
+    /// 글자 크기보다 커도 옛 값이 아니다.
+    pub(crate) fn is_em_box(&self) -> bool {
+        (i64::from(self.baseline_distance) - i64::from(self.line_height) * 85 / 100).abs() <= 1
+    }
+
     /// 페이지의 첫 줄인지 여부
     pub fn is_first_line_of_page(&self) -> bool {
         self.tag & Self::TAG_FIRST_LINE_OF_PAGE != 0
@@ -586,7 +598,7 @@ impl MarkpenMark {
 ///
 /// 두 서식기 모두 "데이터 없음"을 폭 0 으로 적는다 — HWP5 이진은
 /// `[0, 0, 0, 0, 0, 0, 0x0009]`, HWPX 는 `<hp:tab width="0" leader="0" type="1"/>`.
-/// 한컴이 만든 실제 탭은 폭 0 이 될 수 없어(시각 효과가 없다) 안전한 신호다.
+/// 반면 HWPX의 명시적 type=0, width=0은 저장 폭이 있는 탭이다.
 /// 종전에는 두 파서가 이 항목을 **버려서** 뒤 탭의 확장이 순번으로 밀렸다 —
 /// 자리만 채우고 소비자가 이 술어로 걸러 `TabDef` 기준 재계산을 택한다.
 pub fn tab_ext_is_placeholder(ext: &[u16; 7]) -> bool {
@@ -1152,6 +1164,7 @@ impl Paragraph {
         self.source_terminal_inline_shape_line = None;
         self.layout_float_band = false;
         self.layout_space_metrics.clear();
+        self.layout_lines_from_load = false;
         // A fresh vector has no renderer-appended suffix and cannot reuse a
         // source-position snapshot owned by the replaced rows.
         self.layout_only_fill_lines = 0;
@@ -1987,6 +2000,16 @@ impl Paragraph {
         new_text: &str,
         after_inline_control: bool,
     ) -> usize {
+        self.insert_text_at_stream_offset(char_offset, new_text, after_inline_control, None)
+    }
+
+    fn insert_text_at_stream_offset(
+        &mut self,
+        char_offset: usize,
+        new_text: &str,
+        after_inline_control: bool,
+        replacement_start: Option<u32>,
+    ) -> usize {
         if new_text.is_empty() {
             return char_offset.min(self.text.chars().count());
         }
@@ -2267,6 +2290,10 @@ impl Paragraph {
             } else {
                 utf16_insert_pos
             };
+
+        // 값을 바꿀 때는 삭제 전 첫 글자의 위치가 시작·끝 슬롯 사이의 정확한 원점이다.
+        // 삭제 뒤 같은 글자 위치에 모인 슬롯들로 다시 추론하면 앞이나 뒤에 놓일 수 있다.
+        let utf16_insert_pos = replacement_start.unwrap_or(utf16_insert_pos);
 
         // HWP5 특수 빈칸 제어 코드(0x001F 고정폭 빈칸, 0x001E 묶음 빈칸)는 IR 표준
         // 표시 문자(U+2007, U+00A0)로 정규화하되 각 제어 표기 출처를 유지한다.
@@ -3228,6 +3255,7 @@ impl Paragraph {
             char_shapes: new_char_shapes,
             line_segs: new_line_segs,
             layout_space_metrics: Vec::new(),
+            layout_lines_from_load: false,
             hwp3_saved_space_corrections: Vec::new(),
             layout_object_projection: false,
             source_terminal_inline_shape_line: None,
@@ -3735,6 +3763,54 @@ impl Paragraph {
             .collect();
     }
 
+    /// 필드 값과 양쪽 표지의 글자 모양을 한 번에 옮긴다. 지우고 넣는 사이에
+    /// 값과 끝 표지가 같은 위치에 모이면 일반 삭제의 중복 제거로 한쪽을 잃는다.
+    /// #7866처럼 글자는 순번대로 잇고, 끼어 있는 슬롯은 place와 같이 새 값 뒤로 보낸다.
+    fn take_field_replacement_shapes(
+        &mut self,
+        at: usize,
+        old: &[char],
+        value: &str,
+    ) -> Option<(u32, Vec<CharShapeRef>)> {
+        let offsets = self.char_offsets.get(at..at + old.len())?;
+        let &first = offsets.first()?;
+        let mut inserted_units = 0u32;
+        let mut starts = Vec::with_capacity(old.len());
+        for (ordinal, ch) in value.chars().enumerate() {
+            if ordinal < old.len() {
+                starts.push(first.checked_add(inserted_units)?);
+            }
+            inserted_units = inserted_units.checked_add(Self::char_stream_len(ch))?;
+        }
+        let mut shapes = std::mem::take(&mut self.char_shapes);
+        let mut ordinal = 0;
+        let mut removed_units = 0;
+        shapes.retain_mut(|shape| {
+            let pos = shape.start_pos;
+            if pos < first {
+                return true;
+            }
+            while ordinal < offsets.len() && offsets[ordinal] < pos {
+                removed_units += Self::char_stream_len(old[ordinal]);
+                ordinal += 1;
+            }
+            if offsets.get(ordinal) == Some(&pos) {
+                let Some(&start) = starts.get(ordinal) else {
+                    return false;
+                };
+                shape.start_pos = start;
+            } else {
+                // 앞서 제거한 글자만 빼야 문자 사이·뒤의 제어 슬롯 폭이 남는다.
+                shape.start_pos = pos
+                    .saturating_sub(removed_units)
+                    .saturating_add(inserted_units);
+            }
+            true
+        });
+        shapes.sort_by_key(|shape| shape.start_pos);
+        Some((first, shapes))
+    }
+
     /// 글자 `char_offset..+delete_count` 를 `text` 로 바꾸고 실제로 지운 글자 수를 돌려준다.
     /// 누름틀 경계와 다른 컨트롤의 원시 슬롯은 바꾸기 전 자리를 지킨다.
     ///
@@ -3945,11 +4021,31 @@ impl Paragraph {
             }
         };
 
+        let replaces_field_value = active.is_some_and(|ci| {
+            ranges.iter().any(|range| {
+                range.control_idx == ci
+                    && range.start_char_idx == at
+                    && range.end_char_idx == at + deleted
+            })
+        });
+        let replacement = if replaces_field_value && deleted > 0 && inserted > 0 {
+            self.take_field_replacement_shapes(at, &chars[at..at + deleted], text)
+        } else {
+            None
+        };
         if deleted > 0 {
             self.delete_text_at(at, deleted);
         }
         if inserted > 0 {
-            self.insert_text_at_caret(at, text, after_inline_control);
+            self.insert_text_at_stream_offset(
+                at,
+                text,
+                after_inline_control,
+                replacement.as_ref().map(|(start, _)| *start),
+            );
+        }
+        if let Some((_, shapes)) = replacement {
+            self.char_shapes = shapes;
         }
         self.field_ranges = (ranges.iter().enumerate())
             .map(|(ri, r)| FieldRange {
