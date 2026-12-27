@@ -516,10 +516,20 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(len([r for r in window.worker.requests if r["op"] == "renderTiledRegion"]), 1)
         self.assertEqual(len(window.errors), 1)
 
+    def use_actual_canvas_device_scale(self, window):
+        # Match the mocked native view and tile frame to the screen used by Qt.
+        ratio = window.canvas.devicePixelRatioF()
+        window.state["config"]["deviceScale"] = ratio
+        window.view["state"]["config"]["deviceScale"] = ratio
+        window.view["visible"][0]["rasterScale"] = ratio
+        window.sync_visible_tiles()
+        return ratio
+
     def test_tile_paint_uses_actual_origin_and_clips_to_canonical_grid(self):
         window = self.tiled_window()
-        window.view["visible"][0]["pageRegion"].update(x=512, width=400)
-        window.view["visible"][0]["pageRect"]["x"] = -512
+        ratio = self.use_actual_canvas_device_scale(window)
+        window.view["visible"][0]["pageRegion"].update(x=512 / ratio, width=400 / ratio)
+        window.view["visible"][0]["pageRect"]["x"] = -512 / ratio
         window.sync_visible_tiles()
         window.render_next()
         row = b"\0\xff\0\xff" + b"\xff\0\0\xff" * 513
@@ -529,7 +539,8 @@ class AdapterTests(unittest.TestCase):
         window.show()
         self.app.processEvents()
         painted = window.canvas.grab().toImage()
-        self.assertEqual(painted.pixelColor(0, 20).name(), "#ff0000")
+        # QWidget coordinates are logical pixels, while QImage samples device pixels.
+        self.assertEqual(painted.pixelColor(0, round(20 * painted.devicePixelRatio())).name(), "#ff0000")
         self.assertEqual(window.tile_images.retained_bytes, 514 * 512 * 4)
 
     def test_dirty_close_cancel_keeps_document_and_worker(self):
@@ -1015,8 +1026,13 @@ class AdapterTests(unittest.TestCase):
                 window = self.idle_window(worker)
                 window.info = {"documentId": 7, "revision": 1}
                 if contents == "cleared":
+                    clipboard.setText("지우기 전")
+                    self.assertTrue(clipboard.mimeData().hasText())
                     clipboard.clear()
-                    self.assertIsNone(clipboard.mimeData())
+                    # Qt offscreen returns None. XCB retains a MIME object with no formats.
+                    cleared = clipboard.mimeData()
+                    if cleared is not None:
+                        self.assertEqual(cleared.formats(), [])
                 else:
                     mime = QMimeData()
                     if contents == "unsupported":
@@ -1329,13 +1345,16 @@ class AdapterTests(unittest.TestCase):
 
     def test_actual_widget_paint_accepts_owned_frame_and_page_rect(self):
         window = self.tiled_window()
+        self.use_actual_canvas_device_scale(window)
         window.render_next()
         self.complete_tile(window)
         window.worker.next_view = copy.deepcopy(window.view)
         window.show()
         self.app.processEvents()
         self.assertGreater(window.paint_count, 0)
-        self.assertEqual(window.canvas.grab().toImage().pixelColor(10, 20).name(), "#ff0000")
+        painted = window.canvas.grab().toImage()
+        ratio = painted.devicePixelRatio()
+        self.assertEqual(painted.pixelColor(round(10 * ratio), round(20 * ratio)).name(), "#ff0000")
 
     def test_next_queued_edit_uses_completed_revision(self):
         worker = IdleWorker()
@@ -1522,6 +1541,48 @@ class AdapterTests(unittest.TestCase):
         window.finished = True
         window.io.shutdown(wait=True)
         window.close()
+
+    def test_page_sizes_are_fetched_in_bounded_chunks_and_published_once(self):
+        worker = IdleWorker()
+        worker.max_page_sizes = 256
+        window = self.idle_window(worker)
+        window.info = {"documentId": 7, "revision": 1, "pageCount": 383}
+        window.loading_pages = True
+        published = []
+        window.rebuild_view = lambda: published.append(list(window.pages))
+        sizes = [{"width": i + 100, "height": 200} for i in range(383)]
+        window.load_page_size(0, len(sizes))
+        for first, count in ((0, 256), (256, 127)):
+            window.pump()
+            self.assertEqual(worker.requests[-1], {"op": "pageSizes", "target": window.target(),
+                                                   "firstPage": first, "pageCount": count})
+            self.assertEqual(window.pages, [])
+            self.assertEqual(published, [])
+            window.pending = None
+            window.step_done({"ok": True, "target": window.target(), "firstPage": first,
+                              "sizes": sizes[first:first + count]})
+        window.pump()
+        self.assertEqual(len(worker.requests), 2)
+        self.assertEqual(published, [sizes])
+        self.assertFalse(window.loading_pages)
+
+    def test_page_sizes_reject_incomplete_or_foreign_responses(self):
+        for change in ({"firstPage": 1}, {"sizes": []}, {"target": {"documentId": 7, "revision": 2}}):
+            with self.subTest(change=change):
+                worker = IdleWorker()
+                worker.max_page_sizes = 256
+                window = self.idle_window(worker)
+                window.info = {"documentId": 7, "revision": 1, "pageCount": 1}
+                window.loading_pages = True
+                window.load_page_size(0, 1)
+                window.pump()
+                window.pending = None
+                window.step_done({"ok": True, "target": window.target(), "firstPage": 0,
+                                  "sizes": [{"width": 100, "height": 200}], **change})
+                window.pump()
+                self.assertFalse(window.loading_pages)
+                self.assertEqual(window.pages, [])
+                self.assertEqual(window.errors, ["incomplete page geometry response"])
 
     def test_page_geometry_is_published_only_after_the_complete_batch(self):
         window = NativeWindow(None, worker=IdleWorker())

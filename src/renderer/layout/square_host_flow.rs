@@ -15,6 +15,7 @@ impl LayoutEngine {
         table_para_index: usize,
         wrap_around_paras: &[crate::renderer::pagination::WrapAroundPara],
         table_y_start: f64,
+        host_spacing_before: Option<f64>,
         table_y_end: f64,
         wrap_text_x: f64,
         wrap_text_width: f64,
@@ -108,7 +109,7 @@ impl LayoutEngine {
                         };
                         self.border_box_override
                             .set(Some((col_area.x, extended_width)));
-                        host_flow_end = Some(self.layout_partial_paragraph(
+                        host_flow_end = Some(self.layout_partial_paragraph_with_spacing_before(
                             tree,
                             col_node,
                             table_para,
@@ -118,14 +119,17 @@ impl LayoutEngine {
                                 && self.endnote_para_source_for(table_para_index).is_none(),
                             &wrap_area,
                             table_y_start,
-                            start_line,
-                            text_end_line,
+                            paragraph_layout::ParagraphLineRange::Partial {
+                                start: start_line,
+                                end: text_end_line,
+                            },
                             section_index,
                             table_para_index,
-                            None,
                             Some(bin_data_content),
                             None, // 표 호스트 어울림 문단 — 별도 wrap_anchor 메커니즘
+                            host_spacing_before,
                             Some(comp),
+                            false,
                         ));
                         self.border_box_override.set(prev_override);
                         // 어울림 문단은 항상 ↵ 표시 필요 — 부분 렌더링 시 is_para_end 강제 설정
@@ -219,9 +223,9 @@ impl LayoutEngine {
             // prefix 줄이 실제 표 밴드 바로 아래에 있어도 버리면 suffix가 그 줄을
             // 다시 그리지 않아 내용이 누락된다. 전체/후속 fragment의 범위 필터는
             // 유지하고, 첫 fragment가 소유하는 유한 prefix만 배치한다.
-            let owns_prefix =
+            let owns_stored_range =
                 wp.has_text && wp.end_line != usize::MAX && table_content_offset == 0.0;
-            if para_y < table_y_start - 1.0 || (!owns_prefix && para_y >= table_y_end) {
+            if para_y < table_y_start - 1.0 || (!owns_stored_range && para_y >= table_y_end) {
                 continue;
             }
 
@@ -236,6 +240,15 @@ impl LayoutEngine {
                 if start_line == end_line {
                     continue;
                 }
+                // 조판이 저장된 차선 전체를 소유시킨 문단은 같은 줄 구성을 사용한다.
+                // 띠의 폭으로 다시 조판하면 저장 줄의 문자 경계가 달라진다.
+                let stored_composition = comp.filter(|comp| {
+                    owns_stored_range
+                        && wp.start_line == 0
+                        && wp.end_line == para.line_segs.len()
+                        && comp.lines.len() == wp.end_line
+                        && comp.frame_geometry.is_none()
+                });
                 self.layout_partial_paragraph(
                     tree,
                     col_node,
@@ -249,10 +262,9 @@ impl LayoutEngine {
                     end_line,
                     section_index,
                     wp.para_index,
-                    None,
                     Some(bin_data_content),
                     None, // 표 호스트 어울림 문단 — 별도 wrap_anchor 메커니즘
-                    None,
+                    stored_composition,
                 );
                 // 어울림 문단은 항상 ↵ 표시 필요
                 force_para_end_on_last_run(col_node);
