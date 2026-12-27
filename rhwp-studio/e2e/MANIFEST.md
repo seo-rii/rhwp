@@ -16,16 +16,20 @@ e2e 스크립트의 **단일 권위 목록**이다. 파일 추가/변경/폐기 
 |------|------|------|------|------|------|------|
 | `ai-panel.test.mjs` | 상시 | active | AI 대화·문서 도구·명령 확인·스트리밍 및 오류 복구 | 합성 문서 | npm e2e:ai-panel | Anthropic 응답 가로채기, 실제 키·외부 API 미사용 |
 | `ai-providers.test.mjs` | 상시 | active | OpenAI·Gemini 연결·모델·전송 동의·도구 왕복·오류·문서 바이트 보존 | 합성 문서 | npm e2e:ai-providers | SSE 응답 가로채기, 실제 키·외부 API 미사용 |
+| `i18n-language-issue5852.test.mjs` | 상시 | active | #5852 브라우저 언어·저장된 선택·URL 우선순위 및 한·영 동일 문서 저장 바이트 | leading-space-box.hwpx | npm e2e:i18n-language | 격리 Chrome 프로필, 즉시 전환·편집 이력 및 문서 보존 (#10705) |
+| `i18n-live-locale-audit.test.mjs` | 상시 | active | #10707 동적 메뉴·AI·여백 메모·책갈피 기본 이름 양방향 전환 | 합성 문서 | npm e2e:i18n-live-locale-audit | 격리 Chrome 프로필 |
 | `ai-settings.test.mjs` | 상시 | active | AI 모델·키 설정·동의·암호화 저장·잠금·삭제 | 빈 문서 | npm e2e:ai-settings | Anthropic 응답 가로채기, 실제 키·외부 API 미사용 |
 | `standard-rapid-korean.test.mjs` | 상시 | active | #10041 일반 편집기에서 열 음절의 연속 조합 중 글자·캐럿 표시, 마지막 문단의 선택·복사 | 2025 행정업무운영 편람(최종).hwpx | 수동 | 383쪽 중 물리 2쪽, Chrome 합성 프레임과 단계별 화면 비교 |
 | `standard-next-page-issue10041.test.mjs` | 상시 | active | #10041 일반 편집기에서 쪽 경계의 입력과 Backspace 뒤 본문과 캐럿 갱신 | agri_vocational_education_report.hwp | 수동 | 물리 22·23쪽을 함께 표시하고 본문·캔버스·캐럿 대조, `--ime`으로 한글 조합 검사 |
 | `viewport-document-edit.test.mjs` | 상시 | active | #10041 뒤쪽 조판 중지 상태의 본문 조합·삭제·자동 저장·실행 취소·HWP와 HWPX 재열기·인쇄 | 2025 행정업무운영 편람(최종).hwpx, hwp3-sample14-hwp5.hwpx | 수동 | 화면 우선 편집기 |
+| `viewport-invalid-font-issue10689.test.mjs` | 상시 | active | #10689 손상 cmap 글꼴의 부분 조판 열기·정상 글꼴 대조와 전체 편집기 전환 | kps-ai.hwp, RHWPHostFixture-Regular.ttf | npm e2e:issue-10689 | 공개 합성 글꼴을 메모리에서 손상시켜 실제 FontFace 및 Worker 검증 |
 | `viewport-document-paint-timing.mjs` | 유틸 | active | 한 글자씩 입력할 때 Chrome 합성 프레임에서 글자·캐럿의 첫 표시 측정 | 호출한 입력 검사의 문서 | 수동 | viewport-document-edit.test.mjs의 --measure 옵션으로 실행 |
 | `viewport-document-priority.test.mjs` | 상시 | active | #10041 뒤쪽 글꼴·그림 지연 중의 편집과 편집 도중 보이기 시작한 다음 쪽 갱신 | 2025 행정업무운영 편람(최종).hwpx, hwp3-sample14-hwp5.hwpx, 합성 본문 | 수동 | 이전 요청 취소, 줄 추가 및 Backspace 뒤 픽셀 대조 |
 | `viewport-document-replacement.test.mjs` | 상시 | active | #10041 문서 교체 중 본문 입력 잠금과 열기 실패·취소 후 조합 및 캐럿 복원 | 2025 행정업무운영 편람(최종).hwpx, hwp3-sample14-hwp5.hwpx | 수동 | 교체 전 두 쪽의 본문을 HWPX에 저장해 확인 |
 | `side-panel.test.mjs` | 상시 | active | AI 도우미 패널 열기·닫기·폭·눈금자·선택문 보존 | 합성 문서 | npm e2e:side-panel | 실제 Studio DOM·키 입력 |
 | `canvaskit-periodic-borders-issue7998.test.mjs` | 상시 | active | #7998 주기 괘선의 CanvasKit dash 소비와 투명 프레임 무출력 | issue7998/periodic-borders/native-dot-widths.hwpx | 수동 | 실제 software CanvasKit·독립 Print 주기 대조 |
 | `control-only-table-selection-issue9866.test.mjs` | 상시 | active | #9866 글자 없는 문단의 여러 표를 논리 위치별로 선택 | `issue2020/passport_application_lawgo.hwp` | 수동 | 선택 범위별 표 영역 확인 |
+| `composition-overlay-keeps-glyph.test.mjs` | 상시 | active | 한글 조합 표시가 문서 글자의 크기·글꼴·자리를 유지하는지 화면 화소로 대조 | 새 문서 | 수동 | CDP IME 조합 사용 |
 | `continuous-highlighter.test.mjs` | 상시 | active | 연속 형광펜 모드: 블록 없이 색 선택 시 진입·드래그마다 칠·undo 단계·Esc/버튼 재클릭 종료·블록 있으면 즉시 적용·같은 색 다시 칠하면 지움(넓은 블록은 전체 칠함, 다른 색은 덮어씀, 본문·셀 안 선택) | 새 문서 | npm e2e:continuous-highlighter | dev server 필요 — run-with-vite.mjs 경유 |
 | `web-font-deadline.test.mjs` | 상시 | active | #8614 정상·실패·무응답 초기화와 문서 열기·늦은 완료·후속 편집 | 합성 문서·번들 테스트 글꼴·네트워크 응답 주입 | npm e2e:web-font-deadline | 자체 Vite·Chrome, output 아래 프로필 |
 | `command-error-contract.test.mjs` | 상시 | active | #8104 오류 복구·호스트 전달 계약 | 빈 문서·실패 주입 | 수동 | 내용·선택·history·dirty·후속 편집·MessagePort·세션 교체 |
@@ -42,6 +46,7 @@ e2e 스크립트의 **단일 권위 목록**이다. 파일 추가/변경/폐기 
 | `blogform.test.mjs` | 상시 | active | BlogForm_BookReview.hwp 누름틀 안내문 | BlogForm_BookReview.hwp | 수동 |  |
 | `body-char-format-batch-issue10604.test.mjs` | 상시 | active | #10604 본문 여러 문단 글자 서식의 batch 한 번 적용, 실행 취소·다시 실행, 문단 하나의 종전 경로, HWP·HWPX 재열기 | 새 문서 | npm e2e:issue-10604 | dev server 필요 — run-with-vite.mjs 경유 |
 | `body-outside-click-fallback.test.mjs` | 진단 | hold | 보류 ② 본문 외곽 클릭 fallback 결함 — 가설 (b) master page 글상자 hit 확정 e2e | hwpctl_Action_Table__v1.1.hwp | 수동 | legacy-name · 보류② 이슈 종속 |
+| `long-selection-visible-pages.test.mjs` | 상시 | active | 긴 본문 선택의 음영 계산 범위, 스크롤·배율·두 쪽 보기 뒤 보이는 쪽 음영, 선택 전체의 복사·지우기·실행 취소, 해제한 선택, 표가 밀려 문단·쪽 순서가 어긋난 문서, 표 상자의 쪽과 안쪽 표의 겹침 | 새 문서(900문단)·issue8842/1351000-201800239_hpv_cohort_final_report.hwp·hwpx/hancom-hwp/form-002.hwp | npm e2e:long-selection | dev server 필요 — run-with-vite.mjs 경유 |
 | `body-paragraph-restructure-metrics.test.mjs` | 상시 | active | 본문 Enter·문단 합치기의 글자 폭 조회 범위, 탭 문단·표 칸의 문서 전체 조회, 실행 취소·다시 실행, HWP·HWPX 재열기 | 새 문서 | npm e2e:paragraph-restructure | dev server 필요 — run-with-vite.mjs 경유 |
 | `body-plain-text-paste-issue8197.test.mjs` | 상시 | active | #8197 본문 400문단 배치, 형식별 재저장·복구·Undo/Redo·선택 대체 | 합성 평문 | 수동 | 실제 붙여넣기 이벤트와 WASM |
 | `bridge-lifecycle.test.mjs` | 상시 | active | Studio Bridge — 부모 페이지에서 createStudio 로 chrome·커맨드·hwpctrl 제어와 destroy 회수 | table-001.hwp | npm e2e:bridge |  |
@@ -78,9 +83,15 @@ e2e 스크립트의 **단일 권위 목록**이다. 파일 추가/변경/폐기 
 | `f11-same-place-fields.test.mjs` | 상시 | active | F11로 같은 자리 빈 누름틀을 나·가 차례로 고르고 고른 누름틀에 입력, 셀 누름틀 → 표 → 본문 누름틀 | 편집 API 합성 | 수동 | run-with-vite.mjs 경유, 실제 F11·문자 키 |
 | `issue-7989-7990-cell-selection-enter-format.test.mjs` | 상시 | active | #7989 F5/Shift 셀 범위 확장, #7990 Enter 후 글자모양 보존 | 새 문서·합성 표 | 수동 | 실제 키 입력과 HWP/HWPX 저장·재열기 |
 | `cell-block-delete-keys.test.mjs` | 상시 | active | 셀 블록 지우기 키 — Backspace/Delete 내용 지우기와 Cmd+Backspace/Cmd+E 구조 삭제 확인·Undo | — | npm e2e:cell-block-delete-keys | 합성 keydown, run-with-vite.mjs 경유 |
+| `cell-block-shape-shortcuts.test.mjs` | 상시 | active | F5 셀 블록에서 Ctrl+B·Alt+L·Alt+T가 블록을 둔 채 고른 칸 모두에 적용, 되돌리기 | 새 빈 문서 | 수동 | 실제 키와 대화상자 조작 |
+| `cell-border-inside.test.mjs` | 상시 | active | 셀 테두리/배경 창의 [안쪽]·[바깥쪽]이 고른 범위의 안쪽 선과 둘레를 따로 바꾸는지, 표 안의 표·되돌리기 포함 | 새 문서 | 수동 | — |
 | `cell-block-equalize-issue9767.test.mjs` | 상시 | active | #9767 본문·중첩 표 실제 F5 H/W 조작과 Undo 복원 | 새 빈 문서 | 수동 | 실제 키·Chromium |
 | `cell-plain-text-paste-issue6638.test.mjs` | 상시 | active | #6638 셀 평문 붙여넣기 빈 문단·끝 개행·커서·undo/redo 보존 | — | npm e2e:issue-6638 | 합성 paste 이벤트, OS 클립보드 미사용 |
+| `plain-text-paste-over-selection-undo.test.mjs` | 상시 | active | 고른 글 위에 서식 없는 글을 붙인 뒤 되돌리기 한 번에 고른 글까지 복원(본문·표 칸) | 새 빈 문서 | 수동 | 합성 paste 이벤트, OS 클립보드 미사용 |
 | `hwpjson-paste-in-cell-issue7943.test.mjs` | 상시 | active | #7943 표 칸 안에 한글 클립보드(문서 모델 주석이 든 HTML)를 붙이면 그 칸에 들어가고 캐럿이 칸에 남음·undo | — | npm e2e:issue-7943 | 합성 paste 이벤트, OS 클립보드 미사용 |
+| `paste-invisible-text-color.test.mjs` | 상시 | active | 외부 HTML 붙여넣기에서 흰 종이에 안 보이는 기본 글자색·어두운 배경 제거, 명시한 유채색 보존 | 새 빈 문서 | npm e2e:paste-invisible-text-color | 합성 paste 이벤트, OS 클립보드 미사용 |
+| `office-clipboard-objects.test.mjs` | 상시 | active | Word 의 RTF 그림 붙이기와, 본문을 드래그해 복사한 HTML 의 표·그림 보존과 순서 | 새 빈 문서 | npm e2e:office-clipboard-objects | 합성 paste·copy 이벤트, OS 클립보드 미사용 |
+| `toolbar-clipboard-buttons.test.mjs` | 상시 | active | 도구 상자 오려두기·복사하기·붙이기 단추와 편집 메뉴 붙이기, 클립보드 읽기 권한이 없을 때 내부 복사본 붙이기 | 새 빈 문서 | 수동 | 임시 headless 프로필의 실제 클립보드 |
 | `hwpjson-footer-issue9172.test.mjs` | 상시 | active | #9172 한컴 2020 실제 클립보드 문서 모델의 양쪽·짝수·홀수 꼬리말 붙여넣기, HWP/HWPX 두 번 저장·재열기 | 실제 CF_HTML fixture 3종 | npm e2e:issue-9172 | 실제 한컴 캡처 HTML을 Studio paste 이벤트로 입력 |
 | `command-palette.test.mjs` | 상시 | active | /커맨드 팔레트 | — | 수동 |  |
 | `content-loss-save-issue4430.test.mjs` | 상시 | active | Issue #4430/#5986 — serializer 내용 손실 보고의 명시 저장·fallback·암호 저장, 저장 실패의 보호 상태 보존 및 취소 무알림 계약 | test-image.hwpx | npm e2e:issue-4430-content-loss | fresh WASM 필수 · synthetic 보고서 주입 없음 |
@@ -99,6 +110,7 @@ e2e 스크립트의 **단일 권위 목록**이다. 파일 추가/변경/폐기 
 | `embed-save-ack.test.mjs` | 상시 | active | Task #2660 호스트 저장 완료 통지와 dirty/autosave 정리 계약 | footnote-01.hwp | 수동 |  |
 | `embed-password-save.test.mjs` | 상시 | active | #5987 암호 보호 저장, 리비전 확인, draft 수명, HWP5/HWPX 재열기와 HWP3 변환 | footnote-01.hwp, HWP3-password-123456.hwp | npm e2e:embed-password-save |  |
 | `embed-transport.test.mjs` | 상시 | active | Issue #2186 @rhwp/editor MessageChannel v1 iframe transport | — | npm e2e:embed |  |
+| `embed-init-failure.test.mjs` | 상시 | active | Studio WASM 초기화 실패를 `createEditor()`가 `STUDIO_INIT_FAILED`와 원인으로 거절하고 iframe을 정리 | — | npm e2e:embed-init-failure | wasm 요청을 끊어 실패 주입 |
 | `export-hwpx.test.mjs` | 상시 | active | Issue #557 — npm/editor RPC + Wrapper 에 exportHwpx / exportHwpVeri | — | 수동 |  |
 | `footnote-delete-confirm.test.mjs` | 상시 | active | #598 본문 각주 삭제 확인창/취소/Undo | footnote-01.hwp | 수동 |  |
 | `footnote-insert.test.mjs` | 상시 | active | footnote-01.hwp 각주 삽입 시 문단 위치 이상 확인 | footnote-01.hwp | 수동 |  |
@@ -175,6 +187,7 @@ e2e 스크립트의 **단일 권위 목록**이다. 파일 추가/변경/폐기 
 | `replay-issue10360.test.mjs` | 상시 | active | #10360 확대와 그림 재생 후 두 화면 경로의 픽셀 및 자원 조회 대조 | tac-img-02.hwpx, 3191107_leave_request_form.hwpx | 수동 | Canvas2D와 software CanvasKit에서 실제 브라우저 실행 |
 | `scroll-zoom-issue10360.test.mjs` | 상시 | active | #10360 1,000쪽 문서에서 가시 쪽 표시, 스크롤과 확대의 재생 횟수 확인 | 합성 1,000쪽 문서 | 수동 | 화면 경로별로 실행하고 시간은 관찰값으로 기록 |
 | `page-border-toggle.test.mjs` | 상시 | active | 쪽 테두리/배경 미리보기 버튼 토글 | — | 수동 |  |
+| `page-border-keeps-background.test.mjs` | 상시 | active | 테두리만 바꿔도 그림·그러데이션 쪽 배경 유지, 채우기 없음 선택과 되돌리기 | issue2816/imgbrush_total_page_fill.hwpx, basic/NewYear_s_Day.hwp | 수동 | 실제 대화상자 조작 |
 | `page-break.test.mjs` | 상시 | active | biz_plan.hwp 강제 쪽 나누기 / "5. 사업추진조직" 문단 앞에 쪽 나누기 삽입 후 페이지 재배치 확인 | biz_plan.hwp | 수동 |  |
 | `page-break-caret-reveal.test.mjs` | 상시 | active | Cmd+Enter 쪽 나누기 뒤 새 쪽 캐럿 DOM 재배치와 편집 영역 viewport 자동 스크롤 | — | npm e2e:page-break-caret | dev server 필요 — run-with-vite.mjs 경유 |
 | `page-key-scroll.test.mjs` | 상시 | active | PgUp/PgDn 쪽 단위 스크롤 — 건너뜀 없음·쪽 머리 착지·캐럿 추종·포커스 밖 동작 | biz_plan.hwp | npm e2e:page-key-scroll |  |
@@ -204,6 +217,7 @@ e2e 스크립트의 **단일 권위 목록**이다. 파일 추가/변경/폐기 
 | `page-virtualization-image-failure.test.mjs` | 상시 | active | #6042 실제 Chromium에서 첫 embedded-image decode 실패를 주입하고 PageRenderer fallback 뒤 scheduler·image job·flow layer 정착을 검사 | test-image.hwp | 수동 |  |
 | `run-render-diff.mjs` | 유틸 | active | render-diff CI 러너 (canvas/pdf diff 오케스트레이션) | — | npm+CI |  |
 | `run-with-vite.mjs` | 유틸 | active | Vite dev server 기동 + 임의 명령 실행 공용 러너 (VITE_URL 주입, 종료 코드 전파) | — | npm e2e:undo-depth |  |
+| `page-shortcut-browser-default.test.mjs` | 상시 | active | Ctrl+F·P·O 가 포커스 위치와 무관하게 Studio 명령을 한 번만 실행하고 브라우저 찾기·인쇄·파일 열기로 넘어가지 않음 | 새 문서 | npm e2e:page-shortcut | 실제 키 입력(CDP), run-with-vite.mjs 경유 |
 | `save-as-format.test.mjs` | 상시 | active | 저장 출력 포맷 선택 (file:save-as-hwp / file:save-as-hwpx) E2E — #1613 | biz_plan.hwp, hwpx/footnote-01.hwpx | 수동 |  |
 | `save-shortcut-browser-default.test.mjs` | 상시 | active | Ctrl+S 가 한글 IME 상태·포커스 위치와 무관하게 문서 저장으로 가고 브라우저 페이지 저장(HTML)으로 넘어가지 않음 | 새 문서 | npm e2e:save-shortcut | 실제 키 입력(CDP), run-with-vite.mjs 경유 |
 | `select-all-cmd-a.test.mjs` | 상시 | active | 한컴 정합 ⌘A — 본문 전체·셀 내용만·셀 블록 해제·표 하이라이트·포커스 밖 전역 경로·IME 키·전체 삭제 회귀 | 새 문서, hml/formatting_table.hml | npm e2e:select-all-cmd-a | dev server 필요 — run-with-vite.mjs 경유 |
@@ -214,6 +228,7 @@ e2e 스크립트의 **단일 권위 목록**이다. 파일 추가/변경/폐기 
 | `shift-end.test.mjs` | 상시 | active | shift-return.hwp Shift+End 블록 선택 | shift-return.hwp | 수동 |  |
 | `status-page-number.test.mjs` | 상시 | active | #5749 상태 표시줄 쪽 번호가 물리 순번이 아니라 문서 쪽번호를 따르는 계약 | 쪽기준.hwp | npm e2e:status-page-number |  |
 | `table-border-hover-resize-issue4117.test.mjs` | 상시 | active | #4117 셀 선택 모드 클릭 없이 표 경계 hover → 리사이즈 커서·드래그 동작 — 이동 스톰 60회 중 엔진 호출 ≤2 단정으로 task 2010 랙 재발 방지 | — | npm e2e:issue-4117-border-hover | dev server 필요 — run-with-vite.mjs 경유 |
+| `table-border-width-list.test.mjs` | 상시 | active | 셀 테두리/배경 창과 표/셀 속성 창의 테두리 굵기 목록이 5.0mm까지이고 저장된 굵은 선이 창에 보이는지 | 새 문서 | 수동 | — |
 | `table-delete-row-selection.test.mjs` | 상시 | active | 셀 드래그 선택 뒤 줄·칸·표 지우기에서 선택 하이라이트가 빈 공간에 남지 않음 | 새 문서 | npm e2e:table-delete-selection | 실제 마우스 드래그, run-with-vite.mjs 경유 |
 | `table-guide-grid-arrangement-issue7025.test.mjs` | 상시 | active | #7025 그리드 보기(두 쪽·맞쪽·여러 쪽)에서 표 리사이즈 안내선이 그 쪽의 실제 X 를 따르는지 — 마커 left 를 `getPageLeftResolved` 기준값과 대조하고 단일 열 공식으로 되돌아가면 실패 (#685 의 출력 축 잔여) | — | npm e2e:issue-7025-grid-overlay | dev server 필요 — run-with-vite.mjs 경유 |
 | `table-picture-resize-1282.test.mjs` | 상시 | active | E2E 테스트 (Issue #1282): 회전된 표 셀 내부 picture 리사이즈. | ta-pic-001-r-쪽영역안제한.hwp, ta-pic-001-r-쪽영역안제한 | 수동 |  |
@@ -239,6 +254,7 @@ e2e 스크립트의 **단일 권위 목록**이다. 파일 추가/변경/폐기 
 | `cross-section-selection.test.mjs` | 상시 | active | #7983 교차 구역 선택 변경 거절, 문서·선택·히스토리 보존 및 동일 구역 대조군 | hml/aligns.hml 기반 합성 2구역 | npm e2e:cross-section-selection | 구역 병합은 미지원 |
 | `undo-contracts.test.mjs` | 상시 | active | 편집 undo 계약 실동작 검증 (Task #2301), #7977 HF/FN 보조 평면 문자 입력·undo/redo, #7984 Unicode 원문 범위의 모두 바꾸기·undo/redo | — | npm e2e:undo |  |
 | `undo-delete-fragment-bytes.test.mjs` | 상시 | active | [#5769] 다문단 선택 삭제 조각 undo 저장 바이트 왕복 동일성 (Delete 키 → Ctrl+Z → exportHwp 대조) | — | npm e2e:undo-delete-fragment-bytes |  |
+| `undo-typing-stored-layout.test.mjs` | 상시 | active | 입력·한글 조합을 실행 취소·다시 실행·조합 취소한 뒤 저장된 줄 배치(쪽수)와 HWP 저장 바이트가 편집 전과 같음 | s-hwpx-02.hwpx, no-auto.hwp, extracted.hwp, tail_spacing.hwp | npm e2e:undo-typing-stored-layout | 실제 키 입력·CDP IME 조합 |
 | `undo-depth-issue5769.test.mjs` | 상시 | active | [#5769] 혼합 세션(선택 삭제+재입력 R라운드) 실효 undo 깊이 무축출 계약 — 슬롯 합 0·조각 경로 다수 라운드(≥⌈R/2⌉, 짧아진 문단은 refill 분기)·스택 전량 복원·새 문서 상태 복귀. 회귀 시 예산 축출로 ③④가 깨진다 | — | npm e2e:undo-depth | E2E_DEPTH_ROUNDS 로 스모크 |
 | `undo-object-selection.test.mjs` | 상시 | active | E2E: undo/redo 후 개체/표 선택 stale ref 해제 (Task #2303) /  / 계약: undo/r | — | npm e2e:undo-object-selection |  |
 | `unsaved-changes-guard.test.mjs` | 상시 | active | #886 저장되지 않은 변경사항 보호 모달 | — | npm e2e:unsaved-guard |  |
@@ -261,3 +277,5 @@ e2e 스크립트의 **단일 권위 목록**이다. 파일 추가/변경/폐기 
 | `char-outline-canvaskit.test.mjs` | 상시 | active | #8369 투명한 글자 외곽선·공통 점선 실제 CanvasKit 소비 | tests/fixtures/char_outline_types/outline.hwp | 수동 | software surface, 번들 Noto 효과 대조 |
 | `cell-block-font-editing-issues8137-8146.test.mjs` | 상시 | active | #8137·#8139·#8140·#8146 실제 셀 블록 복사·보호 칸·언어별 글꼴·IME/모달 | 새 빈 문서 | 수동 | 실제 키와 CDP IME 조합 |
 | `browser-local-program-layout-issues8143-8320.test.mjs` | 상시 | active | #8143·#8320 Canvas2D·CanvasKit 공통 원본 TrueType 전진 | `tests/fixtures/fonts/RHWPHostFixture-Regular.ttf` | 수동 | OS 설치 글꼴 없이 실제 900 HU 원본 전진을 검증 |
+| `special-space-shortcuts.test.mjs` | 상시 | active | 한컴 호환 고정폭 빈칸(반띄움: Win/Linux Ctrl+Space · macOS Alt+Space · 보조 Alt+Shift+Space, IME 유령 입력 중복 방지) · 묶음 빈칸(Ctrl+Alt+Space / Ctrl+Shift+Space) 입력·조판 폭·선택 치환·Undo/Redo(본문·머리말·각주)·복사/붙여넣기 출처 승계·선택 보호·HWPX `<hp:fwSpace/>`/`<hp:nbSpace/>` 및 HWP 왕복 | 새 문서 | npm e2e:special-space-shortcuts | dev server 필요 — run-with-vite.mjs 경유 |
+| `hangul-2022-shortcuts.test.mjs` | 상시 | active | 한컴 2022 단축키 번들(Alt+L/Ctrl+G,P 두벌식 오타 수정, Ctrl+K,E/M,K/M,F/M,T/M,E chord·IME·Escape 취소, Ctrl+F10, Alt+Shift+P/S, Ctrl+Shift+Insert, F5·표 개체 P, Ctrl+Shift+Delete 회귀 방지) | 새 문서 | npm e2e:hangul-2022-shortcuts | dev server 필요 — run-with-vite.mjs 경유 |

@@ -1,6 +1,7 @@
 //! 도형 생성/속성/그룹 native 명령 (object_ops 분할, #1904).
 
 pub(super) mod group_geometry;
+mod preserved_child;
 
 use super::MIN_SHAPE_SIZE;
 use crate::document_core::helpers::get_textbox_from_shape;
@@ -10,6 +11,25 @@ use crate::model::control::Control;
 use crate::model::event::DocumentEvent;
 use crate::model::paragraph::Paragraph;
 use crate::model::shape::{Caption, CaptionDirection, CaptionVertAlign, ShapeObject};
+
+/// The placement of an object stacked with the others of the section: a drawing object or a
+/// picture. Both draw in one order (plane, z order, path), so ordering one against the other
+/// has to see both.
+fn stacked_common(ctrl: &Control) -> Option<&crate::model::shape::CommonObjAttr> {
+    match ctrl {
+        Control::Shape(shape) => Some(shape.common()),
+        Control::Picture(picture) => Some(&picture.common),
+        _ => None,
+    }
+}
+
+fn stacked_common_mut(ctrl: &mut Control) -> Option<&mut crate::model::shape::CommonObjAttr> {
+    match ctrl {
+        Control::Shape(shape) => Some(shape.common_mut()),
+        Control::Picture(picture) => Some(&mut picture.common),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,7 +55,8 @@ enum ZOrderPair {
 impl ZOrderControlKind {
     fn matches(self, control: &Control) -> bool {
         match (self, control) {
-            (Self::Shape, Control::Shape(_)) => true,
+            // a picture stacks with the drawing objects under the same kind
+            (Self::Shape, Control::Shape(_) | Control::Picture(_)) => true,
             (Self::Equation, Control::Equation(equation)) => !equation.common.treat_as_char,
             _ => false,
         }
@@ -1651,17 +1672,18 @@ impl DocumentCore {
         target: (usize, usize),
     ) -> Result<Option<Vec<OrderedControl>>, HwpError> {
         let section = &self.document.sections[section_idx];
-        let Some(Control::Shape(shape)) = section
+        let Some(target_common) = section
             .paragraphs
             .get(target.0)
             .and_then(|para| para.controls.get(target.1))
+            .and_then(stacked_common)
         else {
             return Ok(None);
         };
-        if shape.common().treat_as_char {
+        if target_common.treat_as_char {
             return Ok(None);
         }
-        let plane = z_order_plane(shape.common().text_wrap);
+        let plane = z_order_plane(target_common.text_wrap);
         let same_plane = |common: &crate::model::shape::CommonObjAttr| {
             !common.treat_as_char && z_order_plane(common.text_wrap) == plane
         };
@@ -1715,9 +1737,11 @@ impl DocumentCore {
                     continue;
                 };
                 let (kind, common) = match control {
-                    Control::Shape(shape) => (ZOrderControlKind::Shape, shape.common()),
                     Control::Equation(eq) => (ZOrderControlKind::Equation, &eq.common),
-                    _ => continue,
+                    other => match stacked_common(other) {
+                        Some(common) => (ZOrderControlKind::Shape, common),
+                        None => continue,
+                    },
                 };
                 if same_plane(common) {
                     controls.push(OrderedControl {
@@ -1840,12 +1864,13 @@ impl DocumentCore {
             );
         }
 
-        // 구역 내 모든 Shape의 (z_order, para_idx, ctrl_idx) 수집
+        // 구역 내 모든 Shape·그림의 (z_order, para_idx, ctrl_idx) 수집 — 그림도 도형과 같은
+        // z 순서로 겹쳐 그려지므로(plane·z_order·경로) 한 줄에 세운다.
         let mut shape_infos: Vec<(i32, usize, usize)> = Vec::new();
         for (pi, para) in section.paragraphs.iter().enumerate() {
             for (ci, ctrl) in para.controls.iter().enumerate() {
-                if let Control::Shape(shape) = ctrl {
-                    shape_infos.push((shape.z_order(), pi, ci));
+                if let Some(common) = stacked_common(ctrl) {
+                    shape_infos.push((common.z_order, pi, ci));
                 }
             }
         }
@@ -1973,12 +1998,16 @@ impl DocumentCore {
         // z_order 변경: 대상 + 이웃
         {
             let section = &mut self.document.sections[section_idx];
-            if let Control::Shape(shape) = &mut section.paragraphs[para_idx].controls[control_idx] {
-                shape.common_mut().z_order = new_z;
+            if let Some(common) =
+                stacked_common_mut(&mut section.paragraphs[para_idx].controls[control_idx])
+            {
+                common.z_order = new_z;
             }
             if let Some((n_pi, n_ci, n_z)) = neighbor_change {
-                if let Control::Shape(shape) = &mut section.paragraphs[n_pi].controls[n_ci] {
-                    shape.common_mut().z_order = n_z;
+                if let Some(common) =
+                    stacked_common_mut(&mut section.paragraphs[n_pi].controls[n_ci])
+                {
+                    common.z_order = n_z;
                 }
             }
         }
@@ -2073,9 +2102,8 @@ impl DocumentCore {
         for &ZOrderPair::Object { ppi, ci, z, .. } in pairs {
             let control = &mut section.paragraphs[ppi as usize].controls[ci as usize];
             let common = match control {
-                Control::Shape(shape) => shape.common_mut(),
                 Control::Equation(equation) => &mut equation.common,
-                _ => unreachable!("개체 주소와 종류를 먼저 검증함"),
+                other => stacked_common_mut(other).expect("개체 주소와 종류를 먼저 검증함"),
             };
             common.z_order = z;
         }
@@ -2332,26 +2360,29 @@ impl DocumentCore {
     /// 회전을 렌더링 행렬에 합성한다. 묶음을 묶으면 손자 행렬(최상위 묶음 좌표계)도 함께 민다.
     fn place_group_child(child: &mut ShapeObject, x: i32, y: i32) {
         if let ShapeObject::Group(g) = child {
-            fn shift(children: &mut [ShapeObject], x: f64, y: f64) {
-                for c in children {
-                    let sa = c.shape_attr_mut();
-                    sa.group_level += 1;
-                    let lin = [
-                        sa.render_sx,
-                        sa.render_b,
-                        0.0,
-                        sa.render_c,
-                        sa.render_sy,
-                        0.0,
-                    ];
-                    let t = (sa.render_tx + x, sa.render_ty + y);
-                    DocumentCore::store_group_rendering(sa, t, lin, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            fn shift_rendering(sa: &mut crate::model::shape::ShapeComponentAttr, x: f64, y: f64) {
+                sa.group_level += 1;
+                let lin = [
+                    sa.render_sx,
+                    sa.render_b,
+                    0.0,
+                    sa.render_c,
+                    sa.render_sy,
+                    0.0,
+                ];
+                let t = (sa.render_tx + x, sa.render_ty + y);
+                DocumentCore::store_group_rendering(sa, t, lin, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            }
+            fn shift(group: &mut crate::model::shape::GroupShape, x: f64, y: f64) {
+                preserved_child::nest(group, |sa| shift_rendering(sa, x, y));
+                for c in &mut group.children {
+                    shift_rendering(c.shape_attr_mut(), x, y);
                     if let ShapeObject::Group(g) = c {
-                        shift(&mut g.children, x, y);
+                        shift(g, x, y);
                     }
                 }
             }
-            shift(&mut g.children, x as f64, y as f64);
+            shift(g, x as f64, y as f64);
         }
         let placement = group_geometry::placement(child, x as f64, y as f64);
         let sa = child.shape_attr_mut();
@@ -2550,6 +2581,7 @@ impl DocumentCore {
             },
             children,
             caption: None,
+            preserved_children: Vec::new(),
         };
 
         let group_obj = ShapeObject::Group(group);
@@ -2636,6 +2668,14 @@ impl DocumentCore {
         // GroupShape 추출
         match &para.controls[control_idx] {
             Control::Shape(s) => match s.as_ref() {
+                // 글맵시처럼 원문으로만 보관한 자식은 단독 개체로 옮길 수 없다. 풀면 사라지므로
+                // 문서를 고치기 전에 거절한다.
+                ShapeObject::Group(g) if g.has_preserved_children() => {
+                    return Err(HwpError::RenderError(
+                        "글맵시처럼 아직 편집할 수 없는 개체가 든 묶음은 풀 수 없습니다"
+                            .to_string(),
+                    ))
+                }
                 ShapeObject::Group(_) => {}
                 _ => {
                     return Err(HwpError::RenderError(
@@ -3004,7 +3044,7 @@ impl DocumentCore {
                 section.raw_stream = None;
                 document_end_changed |= document_end;
                 if index != edited {
-                    self.recompose_section(index);
+                    self.recompose_note_hosts(index, None);
                 }
             }
         }
@@ -3702,6 +3742,7 @@ mod resize_clamp_tests {
                 shape_attr: child_a.shape_attr().clone(),
                 children: vec![child_a, child_b],
                 caption: None,
+                preserved_children: Vec::new(),
             };
             group_ctrl_idx = ctrl_indices[1];
             para.controls.insert(

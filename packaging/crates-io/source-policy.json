@@ -109,7 +109,7 @@
     {
       "source": "vendor/svg2pdf",
       "published_name": "rhwp-svg2pdf",
-      "version": "0.13.0-rhwp.1",
+      "version": "0.13.0-rhwp.3",
       "include": [
         "Cargo.toml",
         "src/**",
@@ -119,11 +119,7 @@
         "NOTICE"
       ],
       "extra_repository_files": {},
-      "local_dependencies": [],
-      "published_origin": {
-        "source_sha": "4a765822988575099104c30081516b2bb7c4ddb5",
-        "archive_sha256": "74e743c35b8291f385f83f29b8f86ab37b3c289e1e5d165702b76751cec12a00"
-      }
+      "local_dependencies": []
     },
     {
       "source": "vendor/rhwp-codec-resource",
@@ -239,7 +235,7 @@
     {
       "source": "vendor/rhwp-pdf-import-backend",
       "published_name": "rhwp-pdf-import-backend",
-      "version": "0.3.78-rhwp.2",
+      "version": "0.3.78-rhwp.3",
       "include": [
         "Cargo.toml",
         "src/**",
@@ -261,11 +257,7 @@
         "rhwp-hayro-jbig2",
         "rhwp-hayro-jpeg2000",
         "rhwp-qcms"
-      ],
-      "published_origin": {
-        "source_sha": "981ce66b4183b13c1a3b5907e04a8969c8c42034",
-        "archive_sha256": "5b8831f27b9005d8ddf2fd4d6e7a9511c1caa0126deb56566b0e6094a32906d4"
-      }
+      ]
     },
     {
       "source": ".",
@@ -276,6 +268,34 @@
         "Cargo.lock",
         "build.rs",
         "src/**",
+        "!/src/renderer/equation/fixtures/**",
+        "!/src/agent/dsel/eval_tests.rs",
+        "!/src/diagnostics/layout_anomaly/tests/empty_carrier_off_canvas.rs",
+        "!/src/diagnostics/layout_anomaly/tests/layout_anomaly_tests.rs",
+        "!/src/emf/tests.rs",
+        "!/src/model/control/parameter_list_codec_tests.rs",
+        "!/src/model/control/tests.rs",
+        "!/src/model/paragraph/tests.rs",
+        "!/src/model/table/tests.rs",
+        "!/src/paint/builder/tests.rs",
+        "!/src/parser/body_text/tests.rs",
+        "!/src/parser/control/tests.rs",
+        "!/src/renderer/composer/lineseg_compare_tests.rs",
+        "!/src/renderer/composer/re_sample_gen.rs",
+        "!/src/renderer/composer/tests.rs",
+        "!/src/renderer/equation/parser_latex_compat_tests.rs",
+        "!/src/renderer/equation/tokenizer/tests.rs",
+        "!/src/renderer/layout/column_width_contract_tests.rs",
+        "!/src/renderer/layout/integration_tests.rs",
+        "!/src/renderer/layout/tests.rs",
+        "!/src/renderer/pagination/tests.rs",
+        "!/src/renderer/style_resolver/tests.rs",
+        "!/src/renderer/svg/tests.rs",
+        "!/src/serializer/cfb_writer/tests.rs",
+        "!/src/serializer/control/tests.rs",
+        "!/src/serializer/doc_info/tests.rs",
+        "!/src/wasm_api/tests/issue_7813_deferred_pagination.rs",
+        "!/src/wasm_api/tests.rs",
         "LICENSE",
         "THIRD_PARTY_LICENSES.md",
         "llms.txt",
@@ -283,12 +303,12 @@
         "assets/fonts/enclosed-pua-metrics.json",
         "assets/fonts/LatinModernMath-VariableOutline-subset.otf",
         "assets/fonts/MANIFEST-RHWP-LMM-VariableOutline.txt",
-        "assets/native-skia/RHWPParagraphMark-Regular.ttf",
-        "scripts/generate-paragraph-mark-font.py",
         "assets/fonts/licenses/*.txt",
         "assets/fonts/licenses/*.md",
         "assets/fonts/licenses/font-notices.json",
         "assets/fonts/licenses/HappinessSans-LICENSE.pdf",
+        "assets/native-skia/RHWPParagraphMark-Regular.ttf",
+        "scripts/generate-paragraph-mark-font.py",
         "assets/font-rules/font_rule_registry_v2.json",
         "data/font-metrics/nimbus-roman/**",
         "mydocs/manual/agent_knowledge_map.md",

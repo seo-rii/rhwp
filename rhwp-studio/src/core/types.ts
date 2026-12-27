@@ -460,7 +460,7 @@ export interface ParaProperties {
 export interface BorderLineInfo {
   /** 선 종류 (0=없음, 1=실선, 2=파선, 3=점선, ...) */
   type: number;
-  /** 선 굵기 (0-6) */
+  /** 선 굵기 번호 (0-15: 0.1mm-5.0mm) */
   width: number;
   /** 선 색상 (#rrggbb) */
   color: string;
@@ -1261,6 +1261,8 @@ export interface LayerTextStyle {
   shadowOffsets?: [number, number][];
   emboss?: boolean;
   engrave?: boolean;
+  /** 양각·음각일 때 본문보다 먼저 그릴 두 겹. 공통 paint가 정한 순서·간격(px)·색이다. */
+  reliefPasses?: { offset: number; color: string }[];
   /** producer가 확정한 첨자 크기와 본문 기준선에서의 이동이다. */
   scriptMetrics?: { fontSize: number; baselineShift: number };
   superscript?: boolean;
@@ -1316,6 +1318,9 @@ export interface LayerTextRunOp {
   puaGlyphCandidatesComplete?: boolean;
   /** Scalar index in the visible run and its shared measurement-selected paint family. */
   glyphPaintFamilies?: Array<[number, string]>;
+  /** 표시 문자열의 유니코드 스칼라 인덱스와 기준선 상대 좌표. 마지막 값은 안쪽 비율 또는 마름모 오른쪽 반폭. */
+  symbolInk?: Array<[index: number, shape: 'ellipse' | 'rectangle' | 'diamond' | 'ring' | 'frame',
+    cx: number, cy: number, rx: number, ry: number, detail: number]>;
   /** Run-local baseline offset from bbox.y when placement is absent. */
   baseline?: number;
   rotation?: number;

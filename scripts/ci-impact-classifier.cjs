@@ -203,6 +203,8 @@ function failClosedPathReason(filename) {
   }
   if (
     filename === 'scripts/frontend-canvas-gates.mjs'
+    || filename === 'scripts/ci_render_build_cache.py'
+    || filename === 'scripts/tests/test_ci_render_build_cache.py'
     || filename === 'scripts/ci-impact-classifier.cjs'
     || filename === 'scripts/tests/test_ci_impact_workflow.py'
     || filename === 'scripts/tests/ci-impact-classifier.test.cjs'
@@ -237,13 +239,6 @@ function isRustTestInputPath(filename) {
       RUST_TEST_FONT_PREFIXES.some((prefix) => filename.startsWith(prefix))
       && RUST_TEST_FONT_EXTENSIONS.some((extension) => filename.endsWith(extension))
     )
-  );
-}
-
-function isGymBenchmarkPath(filename) {
-  return (
-    filename.startsWith('gym/')
-    || /^scripts\/tests\/test_gym_.*\.py$/.test(filename)
   );
 }
 
@@ -375,11 +370,6 @@ function classifyChanges(input = {}) {
 
     if (isAllowedReviewReferenceFile(file)) {
       reviewOnlyCount += 1;
-      continue;
-    }
-
-    if (isGymBenchmarkPath(filename)) {
-      reasons.add('gym-benchmark');
       continue;
     }
 
