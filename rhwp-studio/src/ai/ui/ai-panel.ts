@@ -4,10 +4,11 @@
  * 준비 상태(키 없음 / 잠김 / 전송 동의 필요)에서는 안내와 단추 하나를, 준비되면 대화 화면을 보인다.
  * 모델 응답은 `message-render.ts` 로만 그린다 — 이 파일은 HTML 문자열을 다루지 않는다.
  */
-import { t } from '@/i18n/index.ts';
+import { t, bindLocaleText, localizeText } from '@/i18n/index.ts';
 import { showConfirm } from '@/ui/confirm-dialog';
 import type { AiContext } from '../ai-context.ts';
 import type { AgentRunResult } from '../agent/agent-loop.ts';
+import type { LayoutReviewReport } from '../agent/layout-review.ts';
 import type { ChatController, ProposalOutcome, ProposalPresenter } from '../agent/chat-controller.ts';
 import type { PickedFile, WriteProposal } from '../tools/write-tools.ts';
 import { modelsOf } from '../provider/models.ts';
@@ -28,14 +29,15 @@ export interface AiPanelHost {
 /** 빠른 동작. 선택 영역이 있을 때만 보인다. 프롬프트는 사용자 말로 보낸다. */
 const QUICK_ACTIONS = ['summarize', 'explain', 'proofread'] as const;
 
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string | (() => string)): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   node.className = className;
-  if (text !== undefined) node.textContent = text;
+  if (typeof text === 'function') bindLocaleText(node, text);
+  else if (text !== undefined) node.textContent = text;
   return node;
 }
 
-function button(className: string, label: string, onClick: () => void): HTMLButtonElement {
+function button(className: string, label: string | (() => string), onClick: () => void): HTMLButtonElement {
   const node = el('button', className, label);
   node.type = 'button';
   node.addEventListener('click', onClick);
@@ -100,7 +102,7 @@ class AssistantView {
 
   constructor() {
     this.root.setAttribute('aria-busy', 'true');
-    const pending = el('div', 'ai-msg-pending', t('ai.chat.thinking'));
+    const pending = el('div', 'ai-msg-pending', () => t('ai.chat.thinking'));
     this.root.append(pending);
   }
 
@@ -129,7 +131,7 @@ class AssistantView {
     }
     // 다음 글은 도구 뒤에 새 조각으로 이어진다.
     this.textPart = null;
-    const chip = el('span', 'ai-tool-chip', t(`ai.tool.${call.name}`));
+    const chip = el('span', 'ai-tool-chip', () => t(`ai.tool.${call.name}`));
     chip.dataset.state = 'running';
     this.toolsPart.append(chip);
     this.chips.set(call.id, chip);
@@ -138,6 +140,30 @@ class AssistantView {
   toolEnd(call: AiToolCall, isError: boolean): void {
     const chip = this.chips.get(call.id);
     if (chip) chip.dataset.state = isError ? 'error' : 'done';
+  }
+
+  layoutReviewStart(): void {
+    const status = el('div', 'ai-msg-pending ai-layout-review-pending', () => t('ai.layoutReview.running'));
+    status.setAttribute('role', 'status');
+    this.root.append(status);
+  }
+
+  layoutReview(report: LayoutReviewReport): void {
+    const section = el('div', 'ai-msg-note ai-layout-review');
+    for (const warning of report.warnings) {
+      section.append(el('div', '', () => t(`ai.layoutReview.warning.${warning.kind}`, { p: warning.page })));
+    }
+    if (report.visual?.status === 'reviewed') {
+      const { pages, issues } = report.visual;
+      const heading = issues.length ? 'ai.layoutReview.findings' : 'ai.layoutReview.clean';
+      section.append(el('div', '', () => t(heading, { p: pages.join(', ') })));
+      for (const issue of issues) {
+        section.append(el('div', '', () => t('ai.layoutReview.detail', { p: issue.page, v: issue.detail })));
+      }
+    } else if (report.visual?.status === 'unavailable') {
+      section.append(el('div', '', () => t('ai.layoutReview.unavailable')));
+    }
+    this.root.append(section);
   }
 
   /** 변경 제안 카드. 사용자가 고르면(또는 자동 적용이면) `decision` 이 끝난다. */
@@ -150,7 +176,7 @@ class AssistantView {
     const loc = proposal.location;
     const coords = { section: (loc.section ?? 0) + 1, paragraph: (loc.paragraph ?? 0) + 1 };
     // 새 문서와 머리말·꼬리말은 본문 위치가 없다(머리말 종류는 요약에 보인다).
-    const where = ['create_document', 'set_header_footer', 'run_command', 'replace_all', 'page_setup', 'set_columns',
+    const where = () => ['create_document', 'set_header_footer', 'run_command', 'replace_all', 'page_setup', 'set_columns',
       'set_page_border', 'set_chart_data'].includes(proposal.tool) || (proposal.tool === 'insert_picture' && proposal.location.position === 'end')
       ? null
       : loc.field !== undefined ? t('ai.change.field', { name: loc.field })
@@ -158,9 +184,12 @@ class AssistantView {
           : loc.position === 'end' ? t('ai.change.atEnd')
             : loc.position === 'after' ? t('ai.change.after', coords)
               : t(loc.inTable ? 'ai.change.locationTable' : 'ai.change.location', coords);
-    const title = t(`ai.change.${proposal.tool}`);
-    card.append(el('div', 'ai-change-title', where ? `${title} · ${where}` : title));
-    const line = (className: string, label: string, mark: 'del' | 'ins', text: string) => {
+    card.append(el('div', 'ai-change-title', () => {
+      const title = t(`ai.change.${proposal.tool}`);
+      const location = where();
+      return location ? `${title} · ${location}` : title;
+    }));
+    const line = (className: string, label: string | (() => string), mark: 'del' | 'ins', text: string) => {
       const row = el('div', `ai-change-line ${className}`);
       row.append(el('span', 'ai-change-label', label), document.createTextNode(proposal.prefix));
       const changed = el(mark, `ai-change-${mark}`, text);
@@ -169,28 +198,28 @@ class AssistantView {
       return row;
     };
     if (proposal.tool === 'create_document') {
-      card.append(el('div', 'ai-change-line', t('ai.change.createNote')));
+      card.append(el('div', 'ai-change-line', () => t('ai.change.createNote')));
     } else if (proposal.tool === 'insert_paragraphs' || proposal.tool === 'insert_table') {
       card.append(line('ai-change-after', '+', 'ins', proposal.inserted));
     } else if (proposal.tool === 'insert_footnote') {
-      card.append(line('ai-change-after', t('ai.change.footnoteLabel'), 'ins', proposal.inserted));
+      card.append(line('ai-change-after', () => t('ai.change.footnoteLabel'), 'ins', proposal.inserted));
     } else if (proposal.tool === 'delete_paragraph') {
       card.append(line('ai-change-before', '−', 'del', proposal.removed));
     } else if (proposal.tool === 'page_setup' || proposal.tool === 'set_columns') {
-      card.append(el('div', 'ai-change-line', t('ai.change.pageSetupNote')));
+      card.append(el('div', 'ai-change-line', () => t('ai.change.pageSetupNote')));
     } else if (proposal.tool === 'insert_picture') {
-      card.append(el('div', 'ai-change-line', proposal.inserted ? t('ai.change.picturePurpose', { v: proposal.inserted }) : t('ai.change.pictureNote')));
+      card.append(el('div', 'ai-change-line', () => proposal.inserted ? t('ai.change.picturePurpose', { v: proposal.inserted }) : t('ai.change.pictureNote')));
     } else if (proposal.tool === 'set_chart_data') {
       card.append(
-        line('ai-change-before', t('ai.change.before'), 'del', proposal.removed),
-        line('ai-change-after', t('ai.change.afterLabel'), 'ins', proposal.inserted),
+        line('ai-change-before', () => t('ai.change.before'), 'del', proposal.removed),
+        line('ai-change-after', () => t('ai.change.afterLabel'), 'ins', proposal.inserted),
       );
     } else if (proposal.tool === 'set_page_border') {
-      card.append(el('div', 'ai-change-line', t('ai.change.pageBorderNote')));
+      card.append(el('div', 'ai-change-line', () => t('ai.change.pageBorderNote')));
     } else if (proposal.tool === 'insert_textbox' || proposal.tool === 'insert_field') {
       card.append(line('ai-change-after', '+', 'ins', proposal.inserted));
     } else if (proposal.tool === 'insert_equation') {
-      card.append(line('ai-change-after', t('ai.change.equationLabel'), 'ins', proposal.inserted));
+      card.append(line('ai-change-after', () => t('ai.change.equationLabel'), 'ins', proposal.inserted));
     } else if (['format_text', 'format_paragraph', 'set_list', 'apply_style', 'edit_table', 'run_command', 'format_cell',
       'set_table_border', 'set_cell_size', 'insert_hyperlink', 'add_bookmark', 'insert_shape', 'new_page_number']
       .includes(proposal.tool)) {
@@ -200,11 +229,14 @@ class AssistantView {
       card.append(target);
     } else {
       card.append(
-        line('ai-change-before', t('ai.change.before'), 'del', proposal.removed),
-        line('ai-change-after', t('ai.change.afterLabel'), 'ins', proposal.inserted),
+        line('ai-change-before', () => t('ai.change.before'), 'del', proposal.removed),
+        line('ai-change-after', () => t('ai.change.afterLabel'), 'ins', proposal.inserted),
       );
     }
-    if (proposal.format) card.append(el('div', 'ai-change-summary', formatSummary(proposal.format)));
+    if (proposal.format) {
+      const format = proposal.format;
+      card.append(el('div', 'ai-change-summary', () => formatSummary(format)));
+    }
     const actions = el('div', 'ai-change-actions');
     const status = el('div', 'ai-change-status');
     card.append(actions, status);
@@ -225,21 +257,21 @@ class AssistantView {
       input.type = 'file';
       input.accept = fileRequest.accept;
       input.hidden = true;
-      const pick = button('dialog-btn dialog-btn-primary ai-change-pick', t('ai.change.pickFile'), () => input.click());
-      const reject = button('dialog-btn ai-change-reject', t('ai.change.reject'), () => decide(false));
+      const pick = button('dialog-btn dialog-btn-primary ai-change-pick', () => t('ai.change.pickFile'), () => input.click());
+      const reject = button('dialog-btn ai-change-reject', () => t('ai.change.reject'), () => decide(false));
       const picked = el('div', 'ai-change-picked');
       input.addEventListener('change', () => {
         const file = input.files?.[0];
         if (!file) return;
         void readPickedImage(file).then((pickedFile) => {
           fileRequest.provide(pickedFile);
-          picked.textContent = t('ai.change.picked', { name: pickedFile.name, w: pickedFile.naturalWidth, h: pickedFile.naturalHeight });
+          localizeText(picked, 'ai.change.picked', { name: pickedFile.name, w: pickedFile.naturalWidth, h: pickedFile.naturalHeight });
           if (autoApply) { decide(true); return; }
           actions.replaceChildren(
-            button('dialog-btn dialog-btn-primary ai-change-apply', t('ai.change.apply'), () => decide(true)),
+            button('dialog-btn dialog-btn-primary ai-change-apply', () => t('ai.change.apply'), () => decide(true)),
             reject,
           );
-        }, () => { picked.textContent = t('ai.change.badImage'); });
+        }, () => { localizeText(picked, 'ai.change.badImage'); });
       });
       actions.append(pick, reject, input);
       card.insertBefore(picked, actions);
@@ -248,10 +280,10 @@ class AssistantView {
     } else if (autoApply) {
       decide(true);
     } else {
-      const apply = button('dialog-btn dialog-btn-primary ai-change-apply', t('ai.change.apply'), () => decide(true));
+      const apply = button('dialog-btn dialog-btn-primary ai-change-apply', () => t('ai.change.apply'), () => decide(true));
       // 한 응답에 변경이 여러 개면 하나씩 누르기 번거롭다 — 이 응답의 남은 변경까지 한 번에 승인한다.
-      const applyAll = button('dialog-btn ai-change-apply-all', t('ai.change.applyAll'), () => { onApplyAll(); decide(true); });
-      const reject = button('dialog-btn ai-change-reject', t('ai.change.reject'), () => decide(false));
+      const applyAll = button('dialog-btn ai-change-apply-all', () => t('ai.change.applyAll'), () => { onApplyAll(); decide(true); });
+      const reject = button('dialog-btn ai-change-reject', () => t('ai.change.reject'), () => decide(false));
       actions.append(apply, applyAll, reject);
       signal.addEventListener('abort', onAbort, { once: true });
       apply.focus();
@@ -262,7 +294,7 @@ class AssistantView {
         card.dataset.state = outcome;
         // 문서 교체는 undo 대상이 아니다 — 「Ctrl+Z 로 되돌릴 수 있음」을 보이지 않는다.
         const key = outcome === 'applied' && proposal.tool === 'create_document' ? 'ai.change.createdDocument' : `ai.change.${outcome}`;
-        status.textContent = message ? `${t(key)} — ${message}` : t(key);
+        bindLocaleText(status, () => message ? `${t(key)} — ${message}` : t(key));
       },
     };
   }
@@ -327,8 +359,8 @@ export class AiPanel {
 
     const head = el('div', 'ai-panel-head');
     this.modelLine = el('div', 'ai-panel-model');
-    const newChat = button('ai-icon-btn ai-new-chat', t('ai.chat.newChat'), () => this.newConversation());
-    const settings = button('ai-icon-btn ai-open-settings', t('ai.command.settings'), () => this.openSettings());
+    const newChat = button('ai-icon-btn ai-new-chat', () => t('ai.chat.newChat'), () => this.newConversation());
+    const settings = button('ai-icon-btn ai-open-settings', () => t('ai.command.settings'), () => this.openSettings());
     head.append(this.modelLine, newChat, settings);
 
     this.status = el('div', 'ai-panel-status');
@@ -340,13 +372,13 @@ export class AiPanel {
     this.log = el('div', 'ai-chat-log');
     this.log.setAttribute('role', 'log');
     this.log.setAttribute('aria-live', 'polite');
-    this.empty = el('p', 'ai-chat-empty', t('ai.chat.empty'));
+    this.empty = el('p', 'ai-chat-empty', () => t('ai.chat.empty'));
     this.log.append(this.empty);
 
     this.quick = el('div', 'ai-chat-quick');
     this.quick.hidden = true;
     for (const id of QUICK_ACTIONS) {
-      const quickButton = button('ai-quick-btn', t(`ai.quick.${id}`), () => { void this.send(t(`ai.quick.${id}.prompt`)); });
+      const quickButton = button('ai-quick-btn', () => t(`ai.quick.${id}`), () => { void this.send(t(`ai.quick.${id}.prompt`)); });
       quickButton.dataset.action = id;
       this.quick.append(quickButton);
     }
@@ -357,13 +389,16 @@ export class AiPanel {
     this.autoApplyToggle.type = 'checkbox';
     this.autoApplyToggle.className = 'ai-chat-auto-toggle';
     this.autoApplyToggle.addEventListener('change', () => this.ctx.updateSettings({ autoApply: this.autoApplyToggle.checked }));
-    autoRow.append(this.autoApplyToggle, document.createTextNode(t('ai.chat.autoApply')));
+    autoRow.append(this.autoApplyToggle, el('span', '', () => t('ai.chat.autoApply')));
     autoRow.title = t('ai.chat.autoApplyHint');
+    autoRow.dataset.i18nTitle = 'ai.chat.autoApplyHint';
 
     const compose = el('div', 'ai-chat-compose');
     this.input = el('textarea', 'ai-chat-input');
     this.input.rows = 3;
     this.input.placeholder = t('ai.chat.placeholder');
+    this.input.dataset.i18nPlaceholder = 'ai.chat.placeholder';
+    this.input.dataset.i18nAriaLabel = 'ai.chat.placeholder';
     this.input.setAttribute('aria-label', t('ai.chat.placeholder'));
     this.input.addEventListener('keydown', (event) => {
       // 한글 조합 중의 Enter 는 글자 확정이다 — 보내지 않는다.
@@ -372,7 +407,7 @@ export class AiPanel {
         void this.send(this.input.value);
       }
     });
-    this.sendButton = button('dialog-btn dialog-btn-primary ai-send-btn', t('ai.chat.send'), () => {
+    this.sendButton = button('dialog-btn dialog-btn-primary ai-send-btn', () => t('ai.chat.send'), () => {
       if (this.chat.busy) this.chat.stop();
       else void this.send(this.input.value);
     });
@@ -433,7 +468,7 @@ export class AiPanel {
 
     const settings = this.ctx.settings;
     const model = modelsOf(settings.provider).find((m) => m.id === settings.model)?.label ?? settings.model;
-    this.modelLine.textContent = t('ai.panel.modelLine', { provider: t(`ai.provider.${settings.provider}`), model });
+    bindLocaleText(this.modelLine, () => t('ai.panel.modelLine', { provider: t(`ai.provider.${settings.provider}`), model }));
 
     this.autoApplyToggle.checked = settings.autoApply;
     const ready = this.state === 'ready';
@@ -448,8 +483,8 @@ export class AiPanel {
         locked: ['ai.panel.lockedNotice', 'ai.panel.unlock'],
         consent: ['ai.panel.consentNotice', 'ai.panel.giveConsent'],
       } as const)[this.state as Exclude<AiPanelState, 'ready'>];
-      this.notice.textContent = t(notice);
-      this.action.textContent = t(action);
+      localizeText(this.notice, notice);
+      localizeText(this.action, action);
     }
   }
 
@@ -480,11 +515,11 @@ export class AiPanel {
       t('ai.consent.title'),
       t('ai.consent.message', { provider: t(`ai.provider.${provider}`) }),
     );
-    if (agreed) this.ctx.updateSettings({ consent: { at: new Date().toISOString(), provider } });
+    if (agreed) this.ctx.updateSettings({ consent: { at: new Date().toISOString(), provider, pageImages: true } });
   }
 
   private setBusy(busy: boolean): void {
-    this.sendButton.textContent = busy ? t('ai.chat.stop') : t('ai.chat.send');
+    localizeText(this.sendButton, busy ? 'ai.chat.stop' : 'ai.chat.send');
     this.sendButton.classList.toggle('ai-stop-btn', busy);
     this.root?.toggleAttribute('data-busy', busy);
     for (const quick of this.quick.querySelectorAll('button')) quick.disabled = busy;
@@ -526,6 +561,7 @@ export class AiPanel {
         onText: (delta) => { answer.appendText(delta); this.scrollToEnd(); },
         onToolStart: (call) => { answer.toolStart(call); this.scrollToEnd(); },
         onToolEnd: (call, toolResult) => answer.toolEnd(call, toolResult.isError),
+        onLayoutReviewStart: () => { answer.layoutReviewStart(); this.scrollToEnd(); },
       });
     } catch (error) {
       failure = error;
@@ -547,6 +583,7 @@ export class AiPanel {
           : t('ai.error.unknown'),
       } as const)[result.status];
       answer.finish(note, result.status === 'error' || result.status === 'refusal' ? 'error' : 'info');
+      if (result.layoutReview) answer.layoutReview(result.layoutReview);
       // 원인 진단용. 실패 정보에는 키가 없다.
       if (result.error) console.error('[AI] 요청 실패', result.error.reason, result.error.status ?? '', result.error.detail ?? '');
     } else {
@@ -576,7 +613,7 @@ export class AiPanel {
 
   private renderUsage(): void {
     const fmt = (n: number) => n.toLocaleString();
-    this.usageLine.textContent = t('ai.chat.usage', {
+    localizeText(this.usageLine, 'ai.chat.usage', {
       input: fmt(this.usage.inputTokens + this.usage.cacheReadTokens + this.usage.cacheWriteTokens),
       cached: fmt(this.usage.cacheReadTokens),
       output: fmt(this.usage.outputTokens),

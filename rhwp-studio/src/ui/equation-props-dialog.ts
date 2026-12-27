@@ -5,16 +5,16 @@ import type { CommandServices } from '@/command/types';
 import { EquationEditorDialog } from './equation-editor-dialog';
 import { enableDialogDrag } from './dialog-drag';
 
-import { t } from '../i18n/index.ts';
+import { t, getLocale } from '../i18n/index.ts';
 /** 탭 ID — 로직은 ID 로만 탭을 구분하고, 화면 글자는 TAB_LABELS 에서 가져온다 */
 type TabId = 'basic' | 'margin' | 'equation';
 
 const TAB_IDS: TabId[] = ['basic', 'margin', 'equation'];
 
 const TAB_LABELS: Record<TabId, string> = {
-  basic: t('dialog.equationProps.tab.basic'),
-  margin: t('dialog.equationProps.tab.margin'),
-  equation: t('dialog.equationProps.tab.equation'),
+  get basic() { return t('dialog.equationProps.tab.basic'); },
+  get margin() { return t('dialog.equationProps.tab.margin'); },
+  get equation() { return t('dialog.equationProps.tab.equation'); },
 };
 
 function hwpunitToMm(hu: number): number {
@@ -41,6 +41,7 @@ function hexToColorRef(hex: string): number {
 }
 
 export class EquationPropertiesDialog {
+  readonly locale = getLocale();
   private overlay!: HTMLDivElement;
   private dialog!: HTMLDivElement;
   private tabGroup!: HTMLDivElement;
@@ -221,7 +222,7 @@ export class EquationPropertiesDialog {
     panel.appendChild(sizeFs);
 
     const posFs = this.fieldset(t('dialog.equationProps.fieldset.label.x2c24e8'));
-    const treatAsChar = this.checkboxWithInput('글자처럼 취급', true, true);
+    const treatAsChar = this.checkboxWithInput(t('ui.equation.props.dialog.x58850d156'), true, true);
     this.treatAsCharInput = treatAsChar.input;
     posFs.appendChild(this.row('', treatAsChar.label));
     posFs.appendChild(this.row(t('dialog.equationProps.row.label.x6f3ec0'), this.wrapButton(), this.wrapButton(), this.wrapButton(), this.wrapButton(), this.label(t('dialog.equationProps.label.label')), this.select([t('dialog.equationProps.buildBasicPanel.label.xac51a1')], true)));
@@ -391,18 +392,18 @@ export class EquationPropertiesDialog {
   }
 
   private captionPositionLabel(): string {
-    if (!this.props?.hasCaption) return '없음';
+    if (!this.props?.hasCaption) return t('ui.equation.props.dialog.xd58fa73ad');
     switch (this.props.captionDirection) {
       case 'Top':
-        return '위';
+        return t('ui.equation.props.dialog.xb44963f67');
       case 'Bottom':
-        return '아래';
+        return t('ui.equation.props.dialog.xdb640e98b');
       case 'Left':
-        return '왼쪽';
+        return t('ui.equation.props.dialog.x2df94c844');
       case 'Right':
-        return '오른쪽';
+        return t('ui.equation.props.dialog.x16f66ac24');
       default:
-        return '없음';
+        return t('ui.equation.props.dialog.xd58fa73ad');
     }
   }
 

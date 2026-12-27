@@ -1,8 +1,8 @@
 //! 각주 내용 편집 관련 native 메서드
 
 use super::super::helpers::{
-    build_tab_def_from_json, json_has_border_keys, json_has_tab_keys, parse_json_i16_array,
-    parse_para_shape_mods,
+    build_tab_def_from_json, json_escape, json_has_border_keys, json_has_tab_keys,
+    parse_json_i16_array, parse_para_shape_mods,
 };
 use super::formatting::{para_shape_mods_affect_text_flow, restore_para_meta};
 use crate::document_core::DocumentCore;
@@ -615,8 +615,15 @@ impl DocumentCore {
             self.get_footnote_paragraph_mut(section_idx, para_idx, control_idx, fn_para_idx)?;
         // [Task #2337] undo 재삽입용 삭제 텍스트 확보 (HF 와 동일 방식 — char 슬라이스로
         // delete_text_at 클램핑과 동일 범위). 역연산 삭제 커맨드가 사용한다.
-        let deleted_text: String = fn_para.text.chars().skip(char_offset).take(count).collect();
-        fn_para.delete_text_at_removing_owned_controls(char_offset, count);
+        let actual_offset = char_offset.min(fn_para.text.chars().count());
+        let deleted_text: String = fn_para
+            .text
+            .chars()
+            .skip(actual_offset)
+            .take(count)
+            .collect();
+        let restore_text = fn_para.deleted_restore_text(actual_offset, count);
+        fn_para.delete_text_at_removing_owned_controls(actual_offset, count);
 
         self.reflow_footnote_paragraph(section_idx, para_idx, control_idx, fn_para_idx);
 
@@ -627,13 +634,22 @@ impl DocumentCore {
         self.event_log.push(DocumentEvent::TextDeleted {
             section: section_idx,
             para: para_idx,
-            offset: char_offset,
+            offset: actual_offset,
             count,
         });
+        let restore_field = if restore_text != deleted_text {
+            format!(
+                ",\"restoreText\":\"{}\"",
+                super::super::helpers::json_escape(&restore_text)
+            )
+        } else {
+            String::new()
+        };
         Ok(super::super::helpers::json_ok_with(&format!(
-            "\"charOffset\":{},\"deletedText\":\"{}\"",
-            char_offset,
-            super::super::helpers::json_escape(&deleted_text)
+            "\"charOffset\":{},\"deletedText\":\"{}\"{}",
+            actual_offset,
+            super::super::helpers::json_escape(&deleted_text),
+            restore_field
         )))
     }
 
@@ -812,7 +828,7 @@ pub(crate) fn note_info_json(ctrl: &Control, control_idx: usize) -> Result<Strin
     };
     let texts: Vec<String> = paragraphs
         .iter()
-        .map(|p| format!("\"{}\"", p.text.replace('\\', "\\\\").replace('"', "\\\"")))
+        .map(|p| format!("\"{}\"", json_escape(&p.text)))
         .collect();
     let total_len: usize = paragraphs.iter().map(|p| p.text.chars().count()).sum();
     Ok(format!(

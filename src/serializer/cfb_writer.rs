@@ -13,6 +13,7 @@ use std::io::Write;
 use crate::model::bin_data::BinDataContent;
 use crate::model::bin_data::{BinData, BinDataType, MAX_BIN_DATA_BYTES};
 use crate::model::document::{Document, Preview};
+use crate::model::document_compatibility::DocumentCompatibility;
 use crate::password_crypto::{encrypt_hwp5_stream, HWP5_ENCRYPT_VERSION};
 
 use super::body_text::serialize_section_for_version;
@@ -223,13 +224,21 @@ where
         };
     let mut form_id_allocator = None;
     let mut content_loss = ContentLossReport::new(SerializedFormat::Hwp);
+    // 구역을 나누면 같은 출처가 복제되고, 합치면 한쪽 출처가 사라질 수 있다.
+    // 실제로 내보낸 원본 이력만 제외해야 편집 전 경로별로 한 번씩 보고할 수 있다.
+    let mut lost_viewtext: std::collections::BTreeSet<_> = doc
+        .doc_info
+        .source_viewtext_sections
+        .iter()
+        .copied()
+        .collect();
     let memos =
         crate::model::section_tail::collect(&doc.sections, storage).map_err(storage_error)?;
     for (section_idx, section) in doc.sections.iter().enumerate() {
         let source_viewtext = section
             .raw_provenance
             .as_ref()
-            .is_some_and(|seal| seal.from_viewtext);
+            .filter(|seal| seal.from_viewtext);
         let tail: &[_] = if section_idx + 1 == doc.sections.len() {
             &memos
         } else {
@@ -267,7 +276,7 @@ where
             if prepared.raw_provenance_permits_reuse() {
                 let visible = crate::parser::tracked_viewtext::project(&bytes, &doc.doc_info)
                     .map_err(|error| SerializeError::UnsupportedInput(error.to_string()))?;
-                if source_viewtext || visible.is_some() {
+                if source_viewtext.is_some() || visible.is_some() {
                     // An unedited review stream belongs in ViewText. Reusing it
                     // as BodyText alone loses the distinction between current
                     // content and review history in a Hancom round trip.
@@ -283,12 +292,17 @@ where
                         Some(visible) => visible,
                         None => storage.copy_slice(&bytes).map_err(storage_error)?,
                     };
+                    if let Some(index) =
+                        source_viewtext.and_then(|seal| seal.viewtext_source_section)
+                    {
+                        lost_viewtext.remove(&index);
+                    }
                     viewtext_history.push((section_bytes_list.len(), bytes));
                     section_bytes_list.push(visible);
                     continue;
                 }
             }
-            if source_viewtext {
+            if source_viewtext.is_some_and(|seal| seal.viewtext_source_section.is_none()) {
                 record_viewtext_loss(&mut content_loss, section_idx, storage)?;
             }
             record_section_metadata(
@@ -301,7 +315,7 @@ where
             section_bytes_list.push(bytes);
             continue;
         }
-        if source_viewtext {
+        if source_viewtext.is_some_and(|seal| seal.viewtext_source_section.is_none()) {
             record_viewtext_loss(&mut content_loss, section_idx, storage)?;
         }
         let mut starts = Vec::with_capacity(split_starts.len() + 1);
@@ -353,6 +367,10 @@ where
             );
             section_bytes_list.push(bytes);
         }
+    }
+
+    for index in lost_viewtext {
+        record_viewtext_loss(&mut content_loss, index as usize, storage)?;
     }
 
     // 2. DocInfo 직렬화 — DOCUMENT_PROPERTIES.section_count 는 **실제로 방출한
@@ -408,6 +426,20 @@ where
     let mut extra_streams = storage
         .clone_record(&doc.extra_streams)
         .map_err(storage_error)?;
+    if let Some(tail) = doc.doc_info.hwpx_head_tail.as_deref() {
+        extra_streams.retain(|(path, _)| path != DocumentCompatibility::HWP_STREAM);
+        if let Some(bytes) = crate::parser::hwpx::header::explicit_layout(tail)
+            .and_then(|layout| layout.xml_stream(&doc.doc_info))
+        {
+            let path = storage
+                .string(DocumentCompatibility::HWP_STREAM)
+                .map_err(storage_error)?;
+            let data = storage.copy_slice(&bytes).map_err(storage_error)?;
+            storage
+                .push(&mut extra_streams, (path, data))
+                .map_err(storage_error)?;
+        }
+    }
     // [#8374] Scripts 는 이 파일의 압축 비트를 따른다 — 원본과 형태가 다르면 맞춘다.
     for (path, bytes) in &mut extra_streams {
         if path.trim_start_matches('/') == "Scripts/DefaultJScript" {

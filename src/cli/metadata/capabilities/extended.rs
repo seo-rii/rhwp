@@ -71,6 +71,7 @@ pub(super) fn extend(commands: &mut Vec<serde_json::Value>) {
                     "--json",
                     "--compat",
                     "--preflight",
+                    "--font-observation",
                 ],
                 &[
                     "schemaVersion",
@@ -83,6 +84,12 @@ pub(super) fn extend(commands: &mut Vec<serde_json::Value>) {
                     "renderedCount",
                 ],
             );
+            command["fontObservation"] = serde_json::json!({
+                "backend": "svg",
+                "requiresJson": true,
+                "modes": ["prepare", "final"],
+                "recordFields": ["schemaVersion", "source", "format", "backend", "output", "fontObservation"],
+            });
             command["preflight"] = serde_json::json!({
                 "backend": "direct",
                 "requiresFeature": "native-skia",
@@ -120,7 +127,7 @@ pub(super) fn extend(commands: &mut Vec<serde_json::Value>) {
                 "format",
                 "bytes",
                 "verify",
-                "verifyPages",
+                "verifyPages", "imageAssets",
             ],
         ),
         {
@@ -541,6 +548,7 @@ pub(super) fn extend(commands: &mut Vec<serde_json::Value>) {
                 "--keep-style",
                 // [#3719 §6-5] insert-image 축. 길이 인자는 전부 HWPUNIT(1/7200 inch).
                 "--image",
+                "--at-text",
                 "--page",
                 "--x",
                 "--y",

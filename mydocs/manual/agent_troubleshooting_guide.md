@@ -514,7 +514,7 @@ $ rhwp edit set-cell 분장사무.hwp --table 0 --row 999 --col 0 --text X --dry
 오류: 좌표가 격자를 벗어났습니다 — 표 0 는 147x3 입니다.
 exit=2
 $ rhwp edit set-cell 분장사무.hwp --table 99 --row 0 --col 0 --text X --dry-run --json ; echo "exit=$?"
-오류: 본문 최상위 표 99 번이 없습니다 (최상위 표 1개; 중첩 표는 v1 범위 밖).
+오류: 본문 최상위 표 99 번이 없습니다 (최상위 표 1개).
 exit=1
 ```
 
@@ -718,7 +718,7 @@ exit=1
 - **처방**: 데이터 파일은 항상 UTF-8 로 쓴다. Python 은
   `open(path, 'w', encoding='utf-8')`, PowerShell 은 `Set-Content -Encoding utf8NoBOM`.
   엑셀에서 왔다면 "CSV UTF-8" 로 다시 저장한다. `--data` CSV 는 **선두 BOM 은 허용**한다.
-- **근거**: [규제영향분석서 사례](../report/edit_demo_regulatory/README.md)의 함정 기록.
+- **근거**: [규제영향분석서 사례](../report/archives/edit_demo_regulatory/README.md)의 함정 기록.
 
 ## 8. 표 왕복(csv-to-table) — `invalid[]` 를 읽어라
 

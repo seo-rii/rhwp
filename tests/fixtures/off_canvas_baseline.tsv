@@ -99,7 +99,23 @@ semanticist21-20261123/merged-grid-column.hwpx	1
 # #9384 용지 끝 사진 대조. 한컴 2020 인쇄에서 같은 위치에서 잘리는 의도적 입력이다.
 pr9349-cell-floats/photo-a5-height.hwp	1
 pr9349-cell-floats/photo-short-page.hwp	1
+
+# #9698 신규 공개 샘플(산청군의회 응시원서 서식, 한/글 2020 Print 4쪽): 1쪽 문단 7 의 글앞으로 묶음 도장(타원+사각형)의
+# 그룹 상자가 원래 크기(656px 폭)로 잡혀 오른쪽 용지 밖으로 넘는다. 보이는 도장은 용지 안이다.
+# 수정 전(devel fc1121218c)과 수정 후의 값이 같다(묶음 상자 계산의 기존 동작, 이 PR 범위 밖).
+issue9698/tac_table_after_decoration.hwp	1
+
+# #10019 issue-docs #243 프랜차이즈 조사(한컴 2024 Print 20쪽, Native/fresh WASM 전쪽 최저 97.93): 3쪽 pi=31 TAC 목차 표가
+# 저장 크기 47907×209930HU(740.6mm, 줄 lh 210212)로 용지 아래를 넘는다. 한컴 PDF 도 같은 쪽 한 장에 보이는 부분만 인쇄(3쪽 raw 99.93). 수정 전(devel eada9623a7)과 같은 1건.
+issue10019_franchise_survey.hwp	1
+
+# #10263 신규 공개 샘플(농촌진흥청 보도자료 156485014, 한/글 2024 Print 3쪽): 1쪽 머리 표 오른쪽 칸의 비 TAC 그림(bin 2)이 저장 가로
+# 오프셋 37575HU 로 용지 오른쪽 밖(377.8px)에 놓인다. 수정 전(devel 46e99245f7)과 수정 후의 값이 같다 — 이 PR 은 머리 표 아래 제목 표의 세로 원점만 바꾼다.
+issue10263/press_release_square_header_title_table.hwp	1
 docs1095/1057198.hwp	1
+docs1095/10607.hwp	1
+# 문서 #1289 장기요양기관 갱신 심사기준표 1쪽: 나뉜 표의 상자만 y=-96.51px에서 시작하고 SVG에서 y<0인 요소는 0개다. 한컴 2024 인쇄본(5쪽)과 1쪽 배치가 같고, 금칙 문자 보존 수정 전에도 같은 1건이다.
+docs1289/20804793.hwpx	1
 # #9817 신규 공개 샘플(운문산 5장 원본, 한컴 2020 Print 21쪽): 12쪽 글줄 2개의 줄 상자 너비가 용지 오른쪽을 4.5px 넘는다. 보이는 글자의
 # 오른쪽 끝은 한컴·Native 모두 779px(용지 816px)이고 raw 99.92% 다. 수정 전(devel 24b460ac68)과 같은 2건.
 issue9817/unmunsan_ch5.hwp	2
@@ -107,3 +123,5 @@ issue9817/unmunsan_ch5.hwp	2
 issue8733/original.hwp	7
 issue8733/original.hwpx	13
 issue8733/relative-width.hwpx	2
+# #8114: 제보의 189×267mm 그림은 기준과 후보 모두 1건이다. 한컴 2024 인쇄와 두 경로에서 전 2쪽 100%. 근거: mydocs/pr/assets/oldest-batch34-20261225/8114/print-proof.json.
+issue8114/8114-new.hwp	1

@@ -15,7 +15,7 @@ use std::io::Write;
 
 use quick_xml::Writer;
 
-use crate::model::document::{DocInfo, DocProperties, Document};
+use crate::model::document::{DocInfo, DocProperties, Document, LinkInheritance};
 use crate::model::document_compatibility::DocumentCompatibility;
 use crate::model::style::{
     border_width_mm_str, para_line_wrap_str, Alignment, BorderFill, BorderLine, BorderLineType,
@@ -38,6 +38,34 @@ use super::SerializeError;
 pub fn write_header(doc: &Document, ctx: &SerializeContext) -> Result<Vec<u8>, SerializeError> {
     write_header_with_storage(doc, ctx, &crate::storage::Unbounded)
 }
+
+/// header.xml과 구역 XML의 루트가 선언하는 네임스페이스. 읽을 때 원본의 접두어를 여기에 맞춘다.
+pub(crate) const SAVED_NAMESPACES: &[(&str, &str)] = &[
+    ("xmlns:ha", "http://www.hancom.co.kr/hwpml/2011/app"),
+    ("xmlns:hp", "http://www.hancom.co.kr/hwpml/2011/paragraph"),
+    ("xmlns:hp10", "http://www.hancom.co.kr/hwpml/2016/paragraph"),
+    ("xmlns:hs", "http://www.hancom.co.kr/hwpml/2011/section"),
+    ("xmlns:hc", "http://www.hancom.co.kr/hwpml/2011/core"),
+    ("xmlns:hh", "http://www.hancom.co.kr/hwpml/2011/head"),
+    ("xmlns:hhs", "http://www.hancom.co.kr/hwpml/2011/history"),
+    ("xmlns:hm", "http://www.hancom.co.kr/hwpml/2011/master-page"),
+    ("xmlns:dc", "http://purl.org/dc/elements/1.1/"),
+    ("xmlns:opf", "http://www.idpf.org/2007/opf/"),
+    ("xmlns:epub", "http://www.idpf.org/2007/ops"),
+    (
+        "xmlns:ooxmlchart",
+        "http://www.hancom.co.kr/hwpml/2016/ooxmlchart",
+    ),
+    (
+        "xmlns:hwpunitchar",
+        "http://www.hancom.co.kr/hwpml/2016/HwpUnitChar",
+    ),
+    ("xmlns:hpf", "http://www.hancom.co.kr/schema/2011/hpf"),
+    (
+        "xmlns:config",
+        "urn:oasis:names:tc:opendocument:xmlns:config:1.0",
+    ),
+];
 
 pub(crate) fn write_header_with_storage<S: crate::storage::Storage>(
     doc: &Document,
@@ -64,33 +92,10 @@ where
         &mut w,
         "hh:head",
         &[
-            ("xmlns:ha", "http://www.hancom.co.kr/hwpml/2011/app"),
-            ("xmlns:hp", "http://www.hancom.co.kr/hwpml/2011/paragraph"),
-            ("xmlns:hp10", "http://www.hancom.co.kr/hwpml/2016/paragraph"),
-            ("xmlns:hs", "http://www.hancom.co.kr/hwpml/2011/section"),
-            ("xmlns:hc", "http://www.hancom.co.kr/hwpml/2011/core"),
-            ("xmlns:hh", "http://www.hancom.co.kr/hwpml/2011/head"),
-            ("xmlns:hhs", "http://www.hancom.co.kr/hwpml/2011/history"),
-            ("xmlns:hm", "http://www.hancom.co.kr/hwpml/2011/master-page"),
-            ("xmlns:dc", "http://purl.org/dc/elements/1.1/"),
-            ("xmlns:opf", "http://www.idpf.org/2007/opf/"),
-            ("xmlns:epub", "http://www.idpf.org/2007/ops"),
-            (
-                "xmlns:ooxmlchart",
-                "http://www.hancom.co.kr/hwpml/2016/ooxmlchart",
-            ),
-            (
-                "xmlns:hwpunitchar",
-                "http://www.hancom.co.kr/hwpml/2016/HwpUnitChar",
-            ),
-            ("xmlns:hpf", "http://www.hancom.co.kr/schema/2011/hpf"),
-            (
-                "xmlns:config",
-                "urn:oasis:names:tc:opendocument:xmlns:config:1.0",
-            ),
-            ("version", hwpml_version),
-            ("secCnt", &sec_cnt),
-        ],
+            SAVED_NAMESPACES,
+            &[("version", hwpml_version), ("secCnt", &sec_cnt)],
+        ]
+        .concat(),
         storage,
     )?;
 
@@ -143,12 +148,13 @@ where
                 .map_err(|e| SerializeError::XmlError(format!("head tail splice: {e}")))?;
         }
         None => {
+            write_forbidden_words(&mut w, &doc.doc_info, storage)?;
             write_compatible_document(
                 &mut w,
-                DocumentCompatibility::from_records(&doc.doc_info),
+                DocumentCompatibility::for_hwpx_header(doc),
                 storage,
             )?;
-            write_doc_option(&mut w, storage)?;
+            write_doc_option(&mut w, LinkInheritance::from_document(doc), storage)?;
             write_track_change_config(&mut w, doc.doc_info.track_change_flags(), storage)?;
         }
     }
@@ -824,7 +830,7 @@ where
 ///
 /// `parse_tab_def` 의 정확한 역. 파서는 HwpUnitChar `case` 값을 ×2 하여 IR 에
 /// 적재하므로(`stored = case × 2`, parser/hwpx/header.rs:1789), 역으로:
-///   - `case`(HwpUnitChar) 값 = 저장값 / 2, `unit="HWPUNIT"` 동반
+///   - `case`(HwpUnitChar) 값 = 저장값 / 2, 항목별 CHAR 또는 HWPUNIT 동반
 ///   - `default` 값 = 저장값 그대로
 ///
 /// 종전엔 switch 없이 `hh:tabItem` 만 방출해 한컴 원본의 구조가 소실됐다
@@ -865,7 +871,7 @@ where
 }
 
 /// `<hh:tabItem>` 한 개. `half=true` 면 HwpUnitChar case 용으로 저장값의 절반과
-/// `unit="HWPUNIT"` 를 쓴다.
+/// 원래 항목의 단위를 쓴다. HWP에서 온 탭과 새 항목의 기본 단위는 HWPUNIT이다.
 fn write_tab_item<W: Write, S: crate::storage::Storage>(
     w: &mut Writer<W>,
     tab: &crate::model::style::TabItem,
@@ -881,11 +887,20 @@ where
         ("pos", pos.as_str()),
         ("type", tab_type_str(tab.tab_type)),
         ("leader", tab_leader_str(tab.fill_type)),
-        ("unit", "HWPUNIT"),
+        ("unit", hwpx_case_unit(tab.hwpx_case_position_char)),
     ];
     let attrs = &attrs[..if half { 4 } else { 3 }];
     empty_tag(w, "hh:tabItem", attrs, storage)?;
     Ok(())
+}
+
+/// HwpUnitChar 분기의 저장 단위는 default에서 복원한 홀수 위치나 간격과 독립적이다.
+fn hwpx_case_unit(char_unit: bool) -> &'static str {
+    if char_unit {
+        "CHAR"
+    } else {
+        "HWPUNIT"
+    }
 }
 
 fn tab_type_str(t: u8) -> &'static str {
@@ -1383,8 +1398,7 @@ where
 ///   - `case`(HwpUnitChar) 값 = 저장값 / 2 (margin), lineSpacing 은 PERCENT=저장값,
 ///     그 외(Fixed/SpaceOnly/Minimum)=저장값/2
 ///
-/// 파서는 `case` 를 우선 읽으므로 라운드트립 시 `case × 2 = 저장값` 으로 IR 이
-/// 정확히 복원된다(한컴 원본의 저장값은 항상 짝수).
+/// 홀수 간격의 정밀도는 파서가 default에서 복원한다. case의 단위는 별도로 보존한다.
 fn write_para_margin_switch<W: Write, S: crate::storage::Storage>(
     w: &mut Writer<W>,
     ps: &ParaShape,
@@ -1460,7 +1474,10 @@ where
         &[
             ("type", line_spacing_type_str(ps.line_spacing_type)),
             ("value", &xml_value(storage, value)?),
-            ("unit", "HWPUNIT"),
+            (
+                "unit",
+                hwpx_case_unit(case && ps.hwpx_case_line_spacing_char),
+            ),
         ],
         storage,
     )
@@ -1626,6 +1643,55 @@ where
     )
 }
 
+/// 레코드를 끝까지 확인한 뒤에만 XML을 연다. 네 길이가 모두 0이면 한컴처럼 생략한다.
+fn forbidden_words(data: &[u8]) -> Option<[&[u8]; 4]> {
+    let (lengths, mut payload) = data.split_at_checked(16)?;
+    if payload.is_empty() {
+        return None;
+    }
+    let mut words: [&[u8]; 4] = [&[]; 4];
+    for (dst, size) in words.iter_mut().zip(lengths.chunks_exact(4)) {
+        let units = u32::from_le_bytes(size.try_into().ok()?) as usize;
+        let (word, rest) = payload.split_at_checked(units.checked_mul(2)?)?;
+        *dst = if word.is_empty() { &[b' ', 0] } else { word };
+        payload = rest;
+    }
+    payload.is_empty().then_some(words)
+}
+
+fn write_forbidden_words<W: Write, S: crate::storage::Storage>(
+    w: &mut Writer<W>,
+    info: &DocInfo,
+    storage: &S,
+) -> Result<(), SerializeError>
+where
+    S::Error: std::fmt::Display,
+{
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let Some(words) = info
+        .extra_records
+        .iter()
+        .find(|r| r.tag_id == tags::HWPTAG_FORBIDDEN_CHAR && r.level == 1)
+        .and_then(|r| forbidden_words(&r.data))
+    else {
+        return Ok(());
+    };
+    start_tag_attrs(w, "hh:forbiddenWordList", &[("itemCnt", "4")], storage)?;
+    for word in words {
+        start_tag(w, "hh:forbiddenWord", storage)?;
+        // 한컴 HWPX의 Base64 한 줄은 72자(입력 54바이트)다.
+        for (row, bytes) in word.chunks(54).enumerate() {
+            if row != 0 {
+                text(w, "\n", storage)?;
+            }
+            text(w, &STANDARD.encode(bytes), storage)?;
+        }
+        end_tag(w, "hh:forbiddenWord", storage)?;
+    }
+    end_tag(w, "hh:forbiddenWordList", storage)
+}
+
 // =====================================================================
 // <hh:compatibleDocument>, <hh:docOption>, <hh:trackchageConfig>
 // =====================================================================
@@ -1659,6 +1725,7 @@ where
 
 fn write_doc_option<W: Write, S: crate::storage::Storage>(
     w: &mut Writer<W>,
+    link: LinkInheritance,
     storage: &S,
 ) -> Result<(), SerializeError>
 where
@@ -1668,7 +1735,11 @@ where
     empty_tag(
         w,
         "hh:linkinfo",
-        &[("path", ""), ("pageInherit", "0"), ("footnoteInherit", "0")],
+        &[
+            ("path", ""),
+            ("pageInherit", if link.page { "1" } else { "0" }),
+            ("footnoteInherit", if link.footnote { "1" } else { "0" }),
+        ],
         storage,
     )?;
     end_tag(w, "hh:docOption", storage)?;
@@ -2375,6 +2446,7 @@ mod tests {
         let mut td = TabDef::default();
         td.tabs = vec![TabItem {
             position: 3288,
+            hwpx_case_position_char: false,
             tab_type: 0,
             fill_type: 0,
         }];

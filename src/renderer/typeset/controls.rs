@@ -33,6 +33,7 @@ pub(super) mod flow_table;
 pub(super) mod host_wrap;
 pub(super) mod mixed_host_line;
 pub(super) mod order;
+pub(super) mod overlay_blank_run;
 pub(super) mod paragraph_flow;
 pub(super) mod physical_tac;
 pub(super) mod shape_flow;
@@ -562,6 +563,13 @@ pub(super) fn reconcile_tac_height(
 
     let capped_bottom =
         tac_reconcile::capped_bottom(para_idx, snapped_base, cap, st.tac_height_page());
+    // 재조판한 개체 전용 문단은 표의 확정 끝 뒤에 별도 그림 줄도 수용한다.
+    // 표의 metadata 끝만으로 상한을 정하면 이미 소비한 그림 줄을 회수한다.
+    let capped_bottom = if crate::renderer::para_has_composed_object_rows(para) {
+        capped_bottom.max(snapped_base + cap)
+    } else {
+        capped_bottom
+    };
     st.commit_tac_capped_bottom(capped_bottom);
 }
 
@@ -635,6 +643,7 @@ pub(super) fn place_table_host_shape_with_storage<S: crate::storage::Storage>(
                 crate::renderer::float_placement::overflow_para_object_next_page_placement(
                     ctrl,
                     host_top,
+                    false,
                     st.available_height(),
                     dpi,
                 )
@@ -765,6 +774,7 @@ pub(super) fn place_table_host_shape_with_storage<S: crate::storage::Storage>(
     if let Some((top, height)) = below_own_lines {
         st.add_visible_float_exclusion(super::VisibleFloatExclusion {
             para_index: para_idx,
+            table_index: None,
             top,
             bottom: top + height,
         });
@@ -891,18 +901,26 @@ pub(super) fn prepare_tac_paragraph<S: crate::storage::Storage>(
     flow: tac_flow::TacFlowQuery<'_>,
     storage: &S,
 ) -> Result<tac_fit::TacFitPlan, S::Error> {
-    let plan = tac_fit::prepare(
-        para_idx,
-        para,
-        fmt,
-        measured_tables,
-        st.tac_fit_page(),
-        || st.available_height(),
-        flow,
-        storage,
-    )?;
+    let prepare = |st: &TypesetState| {
+        tac_fit::prepare(
+            para_idx,
+            para,
+            fmt,
+            measured_tables,
+            st.tac_fit_page(),
+            || st.available_height(),
+            flow,
+            storage,
+        )
+    };
+    let plan = prepare(st)?;
     if plan.advance_before_place {
         st.advance_column_or_new_page_with_storage(storage)?;
+        // 앞 문단이 넘긴 표가 새 쪽 위를 차지하면 새 쪽도 빈 쪽이 아니다. 남은 자리에
+        // 들어가지 않으면 한/글처럼 넘긴 표만 그 쪽에 두고 이 문단은 다음 쪽에서 시작한다.
+        if st.tac_fit_page().carried_frame && prepare(st)?.advance_before_place {
+            st.advance_column_or_new_page_with_storage(storage)?;
+        }
     }
     Ok(plan)
 }

@@ -2,7 +2,7 @@
 kind: reference
 status: active
 canonical: mydocs/tech/native_skia_region.md
-last_verified: 2026-11-06
+last_verified: 2026-11-29
 ---
 
 # Native Skia region rendering
@@ -115,6 +115,20 @@ assert_eq!(pixels.pixels.bytes.len(), plan.output_bytes());
 경로의 일치, 큰 페이지·고배율 Native frame을 검사합니다. region plan case는 메모리
 할당 전에 큰 페이지 허용·타일 수·출력과 working 합산 한도의 거부를 검사합니다.
 
+## 편집 직후 한 줄 표시
+
+`renderPatch`를 제공하는 Native 세션은 커서 주변의 좁은 영역을 현재 표시 배율로
+그린다. Worker 요청은 `renderRegion`과 같은 문서 ID, 리비전, 글꼴 세대, 쪽, 논리 좌표와
+배율을 받는다. 반환한 RGBA는 `originX`와 `originY`가 가리키는 장치 픽셀 위치에 겹쳐 그린다.
+호스트는 응답이 도착했을 때 문서와 표시 세대를 다시 확인한다.
+
+같은 쪽·리비전·배율의 전체 래스터가 캐시에 있으면 그 안에서 잘라 낸다. 없으면 요청 영역과
+2픽셀 여백만 담는 Skia 표면에 화면용 페인트를 한 번 재생한다. 요청 한도는 장치 픽셀 기준
+한 축당 4,096, 총 1,048,576픽셀이며 `maxPatchDimension`과 `maxPatchPixels`로 조회한다.
+글자와 그림의 품질 설정은 기존 화면 렌더링과 같다. 작은 표면으로 좌표를 옮기면서
+가장자리 안티앨리어싱 값이 달라질 수 있다. 호스트가 편집한 줄을 먼저 표시하고
+현재 리비전의 주변 타일을 준비하면 그 타일로 교체한다.
+
 ## Native session retention
 
 `NativeDocumentSession::render_region` retains up to four prepared page/scale
@@ -124,13 +138,16 @@ bounds metadata for very small rasters. `set_region_cache_limit(bytes)` accepts
 zero to disable retention. Changing the limit evicts all entries; an invalid
 limit leaves the cache, recency order, and counters unchanged.
 
-The key includes document revision, font generation, page index, and the exact
+The key includes page generation, font generation, page index, and the exact
 scale bits. A matching warm request skips page-tree construction and paint
 replay and marks the entry most recently used. For example, `page 0 → page 1 →
 page 0` performs two replays when both rasters fit. Different scales are separate
 entries. Invalid requests do not promote an entry or evict another page.
-Successful edits, IME preview/cancel, undo/redo, font changes, and `clear_caches`
-invalidate all snapshots. Rejected/no-op font changes preserve them.
+An edit removes rasters of changed or removed pages. Cached pages retain their
+original keys across a local edit elsewhere. Every returned frame carries the
+current document revision, even on a cache hit. Repagination or snapshot restore
+can invalidate all pages. A font change or `clear_caches` evicts all rasters.
+Rejected and no-op font updates preserve them.
 
 Before a cacheable miss allocates its surface, the least recently used entries
 are released until the new raster fits both the combined byte limit and the
@@ -170,7 +187,7 @@ GPU acceleration, or final Hancom fidelity claim.
 `set_region_cache_limit(0)`은 둘 다 끕니다. 전체 페이지는 최대 4개, 타일은 최대 64개로
 metadata도 제한합니다. 한도 변경은 둘 다 비우고 잘못된 한도는 기존 상태를 보존합니다.
 
-키는 문서 revision·font generation·페이지 번호·배율의 정확한 bit와 고정 격자 타일 원점입니다.
+키에는 쪽 내용 세대와 글꼴 세대, 쪽 번호, 배율의 정확한 비트와 고정 격자 타일 원점이 들어갑니다.
 같은 타일을 다시 요청하면 paint replay 없이 보존된 image에서 RGBA를 읽습니다.
 타일 image와 직접 재생은 같은 격자·guard·변환·복사 코드를 쓰며 픽셀 계약이 같습니다.
 tree 생성과 layout을 생략하는 캐시는 아닙니다. 화면 구현이나 C ABI·wire 확장은 추가하지 않습니다.
@@ -197,7 +214,9 @@ tree 생성과 layout을 생략하는 캐시는 아닙니다. 화면 구현이�
 비우고 그린 뒤 보존하지 않습니다. mutable surface는 snapshot 반환 전에 해제되며 image
 clone은 같은 immutable 픽셀을 공유합니다. 총 프로세스 RSS의 상한을 뜻하지 않습니다.
 
-편집·IME·undo/redo·font 변경·`clear_caches`는 기존 무효화 경로에서 두 종류를 함께 지웁니다.
+편집하거나 IME 조합을 갱신하면 쪽 내용 세대가 바뀐 쪽과 삭제된 쪽의 두 종류를 함께 지웁니다.
+쪽 나눔을 다시 계산하거나 실행 취소로 스냅샷을 복원하면 모든 쪽을 무효화할 수 있습니다.
+글꼴 변경과 `clear_caches`는 전체를 비웁니다. 캐시에서 가져온 프레임에도 현재 문서 revision을 씁니다.
 잘못된 페이지·배율·영역은 cache lookup 전에 거부합니다. 중간 replay가 실패한 요청은
 그 전에 완성한 타일만 남을 수 있으며 실패한 타일을 저장하지 않습니다.
 

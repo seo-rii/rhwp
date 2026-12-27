@@ -11,7 +11,7 @@ use super::byte_writer::{char_to_wchar, ByteWriter};
 pub use super::char_shape::serialize_char_shape;
 use super::record_writer::write_record;
 
-use crate::model::bin_data::{BinData, BinDataType};
+use crate::model::bin_data::{BinData, BinDataCompression, BinDataStatus, BinDataType};
 use crate::model::document::{DocInfo, DocProperties};
 use crate::model::raw_provenance;
 use crate::model::style::{
@@ -368,8 +368,14 @@ fn write_serialize_id_mappings<W: std::io::Write>(
     w.write_u32(doc_info.para_shapes.len() as u32)?;
     // style_count
     w.write_u32(doc_info.styles.len() as u32)?;
-    // memo_shape_count (5.0.2.x 이후, 파싱 시 보존된 값 사용)
-    w.write_u32(doc_info.memo_shape_count)?;
+    // memo_shape_count (5.0.2.x 이후). 함께 쓰는 MEMO_SHAPE 레코드 수를 적는다. 읽어 둔 개수가
+    // 레코드와 어긋난 문서를 그대로 쓰면 한/글이 열지 못한다.
+    let memo_shape_count = doc_info
+        .extra_records
+        .iter()
+        .filter(|record| record.tag_id == tags::HWPTAG_MEMO_SHAPE)
+        .count();
+    w.write_u32(memo_shape_count as u32)?;
     // 한컴의 18개 u32 테이블은 변경 추적 정의 및 작성자 개수도 보존한다.
     w.write_u32(doc_info.track_change_count)?;
     w.write_u32(doc_info.track_change_author_count)?;
@@ -387,14 +393,26 @@ fn write_serialize_bin_data<W: std::io::Write>(
     bin_data: &BinData,
     w: &mut ByteWriter<W>,
 ) -> std::io::Result<()> {
-    // HWPX items have a modeled type even when they have no HWP5 attribute word.
-    // The tag must describe the payload below. Keep the original compression and flags.
-    let storage_kind = match bin_data.data_type {
+    // Reconstructed records must declare the same kind, compression and
+    // status as the typed body and the BinData stream writer. Keep reserved
+    // bits; untouched original records are handled by the raw-record gate.
+    let kind = match bin_data.data_type {
         BinDataType::Link => 0,
         BinDataType::Embedding => 1,
         BinDataType::Storage => 2,
     };
-    w.write_u16((bin_data.attr & !0x000f) | storage_kind)?;
+    let compression = match bin_data.compression {
+        BinDataCompression::Default => 0,
+        BinDataCompression::Compress => 1,
+        BinDataCompression::NoCompress => 2,
+    };
+    let status = match bin_data.status {
+        BinDataStatus::NotAccessed => 0,
+        BinDataStatus::Success => 1,
+        BinDataStatus::Error => 2,
+        BinDataStatus::Ignored => 3,
+    };
+    w.write_u16((bin_data.attr & !0x033f) | kind | (compression << 4) | (status << 8))?;
 
     match bin_data.data_type {
         BinDataType::Link => {
