@@ -36,6 +36,7 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
     internal event Action<LocalAgentTextPart>? TextChanged;
     internal volatile bool Discovered;
     internal LocalAgentContext Initial { get; } = initial;
+    internal bool ImageOnly { get; init; }
     internal Func<LocalAgentReview, LocalAgentMcpTool, LocalAgentContext, System.Text.Json.JsonElement,
         CancellationToken, Task<object>>? ReadDocument { get; init; }
 

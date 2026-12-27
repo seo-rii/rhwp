@@ -79,11 +79,18 @@ internal sealed class PreparedAgentBatch(NativeWorkerDispatcher worker, PageInfo
 
 internal sealed partial class NativeWorkerDispatcher
 {
-    internal async Task<PageFrame> RenderAgentPageAsync(PageInfo document, uint number, CancellationToken token, int maxEdge = 960)
+    internal async Task<PageFrame> RenderAgentPageAsync(PageInfo document, uint number, CancellationToken token,
+        int maxEdge = 960, RenderRegion? normalizedRegion = null)
     {
         var sheet = await GetPageAsync(document, number, token).ConfigureAwait(false);
-        double scale = Math.Min(1, maxEdge / Math.Max(sheet.Width, sheet.Height));
-        return await RenderAsync(sheet, new(new(0, 0, sheet.Width, sheet.Height), scale, scale), token).ConfigureAwait(false);
+        var region = normalizedRegion is { } box
+            ? new RenderRegion(box.X * sheet.Width, box.Y * sheet.Height, box.Width * sheet.Width, box.Height * sheet.Height)
+            : new RenderRegion(0, 0, sheet.Width, sheet.Height);
+        // Render small details at up to the editor's 400% zoom. Leave a pixel
+        // for the outward rounding of a crop with a fractional origin.
+        double edge = Math.Max(region.Width, region.Height);
+        double scale = normalizedRegion is null ? Math.Min(1, maxEdge / edge) : Math.Min(4, (maxEdge - 1) / edge);
+        return await RenderAsync(sheet, new(region, scale, scale), token).ConfigureAwait(false);
     }
 
     internal async Task<PreparedAgentBatch> PrepareAgentBatchAsync(PageInfo source, LocalAgentContext context,

@@ -89,3 +89,19 @@ internal sealed class ViewportTilePlan
 
     internal static double PrefetchMargin(double height) => Math.Clamp(height * 0.75, 192, 640);
 }
+
+/// Bounds the tiles of earlier scales that stay on screen until new tiles cover them.
+internal struct ScaleFallback
+{
+    private const int MinTiles = 8;
+    private int largest;
+
+    // Keep at least one viewport of old rasters while the new tiles arrive. Zooming
+    // out needs fewer tiles than are on screen, so count both. A second viewport
+    // allows another gesture to begin during that refinement.
+    internal int Budget(int painted, int planned, bool refining)
+    {
+        largest = Math.Max(refining ? largest : 0, Math.Max(painted, planned));
+        return Math.Max(MinTiles, 2 * largest);
+    }
+}

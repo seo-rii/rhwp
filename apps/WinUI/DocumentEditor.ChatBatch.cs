@@ -60,6 +60,8 @@ public sealed partial class DocumentEditor
                     SetChatStatus("현재 문서에 이미 같은 설정이 적용되어 있습니다.");
                     return;
                 }
+                var affected = prepared.AffectedPages;
+                var previous = await CaptureChatLayoutAsync(current, ChatLayoutPages(affected));
                 var edit = await worker.CommitDocumentSnapshotAsync(current.Target, prepared.Snapshot,
                     prepared.SourceSelection, CancellationToken.None);
                 committed = true;
@@ -72,6 +74,8 @@ public sealed partial class DocumentEditor
                 chatSelection = null;
                 review.FinishBatch(entries, LocalAgentEditStatus.Applied, next);
                 SetChatStatus($"수정안 {entries.Length}개를 적용했습니다. 한 번에 실행 취소할 수 있습니다.");
+                if (page is { } after)
+                    await CheckChatLayoutAsync(review, current, after, affected, previous);
             }
             catch (Exception error)
             {

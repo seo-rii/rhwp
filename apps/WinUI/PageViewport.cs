@@ -90,6 +90,9 @@ internal readonly record struct PageTile(int Column, int Row)
     internal const int SamplingBorder = 2;
     private const int PaddedSize = Size + 2 * SamplingBorder;
     internal const int MaxPixelBytes = PaddedSize * PaddedSize * 4;
+    // One sheet on an 8K screen (7680 x 4320 pixels), with a partial tile at
+    // both ends of each axis. Smaller viewports use only the tiles they show.
+    internal const int MaxVisibleTiles = (7680 / Size + 2) * (4320 / Size + 2);
 
     internal static PageTile AtCaret(PageCaret caret, double scale, double pageWidth, double pageHeight)
     {
@@ -106,17 +109,15 @@ internal readonly record struct PageTile(int Column, int Row)
             viewportWidth <= 0 || viewportHeight <= 0 || zoom <= 0 || deviceScale <= 0)
             return 0;
 
-        // A 2046-square viewport intersects at most 5 x 5 tiles on one sheet.
-        // Reserve one partial tile per axis for arbitrary scroll offsets. At the
-        // same cost a long viewport fits 5 x 3, 7 x 2 or 11 x 1 whole tiles.
-        const int whole = PageViewport.MaxRasterDimension / Size;
-        const int budget = (whole + 1) * (whole + 1);
+        // Below the display's own scale every tile is stretched and its text blurs,
+        // so lower it only for a viewport larger than any single screen. Reserve one
+        // partial tile per axis for arbitrary scroll offsets and try each shape.
         double longer = Math.Max(viewportWidth, viewportHeight);
         double shorter = Math.Min(viewportWidth, viewportHeight);
         double fit = 0;
-        for (int rows = whole; rows > 0; rows--)
+        for (int rows = (int)Math.Sqrt(MaxVisibleTiles) - 1; rows > 0; rows--)
         {
-            int columns = budget / (rows + 1) - 1;
+            int columns = MaxVisibleTiles / (rows + 1) - 1;
             fit = Math.Max(fit, Math.Min((columns * Size - 2) / longer, (rows * Size - 2) / shorter));
         }
         // Match the native session's upper limit even for extreme DPI values.

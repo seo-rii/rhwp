@@ -42,6 +42,9 @@ pub enum NativeAgentQuery {
         row: u16,
         column: u16,
     },
+    Layout {
+        page: u32,
+    },
     Page {
         page: u32,
         #[serde(default)]
@@ -175,6 +178,28 @@ impl NativeDocumentSession {
                     ));
                 }
                 json!({"selection":selection,"text":text})
+            }
+            NativeAgentQuery::Layout { page } => {
+                use crate::diagnostics::layout_anomaly::{scan_page_with_source, AnomalyOptions};
+                if page >= core.page_count() {
+                    return Err(invalid("page number is out of range"));
+                }
+                let tree = core.build_page_tree(page)?;
+                let report = scan_page_with_source(
+                    page,
+                    &tree.root,
+                    core.page_count(),
+                    &AnomalyOptions::default(),
+                    Some(core.document()),
+                );
+                json!({
+                    "overflow": report.overflow.len(),
+                    "offCanvas": report.off_canvas.len(),
+                    "overlap": report.overlap.len(),
+                    "textOverlap": report.text_overlap.len(),
+                    "storedLineEscape": report.stored_line_escape.len(),
+                    "emptyPage": report.empty_page.is_some()
+                })
             }
             NativeAgentQuery::Page { page, offset } => {
                 if page == 0 || page > core.page_count() {

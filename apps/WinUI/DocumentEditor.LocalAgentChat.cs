@@ -106,6 +106,7 @@ public sealed partial class DocumentEditor
     private void OnStopChatClicked(object sender, RoutedEventArgs args)
     {
         chatRequest?.Cancel();
+        CancelChatImageReview();
         chatReview?.Invalidate();
         chatTurn?.UpdateActivity();
     }
@@ -115,6 +116,7 @@ public sealed partial class DocumentEditor
         if (chatRequest is not null) return;
         await PersistAgentConversationAsync(suspend: false);
         chatTurn = null;
+        CancelChatImageReview();
         chatReview?.Invalidate();
         chatReview = null;
         chatSession = null;
@@ -161,6 +163,10 @@ public sealed partial class DocumentEditor
                 if (HasActiveComposition || page is not { } current || current.Target.DocumentId != chatDocumentId ||
                     !LocalAgentReview.TryResolve(entry, context, out var change))
                     throw new InvalidOperationException(StaleChatProposal);
+                uint[] affected = change.Operation is LocalAgentNewTab or LocalAgentSelectEdit ? [] :
+                    await FindChatLayoutPagesAsync(current, context, change);
+                var previousLayout = affected.Length == 0 ? null :
+                    await CaptureChatLayoutAsync(current, ChatLayoutPages(affected));
                 LocalAgentContext next;
                 if (change.Operation is { } operation)
                 {
@@ -233,6 +239,8 @@ public sealed partial class DocumentEditor
                     next = await CaptureLocalAgentContextAsync(updated, null, CancellationToken.None);
                 }
                 review.Finish(entry, LocalAgentEditStatus.Applied, next);
+                if (written && affected.Length > 0 && page is { } after)
+                    await CheckChatLayoutAsync(review, current, after, affected, previousLayout);
             }
             catch (Exception error)
             {
@@ -419,6 +427,7 @@ public sealed partial class DocumentEditor
     {
         if (chatRequest is not null || !DocumentActionsAvailable || !ChatSend.IsEnabled) return;
         string message = ChatInstruction.Text.Trim();
+        CancelChatImageReview();
         using var request = new CancellationTokenSource();
         chatRequest = request;
         chatTurn = null;
