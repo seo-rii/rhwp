@@ -20,6 +20,10 @@ impl TypesetState {
             return Ok(());
         };
         let StateView {
+            empty_prefix_consumed_reset,
+            current_bottom_fixed_band_bottom,
+            pre_emitted_host_tails,
+            prev_para_stored_end_vpos,
             deferred_table_successor_start,
             page_band_host_line,
             pending_table_terminal_gap,
@@ -70,6 +74,7 @@ impl TypesetState {
             current_zone_layout,
             on_first_multicolumn_page,
             pending_body_wide_top_reserve,
+            stored_square_section_flow,
             visible_float_exclusions,
             page_anchored_bands,
             page_band_flow_starts,
@@ -103,6 +108,7 @@ impl TypesetState {
             prefilled_paras,
             prefilled_line_prefixes,
             pre_emitted_host_paras,
+            offset_spent_hosts,
             restart_block_table_para,
             pre_emitted_host_heights,
             pre_emitted_host_content_heights,
@@ -203,6 +209,7 @@ impl TypesetState {
             }
         )* }; }
         empty!(
+            pre_emitted_host_tails,
             behind_pending_absorbs,
             cascaded_pile_pictures,
             computed_paragraphs,
@@ -253,6 +260,9 @@ impl TypesetState {
         // section, even after their table/float has finished. Compare their exact
         // addresses and accepted geometry; emptiness would disable every later
         // page of an ordinary document whose cover contains a table.
+        empty_prefix_consumed_reset.append(&mut key, storage)?;
+        current_bottom_fixed_band_bottom.append(&mut key, storage)?;
+        prev_para_stored_end_vpos.append(&mut key, storage)?;
         paragraph_fragment_content_bottoms.append(&mut key, storage)?;
         deferred_source_frame_body_pages.append(&mut key, storage)?;
         unstored_square_boxes.append(&mut key, storage)?;
@@ -295,6 +305,7 @@ impl TypesetState {
         current_zone_y_offset.append(&mut key, storage)?;
         on_first_multicolumn_page.append(&mut key, storage)?;
         pending_body_wide_top_reserve.append(&mut key, storage)?;
+        stored_square_section_flow.append(&mut key, storage)?;
         inline_box_flow_bottom.append(&mut key, storage)?;
         stored_reset_note_fragments.append(&mut key, storage)?;
         fragment_queued_table_footnotes.append(&mut key, storage)?;
@@ -302,6 +313,7 @@ impl TypesetState {
         prefilled_paras.append(&mut key, storage)?;
         prefilled_line_prefixes.append(&mut key, storage)?;
         pre_emitted_host_paras.append(&mut key, storage)?;
+        offset_spent_hosts.append(&mut key, storage)?;
         restart_block_table_para.append(&mut key, storage)?;
         pre_emitted_host_heights.append(&mut key, storage)?;
         pre_emitted_host_content_heights.append(&mut key, storage)?;

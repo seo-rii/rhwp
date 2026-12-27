@@ -26,6 +26,11 @@ pub enum SourceFormat {
 
 /// Decode a paragraph-text unit using the source document's symbol encoding.
 /// The extra body codes are attested in Hancom's 5.0.1.5/5.0.1.6 save pairs.
+/// [#10524] A812·A814·A815·A816·A818·A819·A81B (the rest of the A811~A81B line
+/// set) are attested by Hancom 2020 SaveAs HWPX of the 5.0.0.4 body in
+/// `samples/issue10506/teacher-eval-survey-table-p19.hwp` (every unit became
+/// U+F08xx with the same count) and by its Print, whose Haansoft Batang glyphs
+/// are HBATANG `uF0812`~`uF081B`.
 /// ComposeText has a separate lookup. Other BMP characters remain Unicode.
 pub(crate) fn body_symbol(c: char, legacy: bool) -> char {
     if !legacy || !('\u{a000}'..='\u{afff}').contains(&c) {
@@ -41,8 +46,15 @@ pub(crate) fn body_symbol(c: char, legacy: bool) -> char {
                 | 0xA809
                 | 0xA80C
                 | 0xA811
+                | 0xA812
                 | 0xA813
+                | 0xA814
+                | 0xA815
+                | 0xA816
                 | 0xA817
+                | 0xA818
+                | 0xA819
+                | 0xA81B
                 | 0xA81C
                 | 0xA827
                 | 0xA847
@@ -83,6 +95,8 @@ pub struct SourceProvenance {
     /// 저장 버전을 읽을 수 없으면 `false` 다(제품을 추정하지 않는다). `DocumentCore` 가
     /// 로드 시 한 번 판정하고 파서는 `false` 로 둔다.
     pub stored_rows_before_hancom_2020: bool,
+    /// 원본 저장 제품의 주 버전. 확인할 수 없는 값은 None으로 둔다.
+    pub hancom_save_major: Option<u32>,
 }
 
 /// 저장 줄의 출처 원점과 재정렬 요청을 분리해 측정·배치에 전달한다.
@@ -93,6 +107,10 @@ pub struct StoredGeometryPolicy {
     /// OWPML 셀의 현재 속성이 계산 가능한 내용 프레임의 폭을 소유한다.
     /// 원 HWP5와 그 marker HWPX의 저장 행 소유권과 구분한다.
     pub(crate) hwpx_cell_geometry: bool,
+    /// HWP3 원본만 저장 줄의 들여쓰기 표지를 최소 셀 폭과 함께 사용한다.
+    pub(crate) hwp3_native: bool,
+    /// 원 HWP5와 그 저장 행을 물려받은 HWPX의 셀 줄 상자 계약.
+    pub(crate) hwp5_stored_rows: bool,
     /// [#7702] 저장 줄이 한/글 2020 이전 제품의 줄 나눔이다.
     pub(crate) stored_rows_before_hancom_2020: bool,
 }
@@ -103,6 +121,8 @@ impl From<bool> for StoredGeometryPolicy {
             preserve_hwp3_origins,
             requires_realign: false,
             hwpx_cell_geometry: false,
+            hwp3_native: false,
+            hwp5_stored_rows: false,
             stored_rows_before_hancom_2020: false,
         }
     }
@@ -216,6 +236,8 @@ impl LayoutCompatibilityProfile {
             preserve_hwp3_origins: self.legacy_hwp3_stored_geometry(),
             requires_realign: self.hwp3_external_realign,
             hwpx_cell_geometry: self.hwpx_stored_layout,
+            hwp3_native: self.hwp3_native_layout(),
+            hwp5_stored_rows: self.hwp5_stored_pagination_layout(),
             stored_rows_before_hancom_2020: self.stored_rows_before_hancom_2020,
         }
     }

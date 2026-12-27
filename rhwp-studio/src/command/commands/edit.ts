@@ -1,6 +1,6 @@
 import type { CommandDef } from '../types';
 import { FieldEditDialog } from '@/ui/field-edit-dialog';
-import { FindDialog, navigateToSearchHit } from '@/ui/find-dialog';
+import { FindDialog, navigateToSearchHit, nextSearchPosition } from '@/ui/find-dialog';
 import { GotoDialog } from '@/ui/goto-dialog';
 import { HistoryDialog } from '@/ui/history-dialog';
 import { CompareDialog } from '@/ui/compare-dialog';
@@ -20,7 +20,7 @@ let compareSessionStore: CompareSessionStore | null = null;
 export const editCommands: CommandDef[] = [
   {
     id: 'edit:undo',
-    label: t('command.edit.undo.label'),
+    get label() { return t('command.edit.undo.label'); },
     icon: 'icon-undo',
     shortcutLabel: 'Ctrl+Z',
     canExecute: (ctx) => ctx.hasDocument && ctx.canUndo,
@@ -30,7 +30,7 @@ export const editCommands: CommandDef[] = [
   },
   {
     id: 'edit:redo',
-    label: t('command.edit.redo.label'),
+    get label() { return t('command.edit.redo.label'); },
     icon: 'icon-redo',
     shortcutLabel: 'Ctrl+Shift+Z',
     canExecute: (ctx) => ctx.hasDocument && ctx.canRedo,
@@ -40,7 +40,7 @@ export const editCommands: CommandDef[] = [
   },
   {
     id: 'edit:cut',
-    label: t('command.edit.cut.label'),
+    get label() { return t('command.edit.cut.label'); },
     icon: 'icon-cut',
     shortcutLabel: 'Ctrl+X',
     canExecute: (ctx) => ctx.hasDocument && !ctx.isFormMode && (ctx.hasSelection || ctx.inPictureObjectSelection || ctx.inTableObjectSelection),
@@ -50,17 +50,17 @@ export const editCommands: CommandDef[] = [
   },
   {
     id: 'edit:copy',
-    label: t('command.edit.copy.label'),
+    get label() { return t('command.edit.copy.label'); },
     icon: 'icon-copy',
     shortcutLabel: 'Ctrl+C',
-    canExecute: (ctx) => ctx.hasDocument && (ctx.hasSelection || ctx.inPictureObjectSelection || ctx.inTableObjectSelection),
+    canExecute: (ctx) => ctx.hasDocument && (ctx.hasSelection || ctx.inPictureObjectSelection || ctx.inTableObjectSelection || ctx.inCellSelectionMode),
     execute(services) {
       services.getInputHandler()?.performCopy();
     },
   },
   {
     id: 'edit:paste',
-    label: t('command.edit.paste.label'),
+    get label() { return t('command.edit.paste.label'); },
     icon: 'icon-paste',
     shortcutLabel: 'Ctrl+V',
     canExecute: (ctx) => ctx.hasDocument && !ctx.isFormMode,
@@ -70,7 +70,7 @@ export const editCommands: CommandDef[] = [
   },
   {
     id: 'edit:format-copy',
-    label: t('command.edit.formatCopy.label'),
+    get label() { return t('command.edit.formatCopy.label'); },
     icon: 'icon-format-copy',
     shortcutLabel: 'Alt+C',
     canExecute: (ctx) => ctx.hasDocument,
@@ -80,7 +80,7 @@ export const editCommands: CommandDef[] = [
   },
   {
     id: 'edit:format-paste',
-    label: t('command.edit.formatPaste.label'),
+    get label() { return t('command.edit.formatPaste.label'); },
     icon: 'icon-format-copy',
     canExecute: canExecuteFormatPaste,
     execute(services) {
@@ -89,7 +89,7 @@ export const editCommands: CommandDef[] = [
   },
   {
     id: 'edit:delete',
-    label: t('command.edit.delete.label'),
+    get label() { return t('command.edit.delete.label'); },
     icon: 'icon-delete',
     shortcutLabel: 'Ctrl+E',
     canExecute: (ctx) => ctx.hasDocument && !ctx.isFormMode && (ctx.hasSelection || ctx.inCellSelectionMode || ctx.inPictureObjectSelection || ctx.inTableObjectSelection),
@@ -99,7 +99,7 @@ export const editCommands: CommandDef[] = [
   },
   {
     id: 'edit:select-all',
-    label: t('command.edit.selectAll.label'),
+    get label() { return t('command.edit.selectAll.label'); },
     icon: 'icon-select-all',
     shortcutLabel: 'Ctrl+A',
     canExecute: (ctx) => ctx.hasDocument,
@@ -110,7 +110,7 @@ export const editCommands: CommandDef[] = [
   {
     id: 'edit:find',
     opensDialog: true,
-    label: t('command.edit.find.label'),
+    get label() { return t('command.edit.find.label'); },
     icon: 'icon-find',
     shortcutLabel: 'Ctrl+F',
     canExecute: (ctx) => ctx.hasDocument,
@@ -126,7 +126,7 @@ export const editCommands: CommandDef[] = [
   {
     id: 'edit:find-replace',
     opensDialog: true,
-    label: t('command.edit.findReplace.label'),
+    get label() { return t('command.edit.findReplace.label'); },
     icon: 'icon-find-replace',
     shortcutLabel: 'Ctrl+F2',
     canExecute: (ctx) => ctx.hasDocument,
@@ -142,7 +142,7 @@ export const editCommands: CommandDef[] = [
   },
   {
     id: 'edit:find-again',
-    label: t('command.edit.findAgain.label'),
+    get label() { return t('command.edit.findAgain.label'); },
     shortcutLabel: 'Ctrl+L',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
@@ -152,12 +152,12 @@ export const editCommands: CommandDef[] = [
         // 대화상자 없이 WASM 직접 검색
         const ih = services.getInputHandler();
         if (!ih) return;
-        const pos = ih.getCursorPosition();
+        const pos = nextSearchPosition(ih);
         const result = services.wasm.searchText(
           FindDialog.lastQuery, pos.sectionIndex, pos.paragraphIndex,
           pos.charOffset, true, FindDialog.lastCaseSensitive,
           // [#3865] 대화상자와 같은 범위를 본다 — 한쪽만 셀을 다루면 같은 문서에서
-          // Ctrl+F 는 표 안을 찾는데 F3 는 못 찾는 상태가 된다.
+          // Ctrl+F는 표 안을 찾는데 Ctrl+L은 못 찾는 상태가 된다.
           true,
         );
         // 이동 규칙도 대화상자와 공유한다(셀 매치는 셀 좌표로 간다).
@@ -168,7 +168,7 @@ export const editCommands: CommandDef[] = [
   {
     id: 'edit:compare-documents',
     opensDialog: true,
-    label: t('command.edit.compareDocuments.label'),
+    get label() { return t('command.edit.compareDocuments.label'); },
     shortcutLabel: 'Alt+Shift+V',
     canExecute: () => true,
     execute(services) {
@@ -184,7 +184,7 @@ export const editCommands: CommandDef[] = [
   {
     id: 'edit:document-history',
     opensDialog: true,
-    label: t('command.edit.documentHistory.label'),
+    get label() { return t('command.edit.documentHistory.label'); },
     shortcutLabel: 'Ctrl+Shift+H',
     canExecute: () => true,
     execute(services) {
@@ -202,7 +202,7 @@ export const editCommands: CommandDef[] = [
   {
     id: 'edit:goto',
     opensDialog: true,
-    label: t('command.edit.goto.label'),
+    get label() { return t('command.edit.goto.label'); },
     shortcutLabel: 'Alt+G',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
@@ -213,7 +213,7 @@ export const editCommands: CommandDef[] = [
   {
     id: 'field:edit',
     opensDialog: true,
-    label: t('command.field.edit.registryLabel'),
+    get label() { return t('command.field.edit.registryLabel'); },
     shortcutLabel: 'Ctrl+M,K',
     canExecute: (ctx) => ctx.hasDocument && !ctx.isFormMode && ctx.inField,
     execute(services) {
@@ -266,7 +266,7 @@ export const editCommands: CommandDef[] = [
   },
   {
     id: 'field:remove',
-    label: t('command.field.remove.registryLabel'),
+    get label() { return t('command.field.remove.registryLabel'); },
     canExecute: (ctx) => ctx.hasDocument && !ctx.isFormMode && ctx.inField,
     execute(services) {
       const ih = services.getInputHandler();

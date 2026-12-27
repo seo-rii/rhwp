@@ -1,6 +1,7 @@
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
@@ -17,6 +18,7 @@ public sealed partial class DocumentEditor
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer recoveryTimer;
     private bool directEditing;
     private bool directQueueRunning;
+    private bool DeferPageRaster => directQueueRunning;
     private const int MaxDeferredCaretUpdates = 4;
     private int directCaretUpdatesPending;
     private bool editorWindowActive;
@@ -31,6 +33,16 @@ public sealed partial class DocumentEditor
     private bool nativePreviewDisabled;
     private string previewText = "";
     private long previewVersion;
+    private sealed record CompositionFeedback(long Sequence, string PaintedBuffer, string Text,
+        PageCaret Anchor, DocumentTarget PaintedTarget, DocumentTarget? CommittedTarget, bool ReplacingSelection);
+
+    private long compositionSequence;
+    private bool compositionFeedbackPosted;
+    private CompositionFeedback? compositionFeedback;
+    private (RichTextBlock Text, Run Run)? compositionMeasure;
+    private double? shiftedCompositionWidth;
+    private (DocumentTarget Target, PageCaret Caret)? lastInputCaret;
+    private (double Size, FontFamily? Family, bool LeftOrigin)? directInputFont;
     private uint? dragPointer;
     private TextPosition? dragAnchor;
     private TextSelection? dragTextUnit;
@@ -530,7 +542,11 @@ public sealed partial class DocumentEditor
             directQueueRunning = false;
             editorBusy = false;
             if (!closing)
+            {
+                ScheduleRender(immediate: true);
                 UpdateAutomationDocument(page);
+                PrepareDirectEditLine();
+            }
             RefreshButtons();
         }
     }
@@ -550,9 +566,16 @@ public sealed partial class DocumentEditor
         }
     }
 
-    private void EmptyInputControl()
+    private void EmptyInputControl(bool preserveForwardDelete = false)
     {
         capturedInputText = "";
+        compositionFeedback = null;
+        if (!preserveForwardDelete)
+        {
+            directInputFont = null;
+            ResetForwardDelete();
+        }
+        PostCompositionFeedback();
         if (DirectInput.Text.Length == 0)
             return;
         changingInput = true;
@@ -578,7 +601,7 @@ public sealed partial class DocumentEditor
 
     private async Task InsertDirectTextAsync(string text, ulong? caretViewport)
     {
-        if (!directEditing || page is not PageInfo current || editorInfo?.Editing != true)
+        if (!directEditing || page is not PageInfo current || editorInfo?.Editing != true || text.Length == 0)
             return;
 
         EditResult edit = await worker.ReplaceAsync(current.Target, text, CancellationToken.None);
@@ -622,6 +645,7 @@ public sealed partial class DocumentEditor
             return;
 
         CancelKeyboardNavigation();
+        ResetForwardDelete(keepPreparedLine: true);
         compositionInputPrefix = capturedInputText;
         compositionCaretViewport = CaptureCaretViewport();
         platformComposing = true;
@@ -637,6 +661,11 @@ public sealed partial class DocumentEditor
 
         long version = ++previewVersion;
         string current = sender.Text;
+        if (nativePreviewDisabled)
+        {
+            SetCompositionFeedback(compositionInputPrefix, current);
+            return;
+        }
         if (!current.StartsWith(compositionInputPrefix, StringComparison.Ordinal))
         {
             EnqueueDirectEdit(async () =>
@@ -655,6 +684,12 @@ public sealed partial class DocumentEditor
             Task.CompletedTask);
     }
 
+    private void OnDirectSelectionChanged(object sender, RoutedEventArgs args)
+    {
+        if (platformComposing)
+            PostCompositionFeedback();
+    }
+
     private void OnDirectCompositionEnded(TextBox sender, TextCompositionEndedEventArgs args)
     {
         if (!platformComposing)
@@ -667,6 +702,9 @@ public sealed partial class DocumentEditor
         ulong? caretViewport = compositionCaretViewport;
         compositionCaretViewport = null;
         platformComposing = false;
+        compositionSequence++;
+        compositionFeedback = null;
+        PostCompositionFeedback();
         previewVersion++;
         capturedInputText = current;
         EnqueueDirectEdit(() => FinishNativePreviewAsync(change, caretViewport));
@@ -703,6 +741,8 @@ public sealed partial class DocumentEditor
         {
             nativePreviewDisabled = true;
             await CancelNativePreviewAsync();
+            if (live && platformComposing)
+                SetCompositionFeedback(compositionInputPrefix, DirectInput.Text);
             return;
         }
 
@@ -757,6 +797,193 @@ public sealed partial class DocumentEditor
             await RefreshEditedPageAsync(current, cancelled);
         }
         previewText = "";
+    }
+
+    private void SetCompositionFeedback(string before, string buffer, bool submitting = false)
+    {
+        if (compositionFeedback is { } feedback && page?.Target.DocumentId == feedback.PaintedTarget.DocumentId)
+        {
+            // Carry forward the whole unpainted suffix, including preceding committed syllables.
+            compositionFeedback = buffer.StartsWith(feedback.PaintedBuffer, StringComparison.Ordinal)
+                ? feedback with
+                {
+                    Sequence = compositionSequence,
+                    Text = buffer[feedback.PaintedBuffer.Length..],
+                    CommittedTarget = submitting ? null : feedback.CommittedTarget,
+                }
+                : null;
+        }
+        else
+            compositionFeedback = CreateCompositionFeedback(before, buffer);
+        if (!submitting && !platformComposing && compositionFeedback is { Text.Length: 0, CommittedTarget: null })
+            compositionFeedback = null;
+        PostCompositionFeedback();
+    }
+
+    private CompositionFeedback? CreateCompositionFeedback(string before, string buffer) =>
+        page is { } current && lastInputCaret is { } position && position.Target == current.Target &&
+        buffer.Length > before.Length && buffer.StartsWith(before, StringComparison.Ordinal)
+            ? new CompositionFeedback(compositionSequence, before, buffer[before.Length..], position.Caret,
+                position.Target, null, editorInfo?.Selection is { } selection &&
+                    !SamePosition(selection.Anchor, selection.Focus))
+            : null;
+
+    private void PostCompositionFeedback()
+    {
+        if (compositionFeedbackPosted)
+            return;
+        compositionFeedbackPosted = DispatcherQueue.TryEnqueue(() =>
+        {
+            compositionFeedbackPosted = false;
+            DrawCompositionFeedback();
+        });
+    }
+
+    private void DrawCompositionFeedback()
+    {
+        shiftedCompositionWidth = null;
+        if (forwardDeleteOverlay is not null)
+            forwardDeleteOverlay.Visibility = Visibility.Collapsed;
+        DirectCompositionFallback.Visibility = Visibility.Collapsed;
+        if (TryDrawInlineComposition())
+            return;
+
+        DirectCompositionHint.Visibility = Visibility.Collapsed;
+        if (editLine is { Requested: > 0 } deleting && DrawForwardDelete(deleting))
+            return;
+        DirectCaret.Visibility = Visibility.Collapsed;
+    }
+
+    private bool TryDrawInlineComposition()
+    {
+        if (compositionFeedback is not { } feedback || page?.Target.DocumentId != feedback.PaintedTarget.DocumentId)
+            return false;
+
+        if (feedback.CommittedTarget is { } target &&
+            pageSurfaces.TryGetValue(feedback.Anchor.Page, out PageSurface? surface) &&
+            surface.ContainsCommittedPoint(target, new Point(feedback.Anchor.X, feedback.Anchor.Y)))
+        {
+            // Once the confirmed prefix is painted, continue the live composition at its native caret.
+            compositionFeedback = platformComposing ? CreateCompositionFeedback(capturedInputText, DirectInput.Text) : null;
+            if (compositionFeedback is not { } remaining)
+                return false;
+            feedback = remaining;
+        }
+
+        PageCaret anchor = feedback.Anchor;
+        if (feedback.Text.Length == 0 || continuousPages?.TryGet(anchor.Page, out PagePlacement placement) != true)
+            return false;
+
+        double x = (placement.Left + anchor.X) * zoom;
+        double y = (placement.Top + anchor.Y) * zoom;
+        double height = anchor.Height * zoom;
+        if (DirectCompositionRun.Text != feedback.Text)
+            DirectCompositionRun.Text = feedback.Text;
+        DirectCompositionText.FontSize = directInputFont is { } font ? font.Size * zoom : InputFontSize(height);
+        DirectCompositionText.FontFamily = directInputFont?.Family ?? DirectInput.FontFamily;
+        DirectCompositionText.LineHeight = height;
+        DirectCompositionHint.Visibility = Visibility.Visible;
+        if (!feedback.ReplacingSelection && !PrepareCompositionSpace(feedback))
+        {
+            DirectCompositionHint.Visibility = Visibility.Collapsed;
+            DirectCompositionFallback.Text = feedback.Text;
+            DirectCompositionFallback.Visibility = Visibility.Visible;
+            ShowDirectCaret(x, y, height);
+            return true;
+        }
+        Canvas.SetLeft(DirectCompositionHint, x);
+        Canvas.SetTop(DirectCompositionHint, y);
+        UpdateCompositionCaret();
+        return true;
+    }
+
+    private bool PrepareCompositionSpace(CompositionFeedback feedback)
+    {
+        if (forwardDeleteProbe is not { } probe || probe.Target != feedback.PaintedTarget ||
+            !pageSurfaces.TryGetValue(feedback.Anchor.Page, out PageSurface? surface) ||
+            !surface.HasFrame(probe.Frame))
+            return false;
+        if (editLineAtEnd)
+            return true;
+        if (editLine is not { Requested: 0 } line || line.Anchor != feedback.Anchor)
+            return false;
+
+        double width = MeasureCompositionWidth(feedback.Text);
+        double advance = width / zoom;
+        if (advance <= 0 || advance > line.FreeWidth ||
+            !DrawShiftedEditLine(line, line.Anchor.X, advance, line.Bounds.Right - line.Anchor.X + advance))
+            return false;
+        shiftedCompositionWidth = width;
+        return true;
+    }
+
+    private double MeasureCompositionWidth(string text)
+    {
+        if (compositionMeasure is null)
+        {
+            var run = new Run();
+            var paragraph = new Paragraph { Inlines = { run } };
+            var block = new RichTextBlock
+            {
+                TextWrapping = DirectCompositionText.TextWrapping,
+                LineStackingStrategy = DirectCompositionText.LineStackingStrategy,
+                Blocks = { paragraph },
+            };
+            compositionMeasure = (block, run);
+        }
+
+        // Keep the on-screen run arranged so its text pointers can move the caret.
+        var (probe, probeRun) = compositionMeasure.Value;
+        probe.FontSize = DirectCompositionText.FontSize;
+        probe.FontFamily = DirectCompositionText.FontFamily;
+        probe.LineHeight = DirectCompositionText.LineHeight;
+        if (probeRun.Text != text)
+            probeRun.Text = text;
+        probe.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        return probe.DesiredSize.Width;
+    }
+
+    private void OnCompositionLayoutUpdated(object? sender, object args) => UpdateCompositionCaret();
+
+    private void UpdateCompositionCaret()
+    {
+        if (DirectCompositionHint.Visibility != Visibility.Visible || compositionFeedback is not { } feedback)
+            return;
+
+        int offset = feedback.Text.Length;
+        if (platformComposing && feedback.Sequence == compositionSequence)
+        {
+            offset = Math.Clamp(DirectInput.SelectionStart + DirectInput.SelectionLength - feedback.PaintedBuffer.Length,
+                0, offset);
+        }
+
+        if (offset == feedback.Text.Length && shiftedCompositionWidth is double width)
+        {
+            ShowDirectCaret(Canvas.GetLeft(DirectCompositionHint) + width,
+                Canvas.GetTop(DirectCompositionHint), DirectCompositionText.LineHeight);
+            return;
+        }
+
+        // RichTextBlock exposes the glyph edge after XAML lays out the run.
+        LogicalDirection direction = offset == feedback.Text.Length ? LogicalDirection.Backward : LogicalDirection.Forward;
+        TextPointer? position = offset == feedback.Text.Length ? DirectCompositionRun.ContentEnd :
+            DirectCompositionRun.ContentStart.GetPositionAtOffset(offset, direction);
+        if (position?.GetCharacterRect(direction) is { Height: > 0 } edge)
+        {
+            ShowDirectCaret(Canvas.GetLeft(DirectCompositionHint) + edge.X,
+                Canvas.GetTop(DirectCompositionHint), DirectCompositionText.LineHeight);
+        }
+    }
+
+    private static double InputFontSize(double height) => Math.Clamp(height * 0.8, 9, 48);
+
+    private void ShowDirectCaret(double x, double y, double height)
+    {
+        HideNavigationCaret();
+        Canvas.SetLeft(DirectCaret, x);
+        Canvas.SetTop(DirectCaret, y);
+        DirectCaret.Height = height;
+        DirectCaret.Visibility = Visibility.Visible;
     }
 
     private async void OnDirectPreviewKeyDown(object sender, KeyRoutedEventArgs args)
@@ -854,9 +1081,14 @@ public sealed partial class DocumentEditor
         if (key is NativeEditKey command)
         {
             args.Handled = true;
-            EmptyInputControl();
-            ulong? viewport = CaptureCaretViewport();
-            _ = EnqueueDirectEdit(() => ApplyDirectKeyAsync(command, shift, viewport));
+            if (command == NativeEditKey.DeleteForward)
+                QueueForwardDelete();
+            else
+            {
+                EmptyInputControl();
+                ulong? viewport = CaptureCaretViewport();
+                _ = EnqueueDirectEdit(() => ApplyDirectKeyAsync(command, shift, viewport));
+            }
         }
     }
 
@@ -916,6 +1148,13 @@ public sealed partial class DocumentEditor
         PageCaret? caret = await worker.CaretAsync(current.Target, selection.Focus, token);
         SelectionRectangle[] rectangles = SamePosition(selection.Anchor, selection.Focus) ? [] :
             await worker.GetSelectionRectanglesAsync(current, selection, token);
+        if (caret is not null && rectangles.Length == 0 && !platformComposing &&
+            (focus || (directInputFont is null && capturedInputText.Length == 0)))
+        {
+            // Resolve the insertion style at the caret, before the next typing burst.
+            // Font size is stored in hundredths of a point, converted to 96-DPI units here.
+            await ReadDirectInputFontAsync(current, selection, token);
+        }
         if (page is not { } active || active.Target != current.Target || active.FontGeneration != current.FontGeneration)
             return;
 
@@ -925,10 +1164,35 @@ public sealed partial class DocumentEditor
             caretViewport == viewportCaretVersion)
             ShowDocumentPoint(placement, caret.X, caret.Y, caret.Height, keyboard);
         DrawDirectGeometry(keyboard && followCaret && caretViewport == viewportCaretVersion);
+        PrepareDirectEditLine();
         if (focus && caret is not null && editorWindowActive)
         {
             PageCanvas.UpdateLayout();
             DirectInput.Focus(FocusState.Programmatic);
+        }
+    }
+
+    private async Task ReadDirectInputFontAsync(PageInfo current, TextSelection selection, CancellationToken token)
+    {
+        try
+        {
+            NativeSelectionFormatting? formatting = await worker.GetSelectionFormattingAsync(current.Target,
+                current.FontGeneration, selection, token);
+            if (page is not { } active || active.Target != current.Target || active.FontGeneration != current.FontGeneration)
+                return;
+            directInputFont = null;
+            if (formatting is { FontSize: { Kind: "uniform", Value: > 0 } size })
+            {
+                string? family = formatting.FontNames?.FirstOrDefault() is { Kind: "uniform" } name ? name.Value : null;
+                directInputFont = (size.Value / 75.0, string.IsNullOrWhiteSpace(family) ? null : new FontFamily(family),
+                    string.Equals(formatting.Alignment, "left", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(formatting.Alignment, "justify", StringComparison.OrdinalIgnoreCase));
+            }
+        }
+        catch (Exception error)
+        {
+            // Text entry remains available when the engine cannot inspect the insertion style.
+            System.Diagnostics.Debug.WriteLine(error);
         }
     }
 
@@ -937,6 +1201,7 @@ public sealed partial class DocumentEditor
         if (selectionMarks.Parent is null)
             DirectEditOverlay.Children.Add(selectionMarks);
         selectionMarks.Children.Clear();
+        DrawCompositionFeedback();
         if (page is not PageInfo current || directGeometry is not { } geometry ||
             geometry.Target != current.Target || geometry.FontGeneration != current.FontGeneration ||
             continuousPages is not { } layout)
@@ -958,9 +1223,10 @@ public sealed partial class DocumentEditor
             return;
         }
 
+        lastInputCaret = (current.Target, caret);
         double x = caretPage.Left + caret.X;
         double y = caretPage.Top + caret.Y;
-        if (geometry.Selection.Length == 0)
+        if (geometry.Selection.Length == 0 && DirectCaret.Visibility != Visibility.Visible)
             PositionNavigationCaret(caret.Page, x * zoom, y * zoom, caret.Height * zoom, keyboard);
         else
             HideNavigationCaret();
@@ -993,6 +1259,7 @@ public sealed partial class DocumentEditor
         directGeometry = null;
         selectionMarks.Children.Clear();
         HideNavigationCaret();
+        DrawCompositionFeedback();
         ClearTableObjectSelection();
         ClearShapeObjectSelection();
     }
@@ -1021,6 +1288,9 @@ public sealed partial class DocumentEditor
         dragTextUnit = null;
         preferredX = null;
         previewVersion++;
+        compositionSequence++;
+        compositionFeedback = null;
+        lastInputCaret = null;
         ClearDirectGeometry();
         ClearTableCellBlock();
         DirectInput.Visibility = Visibility.Collapsed;

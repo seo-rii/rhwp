@@ -1,6 +1,7 @@
 import { WasmBridge, type DeferredFocusedPagePatch } from '@/core/wasm-bridge';
-import type { LayerRenderProfile } from '@/core/types';
+import type { LayerRenderProfile, PageLayerTree } from '@/core/types';
 import type { FontDecisionTraceRecordV1 } from '@/core/font-decision-trace';
+import { CanvasKitImageCapacityError } from './canvaskit/browser-image-decoder.ts';
 import { layerPaintOpReplayPlane } from './canvaskit/replay-plane';
 import type {
   CanvasKitFontDecisionEvidence,
@@ -217,11 +218,12 @@ export class PageRenderer {
     displayScale: number,
     dpr: number,
     context: PageRenderContext = {},
+    preparedTree?: PageLayerTree,
   ): PageRenderResult {
     if (this.backend === 'canvaskit') {
       this.layerSummaryCache.delete(pageIdx);
       this.surfaceLayerCountCache.set(pageIdx, 1);
-      const renderedCanvas = this.renderPageCanvasKit(pageIdx, canvas, renderScale);
+      const renderedCanvas = this.renderPageCanvasKit(pageIdx, canvas, renderScale, displayScale, preparedTree);
       return { needsTextEditStaticLayerVerification: false, renderedCanvas };
     }
 
@@ -417,19 +419,22 @@ export class PageRenderer {
     for (const element of elements) parent.appendChild(element);
   }
 
-  prepareCanvasKitPageResources(pageIdx: number): Promise<void> | null {
-    if (this.backend !== 'canvaskit' || !this.canvaskitRenderer) return null;
-    return this.canvaskitRenderer.preparePageResources(
-      this.wasm.getPageLayerTreeObject(pageIdx, this.renderProfile),
-      key => this.wasm.getSourceImageBytes(key),
-      this.wasm.documentGeneration,
+  prepareCanvasKitPageResources(pageIdx: number): { tree: PageLayerTree; pending: Promise<void> | null } {
+    if (!this.canvaskitRenderer) throw new Error('CanvasKit renderer가 초기화되지 않았습니다');
+    const tree = this.wasm.getPageLayerTreeObject(pageIdx, this.renderProfile, { forScreenReplay: true });
+    const pending = this.canvaskitRenderer.preparePageResources(
+      tree, key => this.wasm.getSourceImageBytes(key), this.wasm.documentGeneration,
+      true, // wasm-bindgen transfers a new Uint8Array, exclusively owned by this replay.
     );
+    return { tree, pending };
   }
 
   private renderPageCanvasKit(
     pageIdx: number,
     canvas: HTMLCanvasElement,
     renderScale: number,
+    displayScale: number,
+    preparedTree?: PageLayerTree,
   ): HTMLCanvasElement {
     this.canvaskitDiagnosticsByPage.delete(pageIdx);
     if (!this.canvaskitRenderer) {
@@ -447,7 +452,7 @@ export class PageRenderer {
     let renderStarted = false;
     try {
       const pageInfo = this.wasm.getPageInfo(pageIdx);
-      const tree = this.wasm.getPageLayerTreeObject(pageIdx, this.renderProfile);
+      const tree = preparedTree ?? this.wasm.getPageLayerTreeObject(pageIdx, this.renderProfile, { forScreenReplay: true });
       // 인쇄 종이는 원본 조판 상자와 다를 수 있다. Canvas2D와 같은 공통
       // paint 결과의 크기를 소비하고, 편집·여백 정보는 원본 pageInfo로 유지한다.
       const width = Math.max(1, Math.ceil(tree.pageWidth * renderScale));
@@ -463,6 +468,8 @@ export class PageRenderer {
         key => this.wasm.getSourceFontBytes(key),
         this.wasm.documentGeneration,
         key => this.wasm.getSourceImageBytes(key),
+        { edges: this.pageMarginGuideEdges, displayScale },
+        preparedTree !== undefined,
       );
       this.canvaskitDiagnosticsByPage.set(pageIdx, this.canvaskitRenderer.diagnostics());
       this.cancelReRender(pageIdx);
@@ -474,7 +481,7 @@ export class PageRenderer {
       console.error(`[PageRenderer] CanvasKit 페이지 렌더링 실패 (page=${pageIdx}):`, error);
       this.cancelReRender(pageIdx);
       this.imageRetryCounts.delete(pageIdx);
-      if (!renderStarted) throw error;
+      if (!renderStarted || error instanceof CanvasKitImageCapacityError) throw error;
       const replacement = parent && canvasChildIndex >= 0
         ? parent.children.item(canvasChildIndex)
         : null;
@@ -1406,10 +1413,8 @@ export class PageRenderer {
     while ((d = dataUrlRe.exec(json)) !== null) {
       enqueue(`data:${d[1]};base64,${d[2]}`);
     }
-    // 벡터 rawSvg(차트/OLE 미리보기)는 내부 raster data URL 이 없어 위 정규식으로
-    // 잡히지 않는다. web_canvas.render_raw_svg 와 동일하게 조각을 wrap 한 SVG data URL
-    // 을 프리페치해야 비동기 로드 완료 신호를 얻어 지연 재렌더(finish)가 발동하고,
-    // WASM 캐시의 SVG 이미지가 로드 완료 상태로 flow-static overlay 에 그려진다.
+    // 차트/OLE는 web_canvas.render_raw_svg가 실제로 그리는 바깥 SVG도 기다린다.
+    // 내부 무늬 그림만 준비된 시점에 finish하면 재그리기 예약이 모두 취소된다.
     const hadRawSvg = json.includes('"type":"rawSvg"');
     if (hadRawSvg && layerTree !== null) {
       const vectorRawSvgUrls: string[] = [];
