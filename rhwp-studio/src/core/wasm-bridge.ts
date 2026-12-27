@@ -4,7 +4,7 @@ import { publishPreparedPdf } from './pdf-open';
 import { RecoveryCipher } from '../recovery/recovery-crypto';
 import init, { HwpDocument, version } from '@wasm/rhwp.js';
 import { CanvasMetricSession, withPortableMetrics } from './canvas-metric-session';
-import { HostCanvasFontSession, scopedHostCanvasFont, withHostCanvasFonts } from './host-canvas-fonts';
+import { HostCanvasFontSession, type HostCanvasFontResolver, scopedHostCanvasFont, withHostCanvasFonts } from './host-canvas-fonts';
 import { EQUATION_SOURCE_FAMILIES, EquationSourceFontSession, type EquationSourceFontDocument } from './equation-source-font-session';
 import { ordinaryTextFontFaceData, type OrdinaryTextFontSource } from './ordinary-text-font';
 import { NativePuaFontSession, type NativePuaFontDocument } from './native-pua-font-session';
@@ -263,7 +263,7 @@ const canvasFontResolution = new CanvasFontResolutionScope(
   font => scopedHostCanvasFont(font) ?? substituteCssFontFamily(font),
 );
 
-function withCanvasFontResolution<T>(session: HostCanvasFontSession | null, operation: () => T): T {
+function withCanvasFontResolution<T>(session: HostCanvasFontResolver | null, operation: () => T): T {
   return withHostCanvasFonts(session, () => canvasFontResolution.run(operation));
 }
 
@@ -1266,6 +1266,15 @@ export class WasmBridge {
       collectHostFontRequests(previewTree ?? this.getPageLayerTreeObject(pageNum, 'screen', { forScreenReplay: true })), this.doc, paint);
   }
 
+  private withCanvasPaintFonts<T>(pageNum: number, profile: LayerRenderProfile, paint: () => T): T {
+    if (profile !== 'print') return this.withHostPageFonts(pageNum, paint);
+    // 화면 조판이나 쪽별 윤곽은 빌리지 않는다. 메트릭 전환 안에서 실제 paint에만
+    // 글꼴을 연결하고 예외가 발생해도 바깥 세션과 화면 메트릭을 함께 복원한다.
+    return this.withPortableMetrics(() => withCanvasFontResolution({
+      resolve: font => this.hostCanvasFonts.resolve(font, 'print'),
+    }, paint));
+  }
+
   renderPageToCanvas(pageNum: number, canvas: HTMLCanvasElement, scale = 1.0): void {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     this.withHostPageFonts(pageNum, () => this.doc!.renderPageToCanvas(pageNum, canvas, scale));
@@ -1299,11 +1308,8 @@ export class WasmBridge {
       ) => void;
     };
     if (typeof d.renderPageToCanvasFilteredWithProfile === 'function') {
-      if (profile === 'print') {
-        this.withPortableMetrics(() => d.renderPageToCanvasFilteredWithProfile!(pageNum, canvas, scale, layerKind, profile));
-        return;
-      }
-      this.withHostPageFonts(pageNum, () => d.renderPageToCanvasFilteredWithProfile!(pageNum, canvas, scale, layerKind, profile));
+      this.withCanvasPaintFonts(pageNum, profile, () =>
+        d.renderPageToCanvasFilteredWithProfile!(pageNum, canvas, scale, layerKind, profile));
       return;
     }
     if (profile !== 'screen') {
@@ -1343,7 +1349,7 @@ export class WasmBridge {
     if (typeof d.renderPagePatchToCanvasFilteredWithProfile !== 'function') {
       throw new Error('[WasmBridge] 현재 WASM은 focused page patch 렌더링을 지원하지 않습니다');
     }
-    this.withHostPageFonts(pageNum, () => d.renderPagePatchToCanvasFilteredWithProfile!(
+    this.withCanvasPaintFonts(pageNum, profile, () => d.renderPagePatchToCanvasFilteredWithProfile!(
       pageNum,
       canvas,
       scale,
