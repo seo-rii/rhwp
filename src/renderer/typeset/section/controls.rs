@@ -443,11 +443,23 @@ impl TypesetEngine {
                                     crate::renderer::float_placement::overflow_para_object_next_page_placement(
                                         ctrl,
                                         host_top,
+                    para.text.is_empty()
+                                            && para.controls.iter().all(|c| matches!(c, Control::ColumnDef(_) | Control::SectionDef(_) | Control::Picture(_)))
+                                            && paragraphs.get(para_idx + 1).is_some_and(|next| {
+                                                next.text.is_empty() && matches!(next.controls.as_slice(), [Control::Table(_)])
+                                            }),
                                         st.available_height(),
                                         self.dpi,
                                     )
                                 })
                             {
+                                let (placement, target_page) = st.place_with_deferred_frames(
+                                    paragraphs,
+                                    (para_idx, ctrl_idx),
+                                    placement,
+                                    styles,
+                                    self.dpi,
+                                );
                                 st.defer_stored_frame(
                                     crate::renderer::typeset::DeferredStoredFrameControl {
                                         following_body_para_index: None,
@@ -455,7 +467,7 @@ impl TypesetEngine {
                                         para_index: para_idx,
                                         control_index: ctrl_idx,
                                         placement,
-                                        target_page: None,
+                                        target_page,
                                     },
                                 );
                                 continue;
@@ -555,6 +567,7 @@ impl TypesetEngine {
                                 st.add_visible_float_exclusion(
                                     super::super::VisibleFloatExclusion {
                                         para_index: para_idx,
+                                        table_index: None,
                                         top: placement.table_top,
                                         bottom: placement.occupied_bottom,
                                     },

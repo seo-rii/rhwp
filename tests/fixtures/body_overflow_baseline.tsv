@@ -8,6 +8,11 @@ age-tech/156678302.hwp	1
 docs1095/1057198.hwp	8
 # 문서 #1270 대조군의 1쪽 표 상자가 수정 전후 모두 4.76px 넘는다. 한컴 인쇄 대조는 mydocs/pr/assets/docs1270/README.md 참조.
 docs1270/17443009.hwp	1
+# 문서 #1288의 27·29·30·32쪽은 테두리 없는 바깥 표 상자가 원본 저장 높이대로 본문 아래 4.5~43.6px까지 놓인다. 수정 전후 같은 4건이고 보이는 안쪽 괘선은 한글 2024 인쇄본과 1px 이내다. 네 쪽 Native·fresh WASM 99.98% 이상. mydocs/pr/assets/docs1288/
+docs1288/3179300.hwpx	4
+# 문서 #1293 보험 신청서 3쪽(가로) 표는 본문 바닥(755.9px) 아래 761.05px까지 놓인다. 한글 2020 인쇄본의 아래 테두리도 760~761px이고 3쪽은 수정 전후 Native·fresh WASM 100.00%다. mydocs/pr/assets/issue_1293_hours/README.md
+docs1293/insurance.hwp	1
+docs1293/insurance.hwpx	1
 # 문서 #462의 바깥 표는 기준과 수정본 모두 본문 아래 8.19px까지 놓인다. 한컴 인쇄본과 마지막 수신인의 하단이 같다. mydocs/verification/docs462/README.md
 docs462/consent.hwp	1
 hwpx/pet-industry/mafra-pet-feed-center-2026.hwpx	1
@@ -362,3 +367,17 @@ issue8329/meal-table-anonymous.hwpx	1
 # 한컴 2024 Print·Native·fresh WASM의 아래 괘선은 모두 y=1042~1043px, raw 99.85%/99.80%.
 # 근거: mydocs/pr/assets/issues-oldest-batch13-20261221/intake/pr10579-body-overflow-baseline.json.
 policy-research-review/1371000-201100058-evaluation-result.hwp	1
+# #10709 신규 원본 29쪽 표 하단은 기존과 후보 모두 1034.653px, 본문 하단 1028.04px다. 독립 한컴 2020 Print의 하단 괘선도 1033.589px에 인쇄되며 양쪽 raw 100.00%. 의도된 상한 1건의 근거: mydocs/pr/assets/issues-oldest-batch26-20261224/10709-10710/page29-bottom-print-proof.json.
+issue10709/urban-ecosystem-guidelines.hwpx	1
+# #10736 원 PR의 공식 저장 속성 검증 입력 3종. 기존 devel과 후보의 SVG 전쪽·layout-anomaly 좌표 및 공차 2px body probe 일치.
+# 신규 표본의 기존 검출값만 등록. 근거: mydocs/pr/assets/issues-oldest-batch29-20261224/new-sample-ratchet-comparison.json.
+pr10736/3068005-han.hwp	3
+pr10736/3068005.hwpx	3
+pr10736/3248143.hwpx	1
+# #10738·#10739 신규 견본의 표 하단은 수정 전후가 같다. 독립 한컴 2020 Print도 본문 바닥 아래에 인쇄하고(마지막 글자 1039.8px, 아래 괘선 1063.3px) 해당 쪽은 raw 100.00%다. 근거: mydocs/pr/assets/issue_10737/body-overflow-print-proof.json.
+issue10738/approval-heading-before-table.hwpx	1
+issue10739/press-single-row-rowbreak.hwpx	1
+# #10831 신규 원본 8쪽 표 아래 괘선은 수정 전(devel dd02c9d02b)과 후가 같은 2.61px 넘침이다. 독립 한컴 2020 Print 도 아래 괘선을 1040~1041px(본문 바닥 1039.36px)에 인쇄하고 8쪽 Native raw 99.92다.
+issue10831/public_data_open_plan.hwp	1
+# #8114: 제보의 189×267mm 그림은 기준과 후보 모두 1건이다. 한컴 2024 인쇄와 두 경로에서 전 2쪽 100%. 근거: mydocs/pr/assets/oldest-batch34-20261225/8114/print-proof.json.
+issue8114/8114-new.hwp	1

@@ -634,6 +634,9 @@ pub struct RawSvgNode {
     /// 화면용 차트 모델과 함께 보존한 저장 OLE의 인쇄 장치 이미지.
     #[serde(skip)]
     pub(crate) print_emf_source: Option<crate::emf::EmfReplaySource>,
+    /// 인쇄 시 참조 장치의 선 폭을 보존하는 벡터 프레젠테이션.
+    #[serde(skip)]
+    pub(crate) print_reference_emf: bool,
     /// 삽입할 SVG 조각 (유효한 `<g>...</g>` 또는 개별 요소)
     pub svg: String,
     /// 원본 개체 참조. OLE RawSvg 선택/속성 진입에 사용한다.
@@ -651,6 +654,7 @@ impl RawSvgNode {
         Self {
             emf_source: None,
             print_emf_source: None,
+            print_reference_emf: false,
             svg,
             control_ref: None,
             cell_context: None,
@@ -667,6 +671,7 @@ impl RawSvgNode {
         Self {
             emf_source: None,
             print_emf_source: None,
+            print_reference_emf: false,
             svg,
             control_ref: Some(ObjectControlRef::ole(
                 section_index,
@@ -1397,6 +1402,55 @@ pub struct TableNode {
     /// `ImageNode.cell_context`(Task #1161)와 동일 메커니즘. 최외곽 표는 `None`.
     #[serde(default)]
     pub cell_context: Option<CellContext>,
+}
+
+impl TableNode {
+    /// Resolve the model owner for both inline and recursive nested table layout.
+    pub(crate) fn model_address<'a>(
+        &'a self,
+        node: &RenderNode,
+    ) -> Option<(usize, usize, usize, &'a [super::layout::CellPathEntry])> {
+        let section = self.section_index?;
+        let paragraph = self.para_index?;
+        let control = self.control_index?;
+        let Some(context) = &self.cell_context else {
+            return Some((section, paragraph, control, &[]));
+        };
+        if context.in_textbox || context.path.is_empty() {
+            return None;
+        }
+        let (entry, preceding) = context.path.split_last()?;
+        // Recursive block layout adds a placeholder for the nested table itself.
+        // Inline layout keeps the host cell path, even when its indices happen
+        // to equal the placeholder. A direct text run disambiguates that case.
+        let recursive = entry.cell_index == 0
+            && entry.cell_para_index == 0
+            && context.nested_table_meta() == Some((paragraph, control))
+            && !node
+                .children
+                .iter()
+                .filter(|child| matches!(child.node_type, RenderNodeType::TableCell(_)))
+                .any(|cell| has_inline_table_text(cell, context, control));
+        let parents = if recursive { preceding } else { &context.path };
+        Some((section, context.parent_para_index, control, parents))
+    }
+}
+
+fn has_inline_table_text(node: &RenderNode, host: &CellContext, control: usize) -> bool {
+    match &node.node_type {
+        RenderNodeType::Table(_) | RenderNodeType::TextBox => false,
+        RenderNodeType::TextRun(run) => run.cell_context.as_ref().is_some_and(|context| {
+            !context.in_textbox
+                && context.parent_para_index == host.parent_para_index
+                && context.path.split_last().is_some_and(|(leaf, parents)| {
+                    parents == host.path && leaf.control_index == control
+                })
+        }),
+        _ => node
+            .children
+            .iter()
+            .any(|child| has_inline_table_text(child, host, control)),
+    }
 }
 
 /// 표 셀 노드

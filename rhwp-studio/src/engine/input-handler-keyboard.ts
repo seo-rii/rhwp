@@ -1,4 +1,5 @@
 import { isBodyControl } from './picture-hit-policy';
+import { cancelInlineDrag } from './input-handler-mouse';
 /** input-handler keyboard methods — extracted from InputHandler class */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -24,6 +25,7 @@ import { tableObjectClipboardTarget } from './table-object-clipboard-target';
 import { inlineOfficeClipboardImages, liftImagesToBlockLevel, needsRtfImageInlining } from './office-clipboard-images';
 import { unsupportedHwpJsonControls } from './hwpjson-paste-guard';
 import { prepareOfficeHtmlForCore } from './office-html-sanitize';
+import { dropInvisibleColors } from './office-html-colors';
 import { userSettings } from '@/core/user-settings';
 import { scrollByPageStep, type PageScrollDirection } from '@/view/page-scroll';
 import { emitHeaderFooterModeChanged } from './header-footer-mode';
@@ -981,6 +983,11 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
 
   // 조합 종료까지 기다리면 그 사이의 mouseup이 그림 이동을 확정한다.
   const imeEscape = (e.isComposing || e.keyCode === 229) && e.code === 'Escape';
+  if (this.inlineDrag && (e.key === 'Escape' || imeEscape)) {
+    e.preventDefault();
+    cancelInlineDrag.call(this);
+    return;
+  }
   if (this.isPictureMoveDragging && (e.key === 'Escape' || imeEscape)) {
     e.preventDefault();
     this.cancelPictureMoveDrag();
@@ -2585,7 +2592,9 @@ function pasteHwpJsonModel(this: any, model: string, hasSelection: boolean): boo
 
 /** jb: 외부 HTML 붙여넣기 본체 — 코어 정리 → pasteHtml → 실패 시 text/plain 폴백. */
 function pasteExternalHtml(this: any, html: string, text: string, hasSelection: boolean): void {
-  const htmlForCore = prepareOfficeHtmlForCore(html, userSettings.getAll().import.defaultHtmlTableBorder);
+  const htmlForCore = dropInvisibleColors(
+    prepareOfficeHtmlForCore(html, userSettings.getAll().import.defaultHtmlTableBorder),
+  );
   console.debug(`[paste] HTML 붙여넣기 시작: 원본 ${html.length}자 → 정리 ${htmlForCore.length}자, img ${(htmlForCore.match(/<img\b/gi) ?? []).length}개`);
   let htmlPasted = false;
   let selectionConsumed = false;
