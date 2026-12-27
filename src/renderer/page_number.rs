@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 
-use crate::renderer::pagination::{PageContent, PageItem};
+use crate::renderer::pagination::{PageContent, PageItem, PageNumberParity};
 
 /// 쪽번호를 1회성 NewNumber 적용 + 단조 증가로 계산하는 어시스턴트.
 pub(crate) struct PageNumberAssigner<'a> {
@@ -31,6 +31,8 @@ pub(crate) struct PageNumberAssigner<'a> {
     /// 직전 [`assign`](Self::assign) 호출에서 NewNumber 가 발화했는지 여부.
     /// 구역 간 carry 를 재시작 지점 앞에서 멈추는 데 쓴다 (Issue #6206).
     last_restarted: bool,
+    /// 직전 [`assign`](Self::assign) 호출의 쪽에 걸린 홀/짝수 조정과, 그 때문에 번호를 건너뛰었는지.
+    last_parity: Option<PageNumberParity>,
 }
 
 impl<'a> PageNumberAssigner<'a> {
@@ -45,6 +47,7 @@ impl<'a> PageNumberAssigner<'a> {
             page_ordinal: 0,
             numbering_started: false,
             last_restarted: false,
+            last_parity: None,
         }
     }
 
@@ -81,6 +84,7 @@ impl<'a> PageNumberAssigner<'a> {
         storage: &S,
     ) -> Result<u32, S::Error> {
         self.last_restarted = false;
+        self.last_parity = None;
         for (idx, &(nn_pi, nn_num)) in self.new_page_numbers.iter().enumerate() {
             if self.consumed.contains(&idx) {
                 continue;
@@ -102,19 +106,16 @@ impl<'a> PageNumberAssigner<'a> {
         // 두고 번호만 넘긴다(독일의 법령체계 264쪽: 제3장 시작 쪽 140 → 141, 쪽 수 같음).
         // 같은 쪽의 새 번호 지정 뒤에 본다.
         if self.targets_are_pages {
-            use crate::model::control::PageStartsOn;
             let want = self
                 .parity_adjusts
                 .iter()
                 .rev()
                 .find(|(page, _)| *page == self.page_ordinal)
                 .map(|(_, want)| *want);
-            let odd = self.counter % 2 == 1;
-            if matches!(
-                (want, odd),
-                (Some(PageStartsOn::Odd), false) | (Some(PageStartsOn::Even), true)
-            ) {
-                self.counter += 1;
+            if let Some(want) = want {
+                let skipped = parity_mismatch(want, self.counter);
+                self.counter += u32::from(skipped);
+                self.last_parity = Some(PageNumberParity { want, skipped });
             }
         }
         let assigned = self.counter;
@@ -128,6 +129,11 @@ impl<'a> PageNumberAssigner<'a> {
     /// 재시작 값은 절대값이므로 그 페이지부터는 구역 carry 를 더하면 안 된다 (Issue #6206).
     pub fn last_restarted(&self) -> bool {
         self.last_restarted
+    }
+
+    /// 직전 [`assign`](Self::assign) 의 쪽에 걸린 홀/짝수 조정.
+    pub fn last_parity(&self) -> Option<PageNumberParity> {
+        self.last_parity
     }
 
     /// 다음 페이지에 적용될 카운터 값 (구역 carry 용).
@@ -160,6 +166,38 @@ impl<'a> PageNumberAssigner<'a> {
                 PageItem::EndnoteSeparator { .. } => false,
             })
         })
+    }
+}
+
+/// 쪽 번호가 홀/짝수 조정이 요구한 홀짝과 다른가.
+fn parity_mismatch(want: crate::model::control::PageStartsOn, number: u32) -> bool {
+    use crate::model::control::PageStartsOn;
+    match want {
+        PageStartsOn::Odd => number.is_multiple_of(2),
+        PageStartsOn::Even => !number.is_multiple_of(2),
+        _ => false,
+    }
+}
+
+/// 구역 안에서 1부터 매긴 쪽 번호에 앞 구역에서 이어 온 번호 `carried` 를 더한다.
+///
+/// 홀/짝수 조정은 구역 안 번호로 먼저 판정돼 있으므로, 이어진 번호로 다시 판정한다. 이어 온
+/// 번호가 홀수면 홀짝이 뒤집혀, 건너뛰지 않아야 할 번호를 건너뛰거나 그 반대가 된다(문서 #1262:
+/// 222쪽 다음의 홀수 쪽 시작이 223 이 아니라 224 가 됐다). `새 번호로 시작` 값은 절대값이라
+/// 그 쪽부터는 더하지 않는다(#6206).
+pub(crate) fn continue_page_numbers(pages: &mut [PageContent], carried: u32) {
+    let mut skipped_before = 0u32;
+    let mut skipped_now = 0u32;
+    for page in pages {
+        if page.page_number_restarted {
+            break;
+        }
+        if let Some(parity) = page.page_number_parity {
+            skipped_before += u32::from(parity.skipped);
+            let number = page.page_number - skipped_before + carried + skipped_now;
+            skipped_now += u32::from(parity_mismatch(parity.want, number));
+        }
+        page.page_number = page.page_number - skipped_before + carried + skipped_now;
     }
 }
 
@@ -206,7 +244,19 @@ impl PageControlEvents {
         let mut events = Self::default();
         for (pi, para) in paragraphs.iter().enumerate() {
             for (ci, control) in para.controls.iter().enumerate() {
-                if matches!(
+                if matches!(control, Control::Shape(_)) {
+                    let first = events.hides.len();
+                    events.collect_control_with_storage(control, usize::MAX, storage)?;
+                    // 감추기 없는 장식 도형의 쪽 위치를 계산하지 않는다.
+                    if first < events.hides.len() {
+                        let items = by_paragraph.get(&pi).map(Vec::as_slice).unwrap_or(&[]);
+                        let page = control_page_with_storage(para, ci, items, storage)?
+                            .unwrap_or(usize::MAX);
+                        for (target, _) in &mut events.hides[first..] {
+                            *target = page;
+                        }
+                    }
+                } else if matches!(
                     control,
                     Control::PageHide(_)
                         | Control::NewNumber(_)
@@ -259,6 +309,18 @@ impl PageControlEvents {
             Control::PageNumCtrl(ctrl) => {
                 storage.push(&mut self.parity_adjusts, (page, ctrl.page_starts_on))?;
             }
+            // [#10455] 칸 안의 쪽 번호 위치도 다른 칸 안 쪽 제어와 같이 표의 첫 배치 쪽부터
+            // 적용한다. 본문 문단의 제어는 호출부가 직접 모은다.
+            Control::PageNumberPos(position) => storage.push(
+                &mut self.positions,
+                (page, crate::storage::try_clone(position, storage)?),
+            )?,
+            Control::Shape(_) => visit_hides(control, 0, &mut None, &mut |hide, _, _| {
+                storage.push(
+                    &mut self.hides,
+                    (page, crate::storage::try_clone(hide, storage)?),
+                )
+            })?,
             // #6206: 셀 안 metadata는 외부 표의 첫 배치 쪽에 적용하는 기존 계약 유지.
             Control::Table(table) => {
                 for cell in &table.cells {
@@ -276,8 +338,83 @@ impl PageControlEvents {
     }
 }
 
+/// 묶음의 장식 도형은 편집 주소의 글상자 번호를 소비하지 않는다.
+fn visit_child_paragraphs<E>(
+    control: &crate::model::control::Control,
+    mut visit: impl FnMut(usize, usize, &crate::model::paragraph::Paragraph) -> Result<(), E>,
+) -> Result<(), E> {
+    use crate::model::{control::Control, paragraph::Paragraph, shape::ShapeObject};
+
+    fn visit_shape<E>(
+        shape: &ShapeObject,
+        textbox_index: &mut usize,
+        visit: &mut impl FnMut(usize, usize, &Paragraph) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let ShapeObject::Group(group) = shape {
+            for child in &group.children {
+                visit_shape(child, textbox_index, visit)?;
+            }
+        } else if let Some(textbox) = shape
+            .drawing()
+            .and_then(|drawing| drawing.text_box.as_ref())
+        {
+            let index = *textbox_index;
+            *textbox_index += 1;
+            for (pi, para) in textbox.paragraphs.iter().enumerate() {
+                visit(index, pi, para)?;
+            }
+        }
+        Ok(())
+    }
+
+    match control {
+        Control::Shape(shape) => visit_shape(shape, &mut 0, &mut visit)?,
+        Control::Table(table) => {
+            for (index, cell) in table.cells.iter().enumerate() {
+                for (pi, para) in cell.paragraphs.iter().enumerate() {
+                    visit(index, pi, para)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 도형과 표 안의 감추기는 바깥 개체가 놓인 쪽에 적용한다. 편집 시에만 문단 경로를 기록한다.
+fn visit_hides<E>(
+    control: &crate::model::control::Control,
+    ci: usize,
+    path: &mut Option<Vec<(usize, usize, usize)>>,
+    visit: &mut impl FnMut(
+        &crate::model::control::PageHide,
+        &[(usize, usize, usize)],
+        usize,
+    ) -> Result<(), E>,
+) -> Result<(), E> {
+    use crate::model::control::Control;
+    match control {
+        Control::PageHide(hide) => visit(hide, path.as_deref().unwrap_or_default(), ci),
+        Control::Shape(_) | Control::Table(_) => {
+            visit_child_paragraphs(control, |container, pi, para| {
+                if let Some(path) = path.as_mut() {
+                    path.push((ci, container, pi));
+                }
+                for (child_index, child) in para.controls.iter().enumerate() {
+                    visit_hides(child, child_index, path, visit)?;
+                }
+                if let Some(path) = path.as_mut() {
+                    path.pop();
+                }
+                Ok(())
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 /// 감추기 조판 부호 하나의 자리와 그것이 적용되는 구역 안 쪽 번호.
-/// `path` 가 비면 본문 문단이고, 아니면 그 문단의 표 셀 경로(컨트롤·셀·셀 문단)다.
+/// `path` 가 비면 본문 문단이고, 아니면 그 문단의 표 셀 또는 글상자 경로(컨트롤·셀/글상자 번호·문단)다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PageHideSource {
     pub page: usize,
@@ -292,34 +429,6 @@ pub(crate) fn page_hide_sources(
     paragraphs: &[crate::model::paragraph::Paragraph],
 ) -> Vec<PageHideSource> {
     use crate::model::control::Control;
-    fn walk(
-        para: &crate::model::paragraph::Paragraph,
-        page: usize,
-        top: usize,
-        path: &mut Vec<(usize, usize, usize)>,
-        out: &mut Vec<PageHideSource>,
-    ) {
-        for (ci, control) in para.controls.iter().enumerate() {
-            match control {
-                Control::PageHide(_) => out.push(PageHideSource {
-                    page,
-                    para: top,
-                    path: path.clone(),
-                    control: ci,
-                }),
-                Control::Table(table) => {
-                    for (cell_idx, cell) in table.cells.iter().enumerate() {
-                        for (cpi, cell_para) in cell.paragraphs.iter().enumerate() {
-                            path.push((ci, cell_idx, cpi));
-                            walk(cell_para, page, top, path, out);
-                            path.pop();
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
     let mut by_paragraph: std::collections::HashMap<usize, Vec<(usize, &PageItem)>> =
         std::collections::HashMap::new();
     for (page_index, page) in pages.iter().enumerate() {
@@ -336,7 +445,10 @@ pub(crate) fn page_hide_sources(
     for (pi, para) in paragraphs.iter().enumerate() {
         let items = by_paragraph.get(&pi).map(Vec::as_slice).unwrap_or(&[]);
         for (ci, control) in para.controls.iter().enumerate() {
-            if !matches!(control, Control::PageHide(_) | Control::Table(_)) {
+            if !matches!(
+                control,
+                Control::PageHide(_) | Control::Table(_) | Control::Shape(_)
+            ) {
                 continue;
             }
             let page = match control_page_with_storage(para, ci, items, &crate::storage::Unbounded)
@@ -344,24 +456,20 @@ pub(crate) fn page_hide_sources(
                 Ok(page) => page.unwrap_or(usize::MAX),
                 Err(never) => match never {},
             };
-            match control {
-                Control::PageHide(_) => out.push(PageHideSource {
-                    page,
-                    para: pi,
-                    path: Vec::new(),
-                    control: ci,
-                }),
-                Control::Table(table) => {
-                    // 셀 안 감추기는 조판처럼 표가 처음 놓인 쪽에 적용한다.
-                    for (cell_idx, cell) in table.cells.iter().enumerate() {
-                        for (cpi, cell_para) in cell.paragraphs.iter().enumerate() {
-                            let mut path = vec![(ci, cell_idx, cpi)];
-                            walk(cell_para, page, pi, &mut path, &mut out);
-                        }
-                    }
-                }
-                _ => {}
-            }
+            let Ok(()) = visit_hides(
+                control,
+                ci,
+                &mut Some(Vec::new()),
+                &mut |_, path, control| {
+                    out.push(PageHideSource {
+                        page,
+                        para: pi,
+                        path: path.to_vec(),
+                        control,
+                    });
+                    Ok::<(), std::convert::Infallible>(())
+                },
+            );
         }
     }
     out
@@ -480,6 +588,7 @@ mod tests {
             page_index: 0,
             page_number: 0,
             page_number_restarted: false,
+            page_number_parity: None,
             section_index: 0,
             layout: mk_layout(),
             column_contents: vec![ColumnContent {
@@ -635,6 +744,7 @@ mod tests {
             straddle_page_bands: Vec::new(),
             fragment_row_heights: None,
             fragment_block_frames: Vec::new(),
+            nested_row_trims: None,
             end_row_owns_stored_frame: false,
         }]);
         assert_eq!(a.assign(&p1), 1);
@@ -658,6 +768,7 @@ mod tests {
             straddle_page_bands: Vec::new(),
             fragment_row_heights: None,
             fragment_block_frames: Vec::new(),
+            nested_row_trims: None,
             end_row_owns_stored_frame: false,
         }]);
         assert_eq!(a.assign(&p2), 2);

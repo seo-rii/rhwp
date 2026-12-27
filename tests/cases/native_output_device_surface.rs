@@ -23,6 +23,48 @@ fn device_pattern() -> Vec<u8> {
     encoded.into_inner()
 }
 
+#[test]
+fn hancom2024_single_translucent_pixel_uses_transfer_grid_and_original_clip() {
+    use rhwp::paint::LayerBuilder;
+    use rhwp::renderer::render_tree::{PageRenderTree, RenderNode, RenderNodeType};
+
+    // The 2024 Print PDFs for #7535/#7536/#7537 transfer the 1x1 source on
+    // the first complete source-pixel grid point and clip it to the picture.
+    let source = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 255, 0, 127]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    source.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let mut tree = PageRenderTree::new(0, 320.0, 320.0);
+    tree.root.children.push(RenderNode::new(
+        1,
+        RenderNodeType::Image(ImageNode::new(1, Some(png.into_inner()))),
+        BoundingBox::new(20.0, 30.0, 100.0, 80.0),
+    ));
+    let renderer = SkiaLayerRenderer::new();
+    let output = |profile| {
+        let mut builder = LayerBuilder::new(profile).with_hancom2024_print_bitmap(true);
+        let raster = renderer
+            .render_raster_with_options(
+                &builder.build(&tree),
+                RasterRenderOptions {
+                    transparent: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        image::load_from_memory(&raster.bytes).unwrap().to_rgba8()
+    };
+    let print = output(RenderProfile::Print);
+    let screen = output(RenderProfile::Screen);
+    let colored = |img: &image::RgbaImage, x: u32, y: u32| {
+        (y..y + 5).any(|row| (x..x + 5).any(|col| img.get_pixel(col, row)[2] < 240))
+    };
+    assert!(colored(&screen, 40, 40));
+    assert!(!colored(&print, 40, 40));
+    assert!(colored(&print, 105, 85));
+    assert!(!colored(&print, 125, 85));
+    assert!(!colored(&print, 105, 115));
+}
+
 fn replay(
     renderer: &SkiaLayerRenderer,
     bytes: &[u8],
@@ -203,6 +245,65 @@ fn transparent_print_reduction_integrates_fractional_coverage_without_hidden_rgb
             first,
             "반복 요청은 같은 coverage를 보존한다"
         );
+    }
+}
+
+#[test]
+fn resampled_opaque_window_uses_print_grid_inside_the_original_clip() {
+    use rhwp::paint::LayerBuilder;
+    use rhwp::renderer::render_tree::{PageRenderTree, RenderNode, RenderNodeType};
+
+    // 높이 8의 [1.5, 8) 창은 양 끝을 정수화하면 7행, 길이는 6행이다.
+    // [2, 8) 대조군은 두 계산 모두 6행이므로 마스크가 필요하지 않다.
+    let source = image::RgbImage::from_pixel(8, 8, image::Rgb([0, 0, 0]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    source.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let render = |top, profile, modern| {
+        let mut image = ImageNode::new(1, Some(png.get_ref().clone()));
+        image.crop = Some((0, top, 80, 80));
+        image.original_size_hu = Some((80, 80));
+        let mut tree = PageRenderTree::new(0, 320.0, 320.0);
+        tree.root.children.push(RenderNode::new(
+            1,
+            RenderNodeType::Image(image),
+            BoundingBox::new(25.0, 25.0, 160.0, 120.0),
+        ));
+        let original = serde_json::to_value(&tree.root).unwrap();
+        let layers = LayerBuilder::new(profile)
+            .with_hancom2024_print_bitmap(modern)
+            .with_metafile_device_pixel_width(Some(96.0 / 600.0))
+            .build(&tree);
+        assert_eq!(serde_json::to_value(&tree.root).unwrap(), original);
+        let output = SkiaLayerRenderer::new()
+            .render_raster_with_options(
+                &layers,
+                RasterRenderOptions {
+                    transparent: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        image::load_from_memory(&output.bytes).unwrap().to_rgb8()
+    };
+    let ink = |raster: &image::RgbImage, x, y| raster.get_pixel(x, y)[0] < 128;
+    let printed = render(15, RenderProfile::Print, true);
+    // 한 화소의 확대 간격은 20이므로 원점 25 뒤의 첫 격자점은 40이다.
+    assert!(!ink(&printed, 32, 60) && !ink(&printed, 60, 32));
+    // 확대 후 보이는 각 표본의 중심을 확인한다. 작은 격자에서
+    // 마스크를 이진화하면 네 번째 행의 첫 표본이 통째로 사라진다.
+    for y in (50..145).step_by(20) {
+        for x in (50..185).step_by(20) {
+            assert!(ink(&printed, x, y), "불투명 표본 누락 ({x}, {y})");
+        }
+    }
+    assert!(ink(&printed, 44, 44) && ink(&printed, 180, 140));
+    assert!(!ink(&printed, 190, 60) && !ink(&printed, 60, 150));
+    for control in [
+        render(20, RenderProfile::Print, true),
+        render(15, RenderProfile::Print, false),
+        render(15, RenderProfile::Screen, true),
+    ] {
+        assert!(ink(&control, 32, 32));
     }
 }
 

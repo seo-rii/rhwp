@@ -157,6 +157,11 @@ pub(crate) fn max_memo_number(doc: &Document) -> u32 {
                             walk(&cell.paragraphs, max);
                         }
                     }
+                    Control::Equation(eq) => {
+                        if let Some(cap) = &eq.caption {
+                            walk(&cap.paragraphs, max);
+                        }
+                    }
                     Control::Shape(shape) => {
                         for (_, list) in shape_lists(shape) {
                             walk(list, max);
@@ -205,9 +210,9 @@ fn memo_author(field: &Field) -> String {
 }
 
 fn memo_date(field: &Field) -> Option<String> {
-    parameter_string(field, "CreateDateTime")
+    crate::model::memo_time::utc_date(&field.command)
+        .or_else(|| parameter_string(field, "CreateDateTime"))
         .or_else(|| parameter_string(field, "Date"))
-        .or_else(|| crate::model::memo_time::date(&field.command))
 }
 
 fn parameter_string(field: &Field, name: &str) -> Option<String> {
@@ -290,6 +295,11 @@ pub(crate) fn renumber_memos(paragraphs: &mut [Paragraph], mut next: u32) -> u32
                         }
                     }
                     Control::Shape(shape) => walk_shape(shape, next, numbers),
+                    Control::Equation(eq) => {
+                        if let Some(cap) = &mut eq.caption {
+                            walk(&mut cap.paragraphs, next, numbers);
+                        }
+                    }
                     Control::Header(header) => walk(&mut header.paragraphs, next, numbers),
                     Control::Footer(footer) => walk(&mut footer.paragraphs, next, numbers),
                     Control::Footnote(note) => walk(&mut note.paragraphs, next, numbers),
@@ -343,6 +353,11 @@ pub(crate) fn renumber_memos(paragraphs: &mut [Paragraph], mut next: u32) -> u32
                         }
                     }
                     Control::Shape(shape) => update_shape(shape, numbers),
+                    Control::Equation(eq) => {
+                        if let Some(cap) = &mut eq.caption {
+                            update_ends(&mut cap.paragraphs, numbers);
+                        }
+                    }
                     Control::Header(header) => update_ends(&mut header.paragraphs, numbers),
                     Control::Footer(footer) => update_ends(&mut footer.paragraphs, numbers),
                     Control::Footnote(note) => update_ends(&mut note.paragraphs, numbers),
@@ -407,6 +422,11 @@ pub(crate) fn prune_incomplete_memos(paragraphs: &mut [Paragraph]) -> Result<(),
                         }
                     }
                     Control::Shape(shape) => scan_shape(shape, memo_ids, closed),
+                    Control::Equation(eq) => {
+                        if let Some(cap) = &eq.caption {
+                            scan(&cap.paragraphs, memo_ids, closed);
+                        }
+                    }
                     Control::Header(header) => scan(&header.paragraphs, memo_ids, closed),
                     Control::Footer(footer) => scan(&footer.paragraphs, memo_ids, closed),
                     Control::Footnote(note) => scan(&note.paragraphs, memo_ids, closed),
@@ -473,6 +493,11 @@ pub(crate) fn prune_incomplete_memos(paragraphs: &mut [Paragraph]) -> Result<(),
                         }
                     }
                     Control::Shape(shape) => drop_shape_fields(shape, closed)?,
+                    Control::Equation(eq) => {
+                        if let Some(cap) = &mut eq.caption {
+                            drop_fields(&mut cap.paragraphs, closed)?;
+                        }
+                    }
                     Control::Header(header) => drop_fields(&mut header.paragraphs, closed)?,
                     Control::Footer(footer) => drop_fields(&mut footer.paragraphs, closed)?,
                     Control::Footnote(note) => drop_fields(&mut note.paragraphs, closed)?,
@@ -531,6 +556,11 @@ pub(crate) fn prune_incomplete_memos(paragraphs: &mut [Paragraph]) -> Result<(),
                         }
                     }
                     Control::Shape(shape) => drop_shape_ends(shape, memo_ids)?,
+                    Control::Equation(eq) => {
+                        if let Some(cap) = &mut eq.caption {
+                            drop_ends(&mut cap.paragraphs, memo_ids)?;
+                        }
+                    }
                     Control::Header(header) => drop_ends(&mut header.paragraphs, memo_ids)?,
                     Control::Footer(footer) => drop_ends(&mut footer.paragraphs, memo_ids)?,
                     Control::Footnote(note) => drop_ends(&mut note.paragraphs, memo_ids)?,
@@ -637,6 +667,8 @@ pub(crate) fn delete_text_at_keeping_memos(
 }
 
 fn drop_memo_control_fallback(para: &mut Paragraph, control_idx: usize) {
+    // 자리는 메모를 빼기 전에 센다. 뺀 뒤에는 메모가 쓰던 빈 슬롯이 다음 컨트롤의 것으로 세어진다.
+    let mut positions = para.control_text_positions();
     para.field_ranges
         .retain(|range| range.control_idx != control_idx);
     for range in &mut para.field_ranges {
@@ -646,11 +678,13 @@ fn drop_memo_control_fallback(para: &mut Paragraph, control_idx: usize) {
     }
     if control_idx < para.controls.len() {
         para.controls.remove(control_idx);
+        if control_idx < positions.len() {
+            positions.remove(control_idx);
+        }
     }
     if control_idx < para.ctrl_data_records.len() {
         para.ctrl_data_records.remove(control_idx);
     }
-    let positions = para.control_text_positions();
     para.rebuild_char_offsets(&positions);
     para.invalidate_layout_inputs();
 }
@@ -667,6 +701,13 @@ pub(crate) fn drop_memo_fields(paragraphs: &mut [Paragraph]) {
                 .map(|ctrl| matches!(ctrl, Control::Field(field) if is_memo_field(field)))
                 .collect();
             if remove.iter().any(|drop| *drop) {
+                // 자리는 메모를 빼기 전에 센다(`drop_memo_control_fallback` 과 같은 이유).
+                let positions: Vec<usize> = para
+                    .control_text_positions()
+                    .into_iter()
+                    .zip(&remove)
+                    .filter_map(|(position, drop)| (!*drop).then_some(position))
+                    .collect();
                 let old_controls = std::mem::take(&mut para.controls);
                 let old_records = std::mem::take(&mut para.ctrl_data_records);
                 let mut index_map = vec![None; old_controls.len()];
@@ -690,7 +731,6 @@ pub(crate) fn drop_memo_fields(paragraphs: &mut [Paragraph]) {
                         Some(range)
                     })
                     .collect();
-                let positions = para.control_text_positions();
                 para.rebuild_char_offsets(&positions);
                 para.invalidate_layout_inputs();
             }
@@ -702,6 +742,11 @@ pub(crate) fn drop_memo_fields(paragraphs: &mut [Paragraph]) {
                         }
                     }
                     Control::Shape(shape) => walk_shape(shape),
+                    Control::Equation(eq) => {
+                        if let Some(cap) = &mut eq.caption {
+                            walk(&mut cap.paragraphs);
+                        }
+                    }
                     Control::Header(header) => walk(&mut header.paragraphs),
                     Control::Footer(footer) => walk(&mut footer.paragraphs),
                     Control::Footnote(note) => walk(&mut note.paragraphs),
@@ -931,6 +976,11 @@ fn hits_in_supported(
                         }
                     }
                 }
+                Control::Equation(eq) => {
+                    if let Some(cap) = &eq.caption {
+                        hits_in_any(&cap.paragraphs, base.section_index, "unknown", out);
+                    }
+                }
                 Control::Shape(shape) => {
                     for (node, list) in shape_lists(shape) {
                         if node == 0 {
@@ -973,6 +1023,11 @@ fn hits_in_any(
                 Control::Table(table) => {
                     for cell in &table.cells {
                         hits_in_any(&cell.paragraphs, section_index, place, out);
+                    }
+                }
+                Control::Equation(eq) => {
+                    if let Some(cap) = &eq.caption {
+                        hits_in_any(&cap.paragraphs, section_index, place, out);
                     }
                 }
                 Control::Shape(shape) => {
@@ -1207,14 +1262,16 @@ impl DocumentCore {
         end_char_idx: usize,
         json: &str,
     ) -> Result<String, MemoError> {
-        let (author, text) = parse_memo_input(json)?;
-        self.insert_memo_at(
+        let (author, text, time) = parse_memo_input(json)?;
+        self.insert_memo_at_checked(
             section_idx,
             para_idx,
             start_char_idx,
             end_char_idx,
             &author,
             &text,
+            time,
+            true,
         )
     }
 
@@ -1229,10 +1286,10 @@ impl DocumentCore {
         end_char_idx: usize,
         json: &str,
     ) -> Result<String, MemoError> {
-        let (author, text) = parse_memo_input(json)?;
+        let (author, text, time) = parse_memo_input(json)?;
         let path = Self::parse_cell_path(path_json)
             .map_err(|e| MemoError::new(MemoErrorCode::InvalidRange, e.to_string()))?;
-        self.insert_memo_by_path(
+        self.insert_memo_by_path_checked(
             section_idx,
             para_idx,
             &path,
@@ -1240,6 +1297,8 @@ impl DocumentCore {
             end_char_idx,
             &author,
             &text,
+            time,
+            true,
         )
     }
 
@@ -1261,6 +1320,7 @@ impl DocumentCore {
             end_char_idx,
             author,
             text,
+            crate::model::memo_time::now(),
             true,
         )
     }
@@ -1275,6 +1335,7 @@ impl DocumentCore {
         end_char_idx: usize,
         author: &str,
         text: &str,
+        time: u64,
         check_overlap: bool,
     ) -> Result<String, MemoError> {
         if self.document_protected() {
@@ -1301,7 +1362,8 @@ impl DocumentCore {
             .ok_or_else(|| MemoError::invalid_range("문단 위치를 찾을 수 없음"))?
             .clone();
 
-        let mut field = new_memo_field(field_id, number, shape_ref, &author, text, &template)?;
+        let mut field =
+            new_memo_field(field_id, number, shape_ref, &author, text, &template, time)?;
         // A new memo is an editable field like Hancom's (editable + dirty bits).
         field.properties |= 0x8001;
 
@@ -1325,6 +1387,7 @@ impl DocumentCore {
                 .ok_or_else(|| MemoError::invalid_range("문단 위치를 찾을 수 없음"))?;
             insert_memo_field_in_para(para, start_char_idx, end_char_idx, field, check_overlap)?;
         }
+        self.forget_reply_links_of_new_memo(field_id);
 
         self.reflow_paragraph(section_idx, para_idx);
         let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
@@ -1367,6 +1430,7 @@ impl DocumentCore {
             end_char_idx,
             author,
             text,
+            crate::model::memo_time::now(),
             true,
         )
     }
@@ -1382,6 +1446,7 @@ impl DocumentCore {
         end_char_idx: usize,
         author: &str,
         text: &str,
+        time: u64,
         check_overlap: bool,
     ) -> Result<String, MemoError> {
         if path.is_empty() {
@@ -1409,7 +1474,8 @@ impl DocumentCore {
             .get_cell_paragraph_mut_by_path(section_idx, para_idx, path)
             .map(|para| para.clone())
             .map_err(|_| MemoError::invalid_range("문단 위치를 찾을 수 없음"))?;
-        let mut field = new_memo_field(field_id, number, shape_ref, &author, text, &template)?;
+        let mut field =
+            new_memo_field(field_id, number, shape_ref, &author, text, &template, time)?;
         field.properties |= 0x8001;
 
         {
@@ -1418,6 +1484,7 @@ impl DocumentCore {
                 .map_err(|_| MemoError::invalid_range("문단 위치를 찾을 수 없음"))?;
             insert_memo_field_in_para(para, start_char_idx, end_char_idx, field, check_overlap)?;
         }
+        self.forget_reply_links_of_new_memo(field_id);
         let inner_para = path.last().map(|entry| entry.2).unwrap_or(0);
         self.reflow_cell_paragraph_by_path(section_idx, para_idx, path, inner_para);
         self.recalculate_cell_paragraph_vpos_by_path(section_idx, para_idx, path, inner_para, None);
@@ -1552,8 +1619,34 @@ impl DocumentCore {
                 pending.extend(replies.iter().copied());
             }
         }
+        // [#9624] 지우기는 전부 되거나 전혀 안 된다. `remove_memo_only` 는 답글 관계를 먼저 정리한 뒤
+        // 실패할 수 있는 단계(메모 자리·원시 위치·필드 범위·끝 표시 확인)를 지나고, 뒤 메모의 성공 여부는 앞
+        // 답글을 지운 뒤의 문단에 달려 있어 미리 다 확인할 수 없다. 그래서 시작할 때 문서를 떠 두고, 하나라도
+        // 실패하면 관계·앞서 지운 답글까지 통째로 되돌린다.
+        // - 첫 메모에서 실패하면 문서만 되돌린다. `remove_memo_only` 는 필드를 다 지운 뒤에야 재배치·조판을
+        //   고치므로, 그 전에 실패하면 바뀐 것은 문서 모델(답글 관계, 반쯤 지운 자리)뿐이다(표 칸 문단을 꺼낼 때의
+        //   관리 줄 캐시 인계는 구역을 dirty·정규화 무효로 둘 뿐이라 되돌린 문서에서 다시 파생된다). 덧말·
+        //   하이퍼링크가 있는 문단처럼 흔한 실패가 이 경우라, 큰 문서에서도 파생 상태를 다시 만들지 않는다.
+        // - 앞서 지운 메모가 있으면 그 재배치·조판까지 되돌려야 하므로 되돌리기 스냅샷 복원
+        //   (`restore_snapshot_native`)과 같은 순서로 파생 상태를 다시 만든다. 뜨기도 `save_snapshot_native` 와 같다.
+        self.flush_cell_format_vpos();
+        let backup = (
+            self.document.clone(),
+            self.text_reflowed_table_paths_for_snapshot(),
+        );
+        let mut removed_any = false;
         for current in order.into_iter().rev() {
-            self.remove_memo_only(current)?;
+            if let Err(error) = self.remove_memo_only(current) {
+                let (document, text_reflowed_table_paths) = backup;
+                self.document = document;
+                if removed_any {
+                    self.restore_text_reflowed_tables_from_snapshot(&text_reflowed_table_paths);
+                    self.bump_bin_data_epoch();
+                    self.rebuild_derived_state();
+                }
+                return Err(error);
+            }
+            removed_any = true;
         }
         Ok(r#"{"ok":true}"#.to_string())
     }
@@ -1645,7 +1738,7 @@ impl DocumentCore {
         parent_id: u32,
         json: &str,
     ) -> Result<String, MemoError> {
-        let (author, text) = parse_memo_input(json)?;
+        let (author, text, time) = parse_memo_input(json)?;
         let hits = self.memo_hits();
         let parents = self.memo_parent_map(&hits);
         let mut root = parent_id;
@@ -1678,6 +1771,7 @@ impl DocumentCore {
                 end,
                 &author,
                 &text,
+                time,
                 false,
             )?
         } else {
@@ -1690,6 +1784,7 @@ impl DocumentCore {
                 end,
                 &author,
                 &text,
+                time,
                 false,
             )?
         };
@@ -1705,6 +1800,20 @@ impl DocumentCore {
     fn next_memo_identity(&self) -> Result<(u32, u32), MemoError> {
         let number = max_memo_number(&self.document).saturating_add(1).max(1);
         Ok((number, self.next_click_here_field_id()))
+    }
+
+    /// [#9623] 방금 넣은 메모의 필드 id 가 든 답글 관계를 지운다.
+    ///
+    /// 답글 관계(`memo_parents`)는 메모 필드의 필드 id 로 적힌다(메모 번호 `number` 가 아니다). 메모 지우기는
+    /// 제 관계를 정리하지만, 글·문단 지우기로 메모 필드가 사라지면 관계가 모델에 남는다. 새 메모의 id 는
+    /// 모든 필드 id 의 가장 큰 값 + 1 이라 사라진 id 를 다시 받을 수 있고, 그러면 남은 관계가 살아나 따로 단
+    /// 메모가 답글이 된다(저장의 `live_links` 도 두 id 가 모두 있어 거르지 못한다). 이 id 의 메모는 방금
+    /// 생겼으므로 이 id 가 든 관계는 모두 지난 메모의 것이다. 답글 넣기는 이 뒤에 제 관계를 넣는다.
+    /// 넣기가 성공한 뒤에만 부른다(넣기가 실패하면 관계를 건드리지 않는다).
+    fn forget_reply_links_of_new_memo(&mut self, field_id: u32) {
+        self.document
+            .memo_parents
+            .retain(|(reply, parent)| *reply != field_id && *parent != field_id);
     }
 }
 
@@ -1793,9 +1902,9 @@ fn memo_json(
     )
 }
 
-/// Read the `{author,text}` argument of the insert entries. A missing member is
+/// Read the `{author,text,date?}` argument of the insert entries. A missing member is
 /// empty; anything that is not an object of strings is rejected.
-pub(crate) fn parse_memo_input(json: &str) -> Result<(String, String), MemoError> {
+pub(crate) fn parse_memo_input(json: &str) -> Result<(String, String, u64), MemoError> {
     let invalid = || MemoError::insert_failed("메모 입력은 {author,text} 문자열 객체여야 함");
     let value: serde_json::Value = serde_json::from_str(json).map_err(|_| invalid())?;
     let object = value.as_object().ok_or_else(invalid)?;
@@ -1804,7 +1913,15 @@ pub(crate) fn parse_memo_input(json: &str) -> Result<(String, String), MemoError
         Some(serde_json::Value::String(text)) => Ok(text.clone()),
         Some(_) => Err(invalid()),
     };
-    Ok((member("author")?, member("text")?))
+    let time = match object.get("date") {
+        None => crate::model::memo_time::now(),
+        Some(serde_json::Value::String(date)) => crate::model::memo_time::parse_rfc3339(date)
+            .ok_or_else(|| {
+                MemoError::insert_failed("메모 작성 시각은 유효한 RFC 3339 날짜여야 함")
+            })?,
+        Some(_) => return Err(invalid()),
+    };
+    Ok((member("author")?, member("text")?, time))
 }
 
 /// Trim, drop `/`, `\`, `;` and control characters, cap at 64 UTF-16 units.
@@ -1847,8 +1964,8 @@ fn new_memo_field(
     author: &str,
     text: &str,
     template: &Paragraph,
+    time: u64,
 ) -> Result<Field, MemoError> {
-    let time = crate::model::memo_time::now();
     Ok(Field {
         field_type: FieldType::Memo,
         command: format!(
@@ -1867,6 +1984,7 @@ fn new_memo_field(
         memo_paragraphs: memo_paragraphs_from_text(text, template)?,
         memo_text_direction: None,
         raw_parameters_xml: None,
+        meta_tag: None,
         parameters: Default::default(),
         guide_residue: None,
         hyperlink_format: None,

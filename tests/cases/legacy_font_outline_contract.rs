@@ -1,4 +1,6 @@
 //! 검사 유형: 관계형. 합성 글꼴 프로그램의 선택·대체 계약을 검증한다.
+//! 주석 갱신: 2026-12-09T03:14:28+09:00. 직전 변경: 2026-12-04T19:11:33+09:00 (3fae2340043b3880040a65a71b559d5aa1f455d5).
+//! HWP3 보충 ASCII 검사는 구두점의 원본 글꼴 소유를 비교하는 관계형이다.
 //! 주석 갱신: 2026-11-15T11:40:50+09:00; 직전 파일 커밋: 2026-11-14T05:31:54+09:00 (9e2794796787b46815462fcecd1536ab74ac8528).
 //! 추가 검사는 MIT 합성 프로그램 또는 내부 글자모양 소유 관계이며 설치 글꼴·절대 배치를 가정하지 않는다.
 //! 주석 갱신: 2026-11-12T01:00:43+09:00; 직전 변경: 2026-11-09T21:28:38+09:00, 89ef796bf5e72418d7ad9a120bf1be5435d934a3.
@@ -13,6 +15,9 @@
 //! Linux Fontconfig의 합성 Bold 재현은 유지하며, Mac·Windows도 명시 공급한 분할 CFF의
 //! 글리프 소유를 실제 Native backend에서 검사한다. 이 합성 계약의 raw·독립 PDF는 비해당이다.
 //! 주석 갱신: 2026-11-25T20:30:09+09:00. 명시 선택한 원본의 구두점 소유는 관계형 검사로 확인한다.
+//! 주석 갱신: 2026-12-10T04:57:00+09:00. 직전 변경: 2026-12-09T03:14:28+09:00 (10187b56e5101b50826d418d3e322f3bcbf920c6).
+//! #10151: 한양신명조 HFT U+2027의 공급자 전진(178/1024em) 관계형 계약. 합성 CFF만 쓰며 raw·독립 PDF는 비해당이다.
+//! 근거 출력은 Windows 한컴 2020(Hwp 11.0.0.9172) Print이고 `mydocs/pr/assets/issue_10151/README.md`에 적었다.
 
 use rhwp::document_core::DocumentCore;
 use rhwp::model::style::Font;
@@ -214,13 +219,14 @@ fn verified_legacy_advance_survives_a_supplied_display_otf() {
 }
 
 #[test]
-fn declared_legacy_hyphenation_point_keeps_its_half_em_before_display_fallback() {
+fn declared_legacy_hyphenation_point_keeps_its_print_supplier_advance_before_display_fallback() {
     use rhwp::renderer::layout::{EmbeddedTextMeasurer, TextMeasurer};
     use rhwp::renderer::native_pua_fonts::NativePuaFonts;
     use rhwp::renderer::TextStyle;
 
-    // 관계형·원본 전진 계약: worklife Print의 Type3 Widths=500/1000과
-    // nested 17쪽의 구분점→뒤 글자 원점을 대조했다. 실물 좌표를 고정하지 않는다.
+    // 관계형·공급자 전진 계약(#10151): Windows 한컴 2020(Hwp 11.0.0.9172) Print는 기호 슬롯
+    // 한양신명조 HFT의 U+2027을 Haansoft Batang으로 그리고 HBATANG hmtx 178/1024em 전진한다.
+    // worklife 5쪽·nested 17쪽·안양 동의서 재출력에서 확인했다. 실물 좌표를 고정하지 않는다.
     // MIT 합성 CFF는 표시 글꼴만 공급하며 비공개 HFT 설치를 요구하지 않는다.
     let mut fonts = NativePuaFonts::default();
     fonts
@@ -238,23 +244,46 @@ fn declared_legacy_hyphenation_point_keeps_its_half_em_before_display_fallback()
         EmbeddedTextMeasurer.compute_char_positions("‧", style)[1] / style.font_size
     };
     // 실제 전진은 독립 Print로 확인한 4HU 장치 격자에서 반올림된다.
-    // 자연 전진 0.5em을 검사하되 그 반 격자인 2HU를 계산에서 구분한다.
+    // 공급자 자연 전진 178/1024em을 검사하되 그 반 격자인 2HU를 계산에서 구분한다.
+    let supplier = 178.0 / 1024.0;
     let half_device_unit = |style: &TextStyle| 2.0 / 75.0 / style.font_size;
     assert!(
-        (measure(&style) - 0.5).abs() <= half_device_unit(&style) + f64::EPSILON,
-        "표시용 결측 폭으로 원본 전진을 바꾸지 않는다: {}",
+        (measure(&style) - supplier).abs() <= half_device_unit(&style) + f64::EPSILON,
+        "표시용 결측 폭으로 인쇄 공급자 전진을 바꾸지 않는다: {}",
         measure(&style)
     );
     style.font_size *= 2.0;
     assert!(
-        (measure(&style) - 0.5).abs() <= half_device_unit(&style) + f64::EPSILON,
-        "원본 반각 계약은 장치 반올림 범위에서 크기에 비례한다"
+        (measure(&style) - supplier).abs() <= half_device_unit(&style) + f64::EPSILON,
+        "공급자 전진 계약은 장치 반올림 범위에서 크기에 비례한다"
     );
+    // 연구과제 목차(한컴 2020)와 최종보고서(한컴 2024)의 구형 저장본은
+    // 한컴바탕을 기호 공급자로 지정할 때에만 저장 반각보다 공급 폭이 우선한다.
+    let mut stored = style.clone();
+    stored.legacy_hft_symbol_point = true;
+    for print_2024 in [false, true] {
+        stored.hangul2024_layout = print_2024;
+        stored.glyph_fallback_advance_explicit = false;
+        stored.font_family = "한양신명조".into();
+        assert!((measure(&stored) - 0.5).abs() <= half_device_unit(&stored));
+        stored.font_family = "한양신명조,Haansoft Batang".into();
+        stored.glyph_fallback_advance_explicit = true;
+        assert!((measure(&stored) - supplier).abs() <= half_device_unit(&stored));
+    }
+    // 통계청 2024work 12·25쪽. 인쇄한 글리프는 한컴바탕이지만
+    // 첫 대체 프로그램이 HCI Poppy이면 점 다음 글자는 반각 뒤에 온다.
+    let mut poppy = style.clone();
+    poppy.hangul2024_layout = true;
+    poppy.glyph_fallback_advance_explicit = true;
+    poppy.font_family = "한양신명조,HCI Poppy,Haansoft Batang".into();
+    assert!((measure(&poppy) - 0.5).abs() <= half_device_unit(&poppy));
+    poppy.font_family = "한양신명조,Haansoft Batang,HCI Poppy".into();
+    assert!((measure(&poppy) - supplier).abs() <= half_device_unit(&poppy));
     style.source_font_is_hft = false;
     style.original_glyph_metric_family = None;
     assert_ne!(
         measure(&style),
-        0.5,
+        supplier,
         "원본 글꼴과 연결되지 않은 명시 OTF에는 이 폭을 적용하지 않는다"
     );
 }
@@ -339,9 +368,9 @@ fn hwp3_punctuation_uses_the_latin_program_only_when_its_glyph_is_needed() {
     document.sections.truncate(1);
     document.sections[0].paragraphs.truncate(1);
     let para = &mut document.sections[0].paragraphs[0];
-    para.text = "가(가".into();
-    para.char_count = 4;
-    para.char_offsets = vec![0, 1, 2];
+    para.text = "가(가-가".into();
+    para.char_count = 6;
+    para.char_offsets = vec![0, 1, 2, 3, 4];
     para.char_shapes = vec![CharShapeRef {
         start_pos: 0,
         char_shape_id: 0,
@@ -373,11 +402,16 @@ fn hwp3_punctuation_uses_the_latin_program_only_when_its_glyph_is_needed() {
     }
     core.set_document(document);
     let korean_missing = include_bytes!("../fixtures/fonts/RHWPHftOutline.otf");
+    let korean_supplemented = include_bytes!("../fixtures/fonts/RHWPHftOutlineAscii.otf");
     let korean_present = include_bytes!("../fixtures/fonts/RHWPEquationCJKRegular.ttf");
     let latin = include_bytes!("../fixtures/fonts/RHWPEquationLatinOnly.ttf");
+    let supplemented = ttf_parser::Face::parse(korean_supplemented, 0).unwrap();
+    assert!(supplemented.glyph_index('-').is_some());
     for (korean, latin_present, expected) in [
         (korean_missing.as_slice(), true, "fixture-latin"),
         (korean_missing.as_slice(), false, "fixture-korean"),
+        (korean_supplemented.as_slice(), true, "fixture-latin"),
+        (korean_supplemented.as_slice(), false, "fixture-korean"),
         (korean_present.as_slice(), true, "fixture-korean"),
     ] {
         core.prepare_native_otf_fonts_with(|request| match request.family.as_str() {
@@ -387,14 +421,15 @@ fn hwp3_punctuation_uses_the_latin_program_only_when_its_glyph_is_needed() {
         })
         .unwrap();
         let tree = core.build_page_render_tree(0).unwrap();
-        let mut punctuation = Vec::new();
-        families(&tree.root, '(', &mut punctuation);
-        assert_eq!(punctuation.len(), 1, "구두점은 한 번 표시된다");
-        assert!(
-            punctuation[0].contains(expected),
-            "구두점의 실제 글꼴 소유: {:?}",
-            punctuation
-        );
+        for character in ['(', '-'] {
+            let mut punctuation = Vec::new();
+            families(&tree.root, character, &mut punctuation);
+            assert_eq!(punctuation.len(), 1, "구두점은 한 번 표시된다");
+            assert!(
+                punctuation[0].contains(expected),
+                "{character} 구두점의 실제 글꼴 소유: {punctuation:?}"
+            );
+        }
         let mut hangul = Vec::new();
         families(&tree.root, '가', &mut hangul);
         assert!(
@@ -791,7 +826,7 @@ mod native {
     use rhwp::renderer::skia::SkiaLayerRenderer;
     use rhwp::renderer::TextStyle;
 
-    fn paint(y: f64, hft: bool, profile: RenderProfile) -> RasterPixels {
+    fn text_page(y: f64, hft: bool, profile: RenderProfile) -> PageLayerTree {
         let run = TextRunNode {
             text: "가".into(),
             style: TextStyle {
@@ -827,12 +862,40 @@ mod native {
             ),
         );
         tree.profile = profile;
+        tree
+    }
+
+    fn paint(y: f64, hft: bool, profile: RenderProfile) -> RasterPixels {
+        let tree = text_page(y, hft, profile);
         SkiaLayerRenderer::new()
             .with_font_paths(&[
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fonts")
             ])
             .render_pixels_with_options(&tree, RasterRenderOptions::default())
             .unwrap()
+    }
+
+    #[test]
+    fn direct_pdf_records_search_text_for_a_print_hft_contour() {
+        use rhwp::renderer::pdf::{layer_trees_to_pdf_with_options, DirectPdfExportOptions};
+        let mut options = DirectPdfExportOptions::default();
+        options.font_paths.push(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/fonts/RHWPHftOutline.otf"),
+        );
+        let page = text_page(4.0, true, RenderProfile::Print);
+        let pdf = layer_trees_to_pdf_with_options(&[page], &options).unwrap();
+        // The visible CFF contour has no font resource. The semantic glyph
+        // requires both a Unicode mapping and a fully transparent paint.
+        for marker in [b"/ToUnicode".as_slice(), b"/ca 0"] {
+            assert!(pdf.windows(marker.len()).any(|part| part == marker));
+        }
+        #[cfg(feature = "pdf-import")]
+        {
+            let document =
+                pdf_oxide::PdfDocument::from_bytes_with_limits(pdf, Default::default()).unwrap();
+            assert_eq!(document.extract_text(0).unwrap().trim(), "가");
+        }
     }
 
     fn center(image: &RasterPixels) -> f64 {
@@ -880,6 +943,92 @@ mod native {
         );
     }
 
+    fn source_sans_hft_op(text: &str, x: f64, y: f64) -> PaintOp {
+        let run = TextRunNode {
+            text: text.into(),
+            style: TextStyle {
+                font_family: "Source Sans 3".into(),
+                font_size: 32.0,
+                source_font_is_hft: true,
+                ..Default::default()
+            },
+            char_shape_id: None,
+            para_shape_id: None,
+            section_index: None,
+            para_index: None,
+            char_start: None,
+            cell_context: None,
+            is_para_end: false,
+            is_line_break_end: false,
+            rotation: 0.0,
+            is_vertical: false,
+            char_overlap: None,
+            border_fill_id: 0,
+            baseline: 32.0,
+            field_marker: Default::default(),
+            layout_positions: None,
+            display_text: None,
+        };
+        PaintOp::text_run(BoundingBox::new(x, y, 40.0, 40.0), run)
+    }
+
+    #[test]
+    fn hft_runs_on_one_page_match_their_individually_supplied_cff_faces() {
+        let first = ttf_parser::Face::parse(SOURCE_SANS_FIRST, 0).unwrap();
+        let second = ttf_parser::Face::parse(SOURCE_SANS_SECOND, 0).unwrap();
+        assert!(first.glyph_index('A').is_some());
+        assert!(first.glyph_index('Ɓ').is_none());
+        assert!(second.glyph_index('Ɓ').is_some());
+
+        let render = |fonts: &[Vec<u8>], ops| {
+            let bounds = BoundingBox::new(0.0, 0.0, 192.0, 64.0);
+            let mut tree = PageLayerTree::new(192.0, 64.0, LayerNode::leaf(bounds, None, ops));
+            tree.profile = RenderProfile::Print;
+            SkiaLayerRenderer::new()
+                .try_with_font_data(fonts)
+                .unwrap()
+                .render_pixels_with_options(&tree, RasterRenderOptions::default())
+                .unwrap()
+        };
+        // The second run reuses the face; the third switches to a newer
+        // version of the same family; the fourth returns to the first.
+        let runs = [
+            ("A", SOURCE_SANS_FIRST),
+            ("A", SOURCE_SANS_FIRST),
+            ("Ɓ", SOURCE_SANS_SECOND),
+            ("A", SOURCE_SANS_FIRST),
+        ];
+        let op = |i: usize, text: &str| source_sans_hft_op(text, 8.0 + (48 * i) as f64, 4.35);
+        let together = render(
+            &[SOURCE_SANS_FIRST.to_vec(), SOURCE_SANS_SECOND.to_vec()],
+            runs.iter()
+                .enumerate()
+                .map(|(i, (text, _))| op(i, text))
+                .collect(),
+        );
+        for (i, (text, face)) in runs.iter().enumerate() {
+            let alone = render(&[face.to_vec()], vec![op(i, text)]);
+            let columns = i * 48 * 4..(i + 1) * 48 * 4;
+            let mut ink = 0;
+            for (row, reference) in together
+                .bytes
+                .chunks_exact(together.stride)
+                .zip(alone.bytes.chunks_exact(alone.stride))
+            {
+                assert_eq!(
+                    &row[columns.clone()],
+                    &reference[columns.clone()],
+                    "run {i}"
+                );
+                ink += reference[columns.clone()]
+                    .chunks_exact(4)
+                    .filter(|p| p[3] != 0)
+                    .count();
+            }
+            assert!(ink > 0, "run {i} needs visible reference ink");
+        }
+    }
+
     #[test]
     fn split_cff_uses_selected_glyph_outline_in_print_profile() {
         // 같은 family의 두 배포 버전 중 3.052에만 Ɓ가 있다.
@@ -894,38 +1043,13 @@ mod native {
             ])
             .unwrap();
         let paint_at = |y| {
-            let run = TextRunNode {
-                text: "Ɓ".into(),
-                style: TextStyle {
-                    font_family: "Source Sans 3".into(),
-                    font_size: 32.0,
-                    source_font_is_hft: true,
-                    ..Default::default()
-                },
-                char_shape_id: None,
-                para_shape_id: None,
-                section_index: None,
-                para_index: None,
-                char_start: None,
-                cell_context: None,
-                is_para_end: false,
-                is_line_break_end: false,
-                rotation: 0.0,
-                is_vertical: false,
-                char_overlap: None,
-                border_fill_id: 0,
-                baseline: 32.0,
-                field_marker: Default::default(),
-                layout_positions: None,
-                display_text: None,
-            };
             let mut tree = PageLayerTree::new(
                 64.0,
                 64.0,
                 LayerNode::leaf(
                     BoundingBox::new(0.0, 0.0, 64.0, 64.0),
                     None,
-                    vec![PaintOp::text_run(BoundingBox::new(8.0, y, 40.0, 40.0), run)],
+                    vec![source_sans_hft_op("Ɓ", 8.0, y)],
                 ),
             );
             tree.profile = RenderProfile::Print;

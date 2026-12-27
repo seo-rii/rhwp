@@ -84,7 +84,13 @@ impl LayoutEngine {
                                     )
                                 })
                                 .is_some();
-                        if saved_frame_owns_margin {
+                        // 뒤 문단의 저장 줄이 인증한 마지막 조각은 유닛 합이 양쪽 여백을 소유한다.
+                        let closing_frame_owns_margin = self
+                            .stored_split_child_closing_height(
+                                cell, child, units, lo, hi, para_index,
+                            )
+                            .is_some();
+                        if saved_frame_owns_margin || closing_frame_owns_margin {
                             run_start = run_end;
                             continue;
                         }
@@ -93,10 +99,14 @@ impl LayoutEngine {
                         // 이미 예약한다(배치도 그 여백을 한 번 그린다 — KAF 36쪽 칸 r6·c5
                         // 중첩 표 위 괘선 119.0px = 칸 내용 위 117.13 + 1.88). 용량 컷에서
                         // 이어받는 조각은 이 프레임 인증이 없어 종전 예약을 유지한다.
+                        // [#10663] 뒤 호스트 줄의 저장 원점이 확인한 되감김도 같은 인증이다.
                         let om_top = hwpunit_to_px(child.outer_margin_top as i32, self.dpi);
                         let header_reserves_top = start == lo
                             && units[lo].hard_break_before
-                            && units[lo].stored_frame_break_before
+                            && (units[lo].stored_frame_break_before
+                                || self
+                                    .stored_nested_restart_height(cell, units, lo, styles)
+                                    .is_some())
                             && !child.common.treat_as_char
                             && self.nested_continuation_header_height(cell, units, lo, styles)
                                 >= om_top - 0.01;
