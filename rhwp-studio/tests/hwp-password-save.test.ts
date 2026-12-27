@@ -88,7 +88,7 @@ test('다른 이름 저장은 새 문서명 상태와 최근 문서를 함께 �
   assert.match(commandSource, /function completeHandleSave[\s\S]*?addRecentDoc\(/, '파일 handle 저장본도 최근 문서에 기록해야 합니다');
   assert.match(mainSource, /refreshDocumentStatus: \(\) => \{[\s\S]*?wasm\.fileName/, '상태바 갱신은 현재 문서명을 사용해야 합니다');
   assert.match(codeOnly(mainSource), /RECENT_SUBMENU_COLLAPSED_LIMIT = 8/, '최근 문서는 기본 8개만 보여야 합니다');
-  assert.match(mainSource, /최근 문서 더보기/, '9개 이상이면 더보기 항목을 제공해야 합니다');
+  assertShowsText(mainSource, '최근 문서 더보기', '9개 이상이면 더보기 항목을 제공해야 합니다');
 });
 
 test('보호된 문서의 Save As 기본 확인은 평문 exporter를 고르지 않는다', () => {
@@ -124,9 +124,9 @@ test('평문 사본은 명시적 보호 해제 동작에서만 만든다', () =>
     '암호 없이 저장만 평문 결과를 내야 합니다',
   );
   const prompt = between(commandSource, 'async function promptSaveAsOptions', 'async function saveAsFormat');
-  assert.match(
+  assertShowsText(
     prompt,
-    /HML 형식은 문서 암호를 지원하지 않습니다/,
+    'HML 형식은 문서 암호를 지원하지 않습니다. 암호 없이 저장하면 보호가 해제됩니다. 계속할까요?',
     '암호 미지원 형식은 보호 해제 경고를 거쳐야 합니다',
   );
   assert.match(prompt, /showConfirm\(/, '보호 해제 경고는 확인 대화상자여야 합니다');

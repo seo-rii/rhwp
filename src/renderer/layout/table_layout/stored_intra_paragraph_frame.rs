@@ -4,6 +4,7 @@ use crate::model::table::{Cell, Table};
 use crate::renderer::hwpunit_to_px;
 
 use super::{CellUnit, LayoutEngine, ResolvedStyleSet};
+use crate::model::{control::Control, paragraph::LineSeg};
 
 impl LayoutEngine {
     /// 원본 문단 안의 저장 재시작은 선언 높이가 있는 중첩 행도 분할한다.
@@ -87,6 +88,7 @@ impl LayoutEngine {
         units: &[CellUnit],
         start: usize,
         end: usize,
+        styles: &ResolvedStyleSet,
     ) -> Option<f64> {
         if table.row_count != 1
             || table.col_count != 1
@@ -101,6 +103,15 @@ impl LayoutEngine {
             |unit: &CellUnit| self.stored_in_paragraph_unit_is_original_restart(table, cell, unit);
         let starts_at_restart = is_restart(first);
         let ends_at_restart = units.get(end).is_some_and(is_restart);
+        if (start == 0 || starts_at_restart)
+            && !rest.iter().any(|unit| unit.page_frame_reset_before)
+        {
+            if let Some(height) =
+                self.stored_nested_host_restart_content_height(cell, units, start, end, styles)
+            {
+                return Some(height);
+            }
+        }
         if (!starts_at_restart && !ends_at_restart)
             || (start != 0 && !starts_at_restart)
             || (end != units.len() && !ends_at_restart)
@@ -127,6 +138,70 @@ impl LayoutEngine {
             ink_end = line.vertical_pos.checked_add(line.line_height)?;
         }
         Some(hwpunit_to_px(ink_end, self.dpi))
+    }
+
+    /// 자식 표가 같은 문단의 원본 새 쪽 줄을 소유하면 앞쪽은 제목 줄 상자에서 닫힌다.
+    /// 제목 앞 빈 문단까지 같은 축의 저장 줄로 이어져야 그 끝을 예약과 정렬에 사용한다.
+    fn stored_nested_host_restart_content_height(
+        &self,
+        cell: &Cell,
+        units: &[CellUnit],
+        start: usize,
+        end: usize,
+        styles: &ResolvedStyleSet,
+    ) -> Option<f64> {
+        let profile = self.profile.get();
+        if cell.dirty_flag
+            || profile.session_edited()
+            || !(profile.hwpx_stored_layout() || profile.hwp5_stored_pagination_layout())
+        {
+            return None;
+        }
+        let first = units.get(start)?;
+        let title = units.get(end.checked_sub(1)?)?;
+        let child = units.get(end)?;
+        let host = cell.paragraphs.get(title.para_idx)?;
+        let [Control::Table(_)] = host.controls.as_slice() else {
+            return None;
+        };
+        if !child.page_frame_reset_before
+            || !child.stored_frame_break_before
+            || title.para_idx != child.para_idx
+            || title.vis_end != child.vis_start
+            || first.reflowed_line_slot
+            || title.reflowed_line_slot
+            || child.reflowed_line_slot
+            || crate::renderer::composer::control_slot_line_index(host, 0) != Some(child.vis_start)
+        {
+            return None;
+        }
+        crate::renderer::float_placement::stored_empty_successor_geometry(
+            &cell.paragraphs,
+            title.para_idx.checked_sub(1)?,
+            styles,
+            self.dpi,
+        )?;
+        let opening = cell
+            .paragraphs
+            .get(first.para_idx)?
+            .line_segs
+            .get(first.vis_start)?;
+        let closing = host.line_segs.get(title.vis_end.checked_sub(1)?)?;
+        let restart = host.line_segs.get(child.vis_start)?;
+        if opening.vertical_pos != 0
+            || restart.vertical_pos != 0
+            || closing.vertical_pos <= 0
+            || closing.line_height <= 0
+            || [opening, closing, restart]
+                .iter()
+                .any(|line| line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0)
+        {
+            return None;
+        }
+        Some(hwpunit_to_px(
+            closing.vertical_pos.checked_add(closing.line_height)?,
+            self.dpi,
+        ))
     }
 
     /// Normalize the original opening box into the ordinary source row. This
@@ -292,10 +367,22 @@ impl LayoutEngine {
                     let ordinary_source_restart = cell.row_span == 1
                         && unit.page_frame_reset_before
                         && units[index - 1].para_idx == unit.para_idx;
+                    // [#8481] 문단 경계의 쪽 프레임 재시작도 같은 Common 상자를 증언한다 — 상자가
+                    // 앞 줄들의 전진을 넘겨도 다음 줄의 글자 상자가 들어가지 못하는 크기면, 저장
+                    // 되감김은 그 상자에 실린 마지막 줄 뒤에서 일어난 것이다(1613000-202500122
+                    // 137·138쪽 3×1 표 행 0: Common 17593HU, 9줄 전진 17010 + 안여백 282 = 17292,
+                    // 다음 줄 1050 을 더하면 18342 > 17593; 한/글 잔여 = 칸 선언 29138 − 17593).
+                    let paragraph_boundary_restart = cell.row_span == 1
+                        && unit.page_frame_reset_before
+                        && units[index - 1].para_idx != unit.para_idx
+                        && line.line_height > 0
+                        && opening + epsilon
+                            < advance + padding + hwpunit_to_px(line.line_height, self.dpi);
                     let accepted = opening + epsilon >= ink
                         && (opening <= advance + padding + epsilon
                             || independently_closed_span
-                            || ordinary_source_restart);
+                            || ordinary_source_restart
+                            || paragraph_boundary_restart);
                     return accepted.then_some((index, opening));
                 }
                 if i64::from(line.vertical_pos)
@@ -511,6 +598,68 @@ impl LayoutEngine {
             .then_some(owner)
     }
 
+    /// 1×1 RowBreak 표는 개체 높이에 첫 조각의 상자를, 셀 높이에 전체 상자를 저장한다.
+    /// 저장 줄이 컷에서 새 쪽으로 되감기고 뒤에 다른 쪽 프레임이 없으면 마지막 조각의
+    /// 상자는 두 선언의 차이다. 인라인 표가 섞인 칸도 저장 되감김이 같은 컷을 증명한다
+    /// (01770 변호사법 보도자료: 셀 119930 − 개체 49933 = 69997HU, 한/글 2020 Print 2쪽
+    /// 상자 69922HU. 내용은 757px 에서 끝나고 나머지는 빈 띠다).
+    fn stored_single_cell_restart_remainder(
+        &self,
+        table: &Table,
+        row: usize,
+        cut: &[usize],
+        styles: &ResolvedStyleSet,
+    ) -> Option<f64> {
+        let ([cell], [end]) = (table.cells.as_slice(), cut) else {
+            return None;
+        };
+        let profile = self.profile.get();
+        if row != 0
+            || *end == 0
+            || table.row_count != 1
+            || table.col_count != 1
+            || table.caption.as_ref().is_some_and(|caption| {
+                caption.direction != crate::model::shape::CaptionDirection::Top
+                    || self
+                        .saved_single_cell_opening_frame_height(table, row, &[], cut, styles)
+                        .is_none()
+            })
+            || table.common.treat_as_char
+            || table.layout_page_break() != crate::model::table::TablePageBreak::RowBreak
+            || !(profile.hwp5_stored_pagination_layout() || profile.hwpx_stored_layout())
+            || profile.session_edited()
+            || cell.dirty_flag
+            || table.common.height == 0
+            || cell.height <= table.common.height
+            || cell.height > i32::MAX as u32
+            || self
+                .render_normalization
+                .borrow()
+                .nested_table_has_reflowed_host(table)
+            || cell.paragraphs.iter().any(|paragraph| {
+                paragraph.stored_text_partition_is_dirty() || paragraph.cell_format_vpos_dirty
+            })
+        {
+            return None;
+        }
+        let units = self.cell_units(cell, table, styles);
+        if !units.get(*end)?.page_frame_reset_before
+            || units[..*end]
+                .iter()
+                .skip(1)
+                .chain(&units[*end + 1..])
+                .any(|unit| unit.page_frame_reset_before)
+        {
+            return None;
+        }
+        let epsilon = hwpunit_to_px(2, self.dpi);
+        let opening = hwpunit_to_px(table.common.height as i32, self.dpi);
+        let remaining = hwpunit_to_px(cell.height as i32, self.dpi) - opening;
+        (self.row_cut_content_height(table, row, &[], cut, styles) <= opening + epsilon
+            && remaining > self.row_cut_content_height(table, row, cut, &[], styles) + epsilon)
+            .then_some(remaining)
+    }
+
     /// A source cut consumes the opening physical box, not the row's entire
     /// trailing band. The next fragment reserves and paints this same remainder.
     pub(crate) fn stored_first_frame_row_remainder(
@@ -521,6 +670,10 @@ impl LayoutEngine {
         measured_rows: &[f64],
         styles: &ResolvedStyleSet,
     ) -> Option<f64> {
+        if let Some(remaining) = self.stored_single_cell_restart_remainder(table, row, cut, styles)
+        {
+            return Some(remaining);
+        }
         let mut cells: Vec<_> = table
             .cells
             .iter()

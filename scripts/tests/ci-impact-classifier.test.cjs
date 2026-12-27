@@ -8,6 +8,7 @@ const test = require('node:test');
 
 const {
   classifyChanges,
+  isFrontendOnlyChange,
   runCli,
 } = require('../ci-impact-classifier.cjs');
 
@@ -351,6 +352,7 @@ test('known Studio browser consumers and the direct font regression use frontend
     'rhwp-studio/src/ui/hwp-password-dialog.ts',
     'rhwp-studio/src/engine/input-handler-keyboard.ts',
     'rhwp-studio/e2e/canvas-font-alias-issue9077.test.mjs',
+    'rhwp-studio/e2e/save-shortcut-browser-default.test.mjs',
   ]) {
     const result = classifyChanges({
       eventName: 'pull_request',
@@ -375,6 +377,45 @@ test('mixing a Canvas consumer with renderer or PDF input keeps both validation 
     assert.equal(result.render_required, 'true');
     assert.equal(result.rust_required, 'true');
   }
+});
+
+test('#10500: save-shortcut source and E2E require frontend Canvas but no Native Render Diff', () => {
+  const input = {
+    eventName: 'pull_request',
+    files: ['rhwp-studio/src/main.ts', 'rhwp-studio/e2e/save-shortcut-browser-default.test.mjs'],
+  };
+  const result = classifyChanges(input);
+  assert.equal(result.frontend_mode, 'package');
+  assert.equal(result.frontend_canvas_required, 'true');
+  assert.equal(result.render_required, 'false');
+  assert.equal(result.rust_required, 'false');
+  assert.equal(result.native_skia_required, 'false');
+  assert.equal(result.codeql_languages, 'javascript-typescript');
+  assert.equal(isFrontendOnlyChange(input), true);
+});
+
+test('Rust worker skip is limited to confirmed frontend-only PR changes', () => {
+  const frontend = 'rhwp-studio/src/main.ts';
+  for (const filename of ['rhwp-studio/tests/shortcut.test.ts', 'rhwp-chrome/options.js', 'mydocs/pr/review.md']) {
+    assert.equal(isFrontendOnlyChange({ eventName: 'pull_request', files: [frontend, filename] }), true, filename);
+  }
+  for (const filename of [
+    'Cargo.lock', 'src/document_core/mod.rs', 'src/renderer/canvas.rs', 'src/wasm_api.rs',
+    'tests/cases/prop_hwpx_roundtrip.rs', 'scripts/rust-test-suite-manifest.mjs',
+    'scripts/run-prop-roundtrip.mjs', 'scripts/run-adapter-diff.mjs',
+    'tools/adapter_diff/harness.py', 'tools/proptest_roundtrip/gen_m04f_catalogs.py',
+    'samples/new.hwp', 'ttfs/test.ttf', 'assets/fonts/test.woff2',
+    'rhwp-studio/e2e/pdf-render-diff-report.mjs', 'rhwp-studio/package.json',
+    'rhwp-studio/src/unknown-adapter/new-runtime.ts', 'gym/case.py', '.github/workflows/ci.yml',
+    'unknown/file.txt',
+  ]) {
+    assert.equal(isFrontendOnlyChange({ eventName: 'pull_request', files: [frontend, filename] }), false, filename);
+  }
+  assert.equal(isFrontendOnlyChange({ eventName: 'workflow_dispatch', files: [frontend] }), false);
+  assert.equal(isFrontendOnlyChange({ eventName: 'pull_request', files: [] }), false);
+  assert.equal(isFrontendOnlyChange({ eventName: 'pull_request', files: [frontend, frontend] }), false);
+  assert.equal(isFrontendOnlyChange({ eventName: 'pull_request', files: [frontend], forceFullReason: 'incomplete' }), false);
+  assert.equal(isFrontendOnlyChange({ eventName: 'pull_request', files: [{ filename: frontend, status: 'renamed', previous_filename: 'src/lib.rs' }] }), false);
 });
 
 test('Canvas runner execution changes cannot bypass full CI via review reuse', () => {
@@ -458,27 +499,6 @@ test('new review reference assets require no product or CodeQL worker', () => {
     assert.equal(result.classification_status, 'classified', filename);
     assert.equal(result.classifier_version, '9', filename);
     assert.equal(result.reason, 'classified:review-only', filename);
-  }
-});
-
-test('Gym-only changes require no product or CodeQL worker', () => {
-  for (const filename of [
-    'gym/packs/text-editing/tasks/TE01.json',
-    'gym/tools/discriminate.py',
-    'scripts/tests/test_gym_discriminate.py',
-  ]) {
-    const result = classifyChanges({
-      eventName: 'pull_request',
-      files: [{ filename, status: 'modified' }],
-    });
-    assert.equal(result.rust_required, 'false', filename);
-    assert.equal(result.frontend_mode, 'none', filename);
-    assert.equal(result.render_required, 'false', filename);
-    assert.equal(result.native_skia_required, 'false', filename);
-    assert.equal(result.codeql_languages, 'none', filename);
-    assert.equal(result.classification_status, 'classified', filename);
-    assert.equal(result.classifier_version, '9', filename);
-    assert.equal(result.reason, 'classified:gym-benchmark', filename);
   }
 });
 
@@ -567,6 +587,11 @@ for (const [filename, expectedReason] of [
   ['scripts/ci-impact-classifier.cjs', 'fail-closed:classifier-contract'],
   ['rhwp-studio/tsconfig.ci-unit.json', 'fail-closed:frontend-unit-contract'],
   ['rhwp-studio/types/wasm-ci-unit-stub.d.ts', 'fail-closed:frontend-unit-contract'],
+  ['gym/packs/text-editing/tasks/TE01.json', 'fail-closed:unclassified-path'],
+  ['gym/tools/discriminate.py', 'fail-closed:unclassified-path'],
+  ['scripts/tests/test_gym_discriminate.py', 'fail-closed:unclassified-path'],
+  ['tools/competitive_bench.py', 'fail-closed:unclassified-path'],
+  ['scripts/tests/test_competitive_bench.py', 'fail-closed:unclassified-path'],
   ['web/new-entry.ts', 'fail-closed:unclassified-path'],
   ['unclassified/new-format.schema', 'fail-closed:unclassified-path'],
 ]) {

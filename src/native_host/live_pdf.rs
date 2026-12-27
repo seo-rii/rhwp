@@ -24,7 +24,7 @@ impl NativeDocumentSession {
     ) -> Result<Option<Box<[u8]>>, NativeHostError> {
         let end = first_page
             .checked_add(page_count)
-            .filter(|end| *end <= self.document().page_count())
+            .filter(|end| page_count > 0 && *end <= self.document().page_count())
             .ok_or_else(|| {
                 NativeHostError::InvalidArgument("PDF page range is out of bounds".into())
             })?;

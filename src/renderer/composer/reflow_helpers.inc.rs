@@ -338,6 +338,14 @@ fn is_leader_char(c: char) -> bool {
 /// 채움으로 인정하는 최소 연속 길이 — 문장의 마침표·말줄임표를 채움으로 오인하지 않는다.
 const MIN_LEADER_RUN: usize = 4;
 
+fn has_leader_fill(run: &ComposedTextRun) -> bool {
+    let mut count = 0;
+    effective_text_for_metrics(run).chars().any(|ch| {
+        count = if is_leader_char(ch) { count + 1 } else { 0 };
+        count == MIN_LEADER_RUN
+    })
+}
+
 /// 판정과 출력이 같은 문자 구간을 사용한다. 인덱스는 Unicode scalar 기준이다.
 fn leader_fill_spans(chars: &[char]) -> Vec<std::ops::Range<usize>> {
     match leader_fill_spans_with_storage(chars, &crate::storage::Unbounded) {
@@ -403,13 +411,9 @@ pub(crate) fn trim_leader_fill_overflow_with_storage<S: crate::storage::Storage>
             return Ok(());
         }
         for line in &mut composed.lines {
-            // Only a leader span inside one run can be trimmed. Checking the
-            // characters first avoids measuring ordinary table-cell text.
-            if !line.runs.iter().any(|run| {
-                effective_text_for_metrics(run)
-                    .split(|ch| !is_leader_char(ch))
-                    .any(|span| span.chars().nth(MIN_LEADER_RUN - 1).is_some())
-            }) {
+            // Only spans inside a single run can be trimmed. Ordinary stored lines
+            // need no font measurements, even when their text overflows the cell.
+            if !line.runs.iter().any(has_leader_fill) {
                 continue;
             }
             let mut width = estimate_composed_line_width_with_storage(line, styles, storage)?;
@@ -633,16 +637,24 @@ pub(crate) fn recompose_horizontal_cell_lines_for_width_with_storage<S: crate::s
     storage: &S,
 ) -> Result<(), S::Error> {
     let _: () = {
+        let stored_geometry_policy = stored_geometry_policy.into();
+        let style = styles.para_styles.get(para.para_shape_id as usize);
+        let stored_minimum_width = stored_minimum_cell_row_width(
+            stored_geometry_policy,
+            para,
+            cell_inner_width_px,
+            style,
+            dpi,
+        );
+        let cell_box = stored_minimum_width.map_or_else(
+            || ParagraphBox::content_for_style(cell_inner_width_px, style, dpi),
+            |minimum| ParagraphBox::content(0..minimum),
+        );
         recompose_cell_lines_in_frame_with_storage(
             composed,
             para,
             // [#7422] 위와 같은 계약. 렌더/측정 공통 경로도 문단 여백을 뺀다.
-            ParagraphBox::content_for_style(
-                cell_inner_width_px,
-                styles.para_styles.get(para.para_shape_id as usize),
-                dpi,
-            )
-            .with_line_wrap_squeeze(line_wrap_squeeze),
+            cell_box.with_line_wrap_squeeze(line_wrap_squeeze),
             styles,
             dpi,
             stored_geometry_policy,
@@ -722,6 +734,7 @@ pub(crate) fn stored_rows_are_stale(
         inner_width_px,
         styles,
         frame,
+        false,
         &crate::storage::Unbounded,
     ) {
         Ok(value) => value,
@@ -835,6 +848,51 @@ fn stored_footnote_row_overflows<S: crate::storage::Storage>(
     Ok(false)
 }
 
+/// 저장 뒤 글꼴 프로그램이 바뀌어 여러 줄의 경계를 재검토해야 하는 경우.
+pub(crate) fn stored_advances_changed<S: crate::storage::Storage>(
+    composed: &ComposedParagraph,
+    styles: &ResolvedStyleSet,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    Ok(styles.hangul2024_layout
+        && styles.stored_rows_before_hancom_2024
+        && composed.lines.len() >= 2
+        && (stored_rows_hold_resupplied_glyph(composed, styles, storage)?
+            || stored_rows_hold_replaced_human_myeongjo(composed, styles, storage)?))
+}
+
+/// 단일 행 셀로 닫힌 인라인 표에 한해, 저장 줄을 만든 전진과 현재 전진이
+/// 다르면 행 높이도 재측정한다. 병합 셀의 다중 행 제약과 분할 조각의
+/// 예약 높이는 한 행의 줄 수만으로 대체할 수 없다.
+pub(crate) fn uses_independent_inline_rows(
+    table: &crate::model::table::Table,
+    styles: &ResolvedStyleSet,
+) -> bool {
+    styles.hangul2024_layout
+        && styles.stored_rows_before_hancom_2024
+        && table.common.treat_as_char
+        && table.cells.iter().all(|cell| cell.row_span == 1)
+}
+
+pub(crate) fn inline_table_advances_changed<S: crate::storage::Storage>(
+    table: &crate::model::table::Table,
+    styles: &ResolvedStyleSet,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    if !uses_independent_inline_rows(table, styles) {
+        return Ok(false);
+    }
+    for para in table.cells.iter().flat_map(|cell| &cell.paragraphs) {
+        if para.line_segs.len() > 1 && !super::para_has_no_stored_line_segs(para) {
+            let composed = compose_paragraph_in_context_with_storage(para, styles, storage)?;
+            if stored_advances_changed(&composed, styles, storage)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
     composed: &ComposedParagraph,
     para: &Paragraph,
@@ -843,6 +901,7 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
     // "한 줄로 입력"(SQUEEZE) 칸. 한/글은 저장 줄 하나에 글을 밀어 넣고 넘치면 겹쳐 찍으므로
     // 과밀만으로는 저장 줄 나눔이 낡았다고 보지 않는다.
     frame: &LayoutFrame,
+    hwpx_stored_layout: bool,
     storage: &S,
 ) -> Result<bool, S::Error> {
     Ok({
@@ -863,6 +922,52 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
             || composed.lines.len() != para.line_segs.len()
         {
             return Ok(false);
+        }
+        // 한/글 2024 는 한컴바탕의 낫표·괄호·한점 리더를 함초롬바탕의 전진으로 공급한다
+        // (`hancom2024_resupplies_glyph`). 그 앞 제품이 저장한 줄은 같은 글자를 1em 으로
+        // 나눈 것이라, 한/글 2024 는 그 문단을 새 전진으로 다시 나눈다 — 신구대비표
+        // (한/글 7.5 저장) 1쪽 `제1조(목적) … 「조달사업에 관한 법률 / 시행령」…` 저장 줄을
+        // 한/글 2024 Print 는 `… 법률 / 시행령」제9조의3 …` 대신 글자 단위로 당겨 채운다.
+        // 휴먼명조 HFT를 TrueType으로 바꿔 재는 경우도 이전 제품의 저장 줄을 다시 나눈다.
+        // 2024에서 저장한 줄은 새 전진을 이미 반영하므로 줄 경계의 공백을 보존한다.
+        // 저장 행을 확정한 줄은 같은 가로 상자에서 글꼴 교체만으로 무효화하지 않는다.
+        // 편집, 폭 변경, 실제 넘침 등 독립적인 재조판 조건은 그대로 검사한다.
+        let owns_row = para.layout_owns_row_height
+            && !para.cell_format_vpos_dirty
+            && stored_word_tail::stored_rows_match_paragraph_box(
+                para,
+                &ParagraphBox::content(frame.horizontal.clone()),
+            );
+        if !owns_row && stored_advances_changed(composed, styles, storage)? {
+            // 각주 번호가 들어간 HWP 본문도 동일한 문단 상자에 저장된 줄을 쓴다.
+            // 문화재 보존관리 권고문 19쪽의 휴먼명조 혼합 굵기는 2024 Print에서도
+            // 각주 11 뒤가 아니라 그 앞의 ‘산출’부터 다음 줄로 넘어간다.
+            // 실제 각주 폭에 따른 넘침은 바로 아래에서 별도로 검사한다.
+            let eligible = if hwpx_stored_layout {
+                para.controls.iter().all(line_breaking::control_is_width_neutral_marker)
+            } else if para.controls.is_empty() {
+                // 일반 본문도 저장된 각 줄이 원래 폭에 들어가면 단어 경계를 유지한다.
+                // 통계청 2024work 6쪽의 '원천자료'는 다음 줄 첫 단어다.
+                let dpi = styles.resolved_dpi.unwrap_or(crate::renderer::DEFAULT_DPI);
+                frame.exclusions.is_empty()
+                    && composed.lines.iter().zip(&para.line_segs).all(|(line, seg)| {
+                        estimate_composed_line_width(line, styles)
+                            <= crate::renderer::hwpunit_to_px(seg.segment_width, dpi)
+                    })
+            } else {
+                line_breaking::is_footnote_text_host(para)
+            };
+            if !eligible
+                || para.text.chars().any(char::is_control)
+                || para.cell_format_vpos_dirty
+                || !stored_word_tail::stored_rows_match_paragraph_box(
+                    para, &ParagraphBox::content(frame.horizontal.clone()),
+                )
+                || stored_rows_hold_resupplied_glyph(composed, styles, storage)?
+                || !mixed_human_myeongjo_emphasis(composed, styles, storage)?
+            {
+                return Ok(true);
+            }
         }
         if !frame.line_wrap_squeeze
             && stored_footnote_row_overflows(composed, para, styles, inner_width_px, frame, storage)?
@@ -937,6 +1042,97 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
     })
 }
 
+/// 같은 휴먼명조의 굵기만 달라지는 본문인지 확인한다.
+/// 다른 한글 글꼴이 섞인 문단과 영문 대체 프로그램을 쓰는 문단은 그대로 다시 잰다.
+fn mixed_human_myeongjo_emphasis<S: crate::storage::Storage>(
+    composed: &ComposedParagraph,
+    styles: &ResolvedStyleSet,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    let mut regular = false;
+    let mut bold = false;
+    for run in composed.lines.iter().flat_map(|line| &line.runs) {
+        if !run.text.chars().any(|c| ('가'..='힣').contains(&c)) {
+            continue;
+        }
+        let style = run.try_text_style(styles, storage)?;
+        if !style.source_font_is_hft
+            || !crate::renderer::legacy_font_advances::uses_human_myeongjo_replacement_metrics(&style)
+        {
+            return Ok(false);
+        }
+        bold |= style.bold;
+        regular |= !style.bold;
+    }
+    Ok(regular && bold)
+}
+
+/// 저장 줄의 휴먼명조 한글을 원본과 다른 글꼴 프로그램으로 재는가
+/// (`legacy_font_advances::uses_human_myeongjo_replacement_metrics`).
+fn stored_rows_hold_replaced_human_myeongjo<S: crate::storage::Storage>(
+    composed: &ComposedParagraph,
+    styles: &ResolvedStyleSet,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    if !styles.hangul2024_layout {
+        return Ok(false);
+    }
+    // 보통 굵기의 한글은 HFT와 대체 프로그램의 전진이 모두 전각이다.
+    // 같은 휴먼명조라도 한글 HFT와 다른 영문 프로그램을 함께 쓴 문단은
+    // 2024에서 한 프로그램으로 합쳐질 때 공백·구두점과 줄 경계가 바뀐다.
+    // HCI Poppy 등 별도 영문 글꼴은 이 전환에 참여하지 않는다.
+    let mut hangul_hft = false;
+    let mut latin_replacement = false;
+    for run in composed.lines.iter().flat_map(|line| &line.runs) {
+        let hangul = run.text.chars().any(|c| ('가'..='힣').contains(&c));
+        let latin = run.lang_index == 1 && run.text.bytes().any(|b| b.is_ascii_graphic());
+        if !hangul && !latin {
+            continue;
+        }
+        let style = run.try_text_style(styles, storage)?;
+        if !crate::renderer::legacy_font_advances::uses_human_myeongjo_replacement_metrics(&style) {
+            continue;
+        }
+        if hangul && style.source_font_is_hft {
+            if style.bold {
+                return Ok(true);
+            }
+            hangul_hft = true;
+        }
+        latin_replacement |= latin && !style.source_font_is_hft;
+        if hangul_hft && latin_replacement {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 저장 줄 안에 한/글 2024 가 다른 프로그램으로 공급하는 글리프가 있는가.
+fn stored_rows_hold_resupplied_glyph<S: crate::storage::Storage>(
+    composed: &ComposedParagraph,
+    styles: &ResolvedStyleSet,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    for run in composed.lines.iter().flat_map(|line| line.runs.iter()) {
+        if !run
+            .text
+            .chars()
+            .any(crate::renderer::layout::is_hancom2024_hcr_supplied_glyph)
+        {
+            continue;
+        }
+        let style = run.try_text_style(styles, storage)?;
+        if run
+            .text
+            .chars()
+            .any(|c| crate::renderer::layout::hancom2024_resupplies_glyph(&style, c))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// [#7702] 저장 줄의 마지막 줄이 **한/글이 다시 나눠 앞 줄에 붙일 수 있는** 낱말 꼬리인가.
 ///
 /// 한/글이 그 문단을 저장 줄 대신 새로 나누는 경우만 본다.
@@ -981,9 +1177,10 @@ pub(crate) fn stored_last_row_is_rejoinable_word_tail_with_storage<S: crate::sto
         let Some(para_style) = styles.para_styles.get(para.para_shape_id as usize) else {
             return Ok(false);
         };
-        let recomposed_by_hancom = para_style.condense_min_space != 0
-            || para_style.head_type != crate::model::style::HeadType::None;
-        if para_style.alignment != Alignment::Justify || !recomposed_by_hancom {
+        let numbered = para_style.head_type != crate::model::style::HeadType::None;
+        if para_style.alignment != Alignment::Justify
+            || (para_style.condense_min_space == 0 && !numbered)
+        {
             return Ok(false);
         }
         let (prev, last) = (&composed.lines[n - 2], &composed.lines[n - 1]);
@@ -994,7 +1191,10 @@ pub(crate) fn stored_last_row_is_rejoinable_word_tail_with_storage<S: crate::sto
         let prev_text: String = storage.chars(prev.runs.iter().flat_map(|run| run.text.chars()))?;
         let tail_text: String = storage.chars(last.runs.iter().flat_map(|run| run.text.chars()))?;
         let tail = tail_text.trim_end();
-        !tail.is_empty()
+        // 번호 없는 문단에서 condense는 글자 폭을 줄이지 않는다.
+        // 앞줄에 줄일 낱말 공백이 있어야 저장된 꼬리의 흡수를 검토한다.
+        (numbered || prev_text.trim().contains(' '))
+            && !tail.is_empty()
             && !tail.chars().any(char::is_whitespace)
             && prev_text.chars().last().is_some_and(is_syllable)
             && tail.chars().next().is_some_and(is_syllable)
