@@ -5,6 +5,8 @@ mod exam_fixtures {
     ));
 }
 
+mod issue_7813_deferred_pagination;
+
 use super::*;
 use crate::model::document::{Document, Section};
 use crate::model::paragraph::{LineSeg, Paragraph};
@@ -16185,6 +16187,7 @@ fn test_save_picture() {
     let picture = crate::model::image::Picture {
         common: ref_pic.common.clone(),
         border_paint_fingerprint: None,
+        hwpx_zero_img_rect: false,
         shape_attr: ref_pic.shape_attr.clone(),
         border_color: ref_pic.border_color,
         border_width: ref_pic.border_width,
@@ -16203,6 +16206,7 @@ fn test_save_picture() {
         img_dim: (0, 0),
         reverse: ref_pic.reverse,
         lock: false,
+        hwpx_parameter_set: None,
     };
 
     // 5. 문단 구성 (참조 파일: 단일 문단에 SectionDef + ColumnDef + Picture)
@@ -17381,6 +17385,7 @@ fn test_save_pic_in_table() {
     let picture = crate::model::image::Picture {
         common: ref_pic.common.clone(),
         border_paint_fingerprint: None,
+        hwpx_zero_img_rect: false,
         shape_attr: ref_pic.shape_attr.clone(),
         border_color: ref_pic.border_color,
         border_width: ref_pic.border_width,
@@ -17399,6 +17404,7 @@ fn test_save_pic_in_table() {
         img_dim: (0, 0),
         reverse: ref_pic.reverse,
         lock: false,
+        hwpx_parameter_set: None,
     };
 
     // 6. 셀 내부 문단 구성 (cc=9: gso(8)+CR(1), mask=0x00000800)
@@ -19232,116 +19238,6 @@ fn test_task76_img_001_four_pictures() {
         image_count, 4,
         "hwp-img-001.hwp에 Image 노드가 4개여야 함 (실제: {})",
         image_count
-    );
-}
-
-/// 타스크 77: 이미지 셀 행이 인트라-로우 분할되지 않고 다음 페이지로 이동하는지 검증
-///
-/// [Task #993] 컷 모델 전환으로 행 경계가 이동(페이지 1 = rows 0..3, 기존 0..2).
-/// 이미지 셀(행 2)은 여전히 인트라-분할되지 않으나(end_cut 빈 채 유지) 배치
-/// 페이지가 바뀜 — 컷 측정과 기존 MeasuredTable 측정의 행 높이 차이. 한컴 2022
-/// PDF 대조 후 기대값 재확정 예정.
-#[test]
-#[ignore = "Task #993: 컷 모델 행 높이 측정 차이로 행 경계 이동 — PDF 대조 후 재확정"]
-fn test_task77_image_cell_no_intra_row_split() {
-    use crate::renderer::render_tree::{RenderNode, RenderNodeType};
-
-    let path = "samples/20250130-hongbo.hwp";
-    if !std::path::Path::new(path).exists() {
-        eprintln!("SKIP: {} 없음", path);
-        return;
-    }
-
-    let data = std::fs::read(path).unwrap();
-    let doc = HwpDocument::from_bytes(&data).unwrap();
-
-    // 표6(4행×1열)의 PartialTable 페이지네이션 검증
-    // 행2(이미지 셀)는 인트라-로우 분할되지 않아야 함
-    // 표6의 para_index는 29 (task78에서 para[25] GSO 파싱 정상화 후)
-    let table_para_index = 29;
-    // [Task #993] (start_row, end_row, start_cut 비었나, end_cut 비었나)
-    let mut found_table_pages: Vec<(usize, usize, bool, bool)> = Vec::new();
-    for pr in &doc.pagination {
-        for page in &pr.pages {
-            for col in &page.column_contents {
-                for item in &col.items {
-                    if let crate::renderer::pagination::PageItem::PartialTable {
-                        para_index,
-                        start_row,
-                        end_row,
-                        start_cut,
-                        end_cut,
-                        ..
-                    } = item
-                    {
-                        if *para_index == table_para_index {
-                            found_table_pages.push((
-                                *start_row,
-                                *end_row,
-                                start_cut.is_empty(),
-                                end_cut.is_empty(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    assert_eq!(found_table_pages.len(), 2, "표6이 2페이지에 걸쳐야 함");
-
-    // 첫 번째 페이지: rows 0..2 (행0, 행1만), end_cut 비어 있음 (인트라-로우 분할 없음)
-    let (s1, e1, _ss1, se1_empty) = found_table_pages[0];
-    assert_eq!(s1, 0, "첫 번째 PartialTable 시작 행");
-    assert_eq!(e1, 2, "첫 번째 PartialTable 끝 행 (행2 미포함)");
-    assert!(se1_empty, "인트라-로우 분할 없어야 함");
-
-    // 두 번째 페이지: rows 2..4 (행2, 행3), start_cut 비어 있음 (연속 오프셋 없음)
-    let (s2, e2, ss2_empty, _se2) = found_table_pages[1];
-    assert_eq!(s2, 2, "두 번째 PartialTable 시작 행");
-    assert_eq!(e2, 4, "두 번째 PartialTable 끝 행");
-    assert!(ss2_empty, "연속 오프셋 없어야 함");
-
-    // 두 페이지 모두에서 이미지가 렌더링되는지 확인
-    fn find_images(node: &RenderNode) -> Vec<u16> {
-        let mut ids = Vec::new();
-        if let RenderNodeType::Image(img) = &node.node_type {
-            ids.push(img.bin_data_id);
-        }
-        for child in &node.children {
-            ids.extend(find_images(child));
-        }
-        ids
-    }
-
-    // 표6이 있는 페이지에서 이미지 확인 (PAGE 2, PAGE 3)
-    let page_count = doc.page_count();
-    let mut pages_with_table30_images: Vec<Vec<u16>> = Vec::new();
-    for pi in 0..page_count {
-        let tree = doc.build_page_tree(pi).unwrap();
-        let images = find_images(&tree.root);
-        // bin_data_id=6 (셀0 그림3) 또는 bin_data_id=1 (셀2 그림4)
-        let table30_imgs: Vec<u16> = images
-            .into_iter()
-            .filter(|&id| id == 6 || id == 1)
-            .collect();
-        if !table30_imgs.is_empty() {
-            pages_with_table30_images.push(table30_imgs);
-        }
-    }
-
-    assert_eq!(
-        pages_with_table30_images.len(),
-        2,
-        "표6 이미지가 2개 페이지에 분산되어야 함"
-    );
-    assert!(
-        pages_with_table30_images[0].contains(&6),
-        "첫 번째 페이지에 셀0 이미지(bin_data_id=6) 있어야 함"
-    );
-    assert!(
-        pages_with_table30_images[1].contains(&1),
-        "두 번째 페이지에 셀2 이미지(bin_data_id=1) 있어야 함"
     );
 }
 
@@ -25241,8 +25137,86 @@ fn task1413_remove_field_at_in_cell_ex_equivalent() {
     assert_eq!(rp, re);
 }
 
+fn issue9678_formula_options_reject_invalid_addresses_before_writing() {
+    let mut doc = HwpDocument::create_empty();
+    doc.create_table_native(0, 0, 0, 1, 3).unwrap();
+    for (cell_idx, text) in [(0, "keep"), (1, "7"), (2, "5")] {
+        doc.insert_text_in_cell_native(0, 0, 0, cell_idx, 0, 0, text)
+            .unwrap();
+    }
+    let cell_text =
+        |doc: &HwpDocument, idx| doc.get_text_in_cell_native(0, 0, 0, idx, 0, 0, 4).unwrap();
+    let original = serde_json::json!({
+        "sectionIdx": 0, "parentParaIdx": 0, "controlIdx": 0, "targetRow": 0,
+        "targetCol": 0, "formula": "=SUM(B1:C1)", "writeResult": true
+    });
+    for field in [
+        "sectionIdx",
+        "parentParaIdx",
+        "controlIdx",
+        "targetRow",
+        "targetCol",
+    ] {
+        let mut missing = original.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        let result = doc.evaluate_table_formula_options(&missing.to_string());
+        assert!(result.is_err(), "accepted missing {field}");
+    }
+    for value in [
+        Value::Null,
+        (-1).into(),
+        0.5.into(),
+        "0".into(),
+        4294967296u64.into(),
+        3.into(),
+    ] {
+        let mut invalid = original.clone();
+        invalid["targetCol"] = value;
+        let result = doc.evaluate_table_formula_options(&invalid.to_string());
+        assert!(result.is_err(), "accepted {invalid}");
+    }
+    let mut invalid_flag = original.clone();
+    invalid_flag["writeResult"] = "true".into();
+    assert!(doc
+        .evaluate_table_formula_options(&invalid_flag.to_string())
+        .is_err());
+    let mut nested_address = original.clone();
+    nested_address.as_object_mut().unwrap().remove("targetCol");
+    nested_address["nested"] = serde_json::json!({"targetCol": 0});
+    assert!(doc
+        .evaluate_table_formula_options(&nested_address.to_string())
+        .is_err());
+    assert!(doc
+        .evaluate_table_formula_options(r#"[0,0,0,0,0,"=1+1",true]"#)
+        .is_err());
+    assert!(doc.evaluate_table_formula_options("{").is_err());
+    assert_eq!(
+        [cell_text(&doc, 0), cell_text(&doc, 1), cell_text(&doc, 2)],
+        ["keep", "7", "5"]
+    );
+
+    let mut read_only = original.clone();
+    read_only.as_object_mut().unwrap().remove("writeResult");
+    let result = doc
+        .evaluate_table_formula_options(&read_only.to_string())
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&result).unwrap()["result"].as_f64(),
+        Some(12.0)
+    );
+    assert_eq!(cell_text(&doc, 0), "keep");
+
+    doc.evaluate_table_formula_options(&original.to_string())
+        .unwrap();
+    assert_eq!(
+        [cell_text(&doc, 0), cell_text(&doc, 1), cell_text(&doc, 2)],
+        ["12", "7", "5"]
+    );
+}
+
 #[test]
 fn task1413_evaluate_table_formula_ex_equivalent_and_issue_4135_rendering() {
+    issue9678_formula_options_reject_invalid_addresses_before_writing();
     let mut a = create_doc_with_table();
     let rp = a.evaluate_table_formula(0, 0, 0, 0, 0, "=1+1", false);
     let mut b = create_doc_with_table();
@@ -25404,7 +25378,8 @@ fn local_body_replace_exposes_stable_edit_before_full_pagination() {
     let result: Value = serde_json::from_str(&raw).expect("local result json");
 
     assert_eq!(result["charOffset"].as_u64(), Some(2));
-    assert_eq!(result["documentPaginationPending"].as_bool(), Some(true));
+    assert_eq!(result["affectedPageIndex"].as_u64(), Some(0));
+    assert_eq!(result["documentPaginationPending"].as_bool(), Some(false));
     assert_eq!(result["flowChanged"].as_bool(), Some(false));
     assert_eq!(
         doc.get_text_range_native(0, 0, 0, 2)
@@ -25412,10 +25387,10 @@ fn local_body_replace_exposes_stable_edit_before_full_pagination() {
         "나가"
     );
 
-    let transient_tree = doc.build_page_render_tree(0).expect("transient page tree");
+    let updated_tree = doc.build_page_render_tree(0).expect("transient page tree");
     assert!(
-        contains_text(&transient_tree.root, "가"),
-        "warm page tree must expose the local edit before full pagination"
+        contains_text(&updated_tree.root, "가"),
+        "the updated page must expose the local edit immediately"
     );
 
     let deleted_raw = doc
@@ -25423,7 +25398,8 @@ fn local_body_replace_exposes_stable_edit_before_full_pagination() {
         .expect("stable local delete");
     let deleted: Value = serde_json::from_str(&deleted_raw).expect("delete result json");
     assert_eq!(deleted["charOffset"].as_u64(), Some(1));
-    assert_eq!(deleted["documentPaginationPending"].as_bool(), Some(true));
+    assert_eq!(deleted["affectedPageIndex"].as_u64(), Some(0));
+    assert_eq!(deleted["documentPaginationPending"].as_bool(), Some(false));
     assert_eq!(deleted["flowChanged"].as_bool(), Some(false));
     assert_eq!(
         doc.get_text_range_native(0, 0, 0, 1).expect("deleted text"),

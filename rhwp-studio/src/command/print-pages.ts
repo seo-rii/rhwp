@@ -1,3 +1,4 @@
+import { t } from '../i18n/index.ts';
 export interface PrintPageInfo {
   width: number;
   height: number;
@@ -13,12 +14,11 @@ export interface PrintPage {
 
 export type PrintIntent = 'print' | 'pdf';
 
-export const PDF_PRINT_GUIDANCE =
-  '브라우저 인쇄 창에서 ‘대상 → PDF로 저장’을 선택합니다.';
+export function pdfPrintGuidance(): string { return t('ui.print.pdfGuidance'); }
 
 export function pdfPrintTitle(fileName: string): string {
   const baseName = fileName.trim().replace(/\.(hwp|hwpx|hml)$/i, '').trim();
-  return baseName || '문서';
+  return baseName || t('ui.document.defaultBaseName');
 }
 
 export function printProgressText(
@@ -26,14 +26,13 @@ export function printProgressText(
   currentPage: number,
   pageCount: number,
 ): string {
-  const label = intent === 'pdf' ? 'PDF 준비 중…' : '인쇄 준비 중…';
-  return `${label} (${currentPage}/${pageCount})`;
+  return t(intent === 'pdf' ? 'ui.print.pdfProgress' : 'ui.print.progress', { currentPage, pageCount });
 }
 
 export function printReadyText(intent: PrintIntent): string {
   return intent === 'pdf'
-    ? `PDF 준비 완료 — ${PDF_PRINT_GUIDANCE}`
-    : '인쇄 미리보기 준비 완료';
+    ? t('ui.print.pdfReady', { guidance: pdfPrintGuidance() })
+    : t('ui.print.ready');
 }
 
 // 표준 판형의 변 길이(mm): A3~A5 · JIS B4/B5 · Letter · Legal · Tabloid.
@@ -176,6 +175,22 @@ ${pageSizeRules}
   .print-preview-bar button:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
   .print-preview-bar .print-preview-primary { background: #2563eb; border-color: #60a5fa; }
   .print-preview-bar .print-preview-primary:hover { background: #1d4ed8; }
+  .print-preview-bar details {
+    position: relative;
+  }
+  .print-preview-bar summary { cursor: pointer; padding: 6px; white-space: nowrap; }
+  .print-preview-bar .print-memo-options {
+    position: absolute;
+    inset-inline-start: 0;
+    top: 100%;
+    background: #253349;
+    border: 1px solid #708099;
+    border-radius: 4px;
+    padding: 6px;
+    white-space: nowrap;
+  }
+  .print-preview-bar .print-memo-options legend { position: absolute; clip-path: inset(50%); }
+  .print-preview-bar .print-memo-options label { display: flex; gap: 5px; padding: 3px; }
   .print-preview-title {
     min-width: 0;
     overflow: hidden;
@@ -194,7 +209,7 @@ export function appendPrintStyle(doc: Document, pages: PrintPage[]): void {
   doc.head.appendChild(style);
 }
 
-export function appendSvgPage(doc: Document, container: HTMLElement, printPage: PrintPage): void {
+export function appendSvgPage(doc: Document, container: HTMLElement | DocumentFragment, printPage: PrintPage): void {
   const page = doc.createElement('div');
   page.className = `page ${printPage.className}`;
 

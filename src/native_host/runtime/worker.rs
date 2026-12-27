@@ -2,6 +2,10 @@
 
 use super::*;
 
+#[path = "background.rs"]
+mod background;
+pub(super) use background::WorkerEvent;
+
 enum DocumentOwner {
     Viewer(Box<NativeDocumentSession>),
     Editor(Box<NativeEditor>),
@@ -36,6 +40,27 @@ impl OwnedDocument {
             ))
         }
     }
+    // Cross-page geometry, editing and exports require a settled document.
+    // Always validate the target before spending work on the viewer's tail.
+    fn finish_layout(&mut self) {
+        if let DocumentOwner::Viewer(session) = &mut self.owner {
+            session.finish_layout();
+        }
+    }
+    fn layout_progress(&self) -> NativeRuntimeLayoutProgress {
+        let session = self.session();
+        let page_count_complete = !session.layout_pending();
+        let page_count = if page_count_complete {
+            session.document().page_count()
+        } else {
+            session.document().viewport_progress().ready_pages as u32
+        };
+        NativeRuntimeLayoutProgress {
+            page_count,
+            page_count_complete,
+            layout_generation: session.layout_generation(),
+        }
+    }
     fn stamp(&self) -> Stamp {
         Stamp {
             target: NativeRuntimeTarget {
@@ -43,9 +68,11 @@ impl OwnedDocument {
                 revision: self.session().revision(),
             },
             font_generation: self.session().font_generation(),
+            layout: self.layout_progress(),
         }
     }
     fn info(&self) -> NativeRuntimeInfo {
+        let layout = self.layout_progress();
         let editor = match &self.owner {
             DocumentOwner::Editor(editor) => Some(editor.as_ref()),
             _ => None,
@@ -54,7 +81,9 @@ impl OwnedDocument {
             document_id: self.id,
             revision: self.session().revision(),
             font_generation: self.session().font_generation(),
-            page_count: self.session().document().page_count(),
+            page_count: layout.page_count,
+            page_count_complete: layout.page_count_complete,
+            layout_generation: layout.layout_generation,
             dirty: self.session().is_dirty(),
             editing: editor.is_some(),
             selection: editor.map(|e| e.selection().clone()),
@@ -90,6 +119,24 @@ fn replacement(
     }
 }
 
+fn publish_open(
+    owner: &mut Option<OwnedDocument>,
+    id: NativeRequestId,
+    session: NativeDocumentSession,
+    phase: &RequestPhase,
+) -> NativeRuntimeOutput {
+    // Once the replacement wins, cancellation must report TooLate so the host
+    // can still receive and adopt the newly published document.
+    if !phase.try_publish() {
+        return NativeRuntimeOutput::Cancelled;
+    }
+    let document = owner.insert(OwnedDocument {
+        id,
+        owner: DocumentOwner::Viewer(Box::new(session)),
+    });
+    NativeRuntimeOutput::Info(document.info())
+}
+
 fn compact_clipboard_payload(payload: NativeClipboardPayload) -> NativeClipboardPayload {
     // NativeEditor checks the combined UTF-8 length before cut mutates the
     // document. Remove allocator slack so the unread output fits its reservation.
@@ -99,12 +146,36 @@ fn compact_clipboard_payload(payload: NativeClipboardPayload) -> NativeClipboard
     }
 }
 
+fn search(
+    owner: &mut Option<OwnedDocument>,
+    target: NativeRuntimeTarget,
+    request: NativeSearchRequest,
+    offset: usize,
+) -> Result<NativeRuntimeOutput, NativeHostError> {
+    let doc = document(owner)?;
+    doc.check(target)?;
+    doc.finish_layout();
+    if matches!(
+        &doc.owner,
+        DocumentOwner::Editor(editor) if editor.composition_id().is_some()
+    ) {
+        return Err(NativeHostError::Unsupported(
+            "finish or cancel composition before searching".into(),
+        ));
+    }
+    Ok(NativeRuntimeOutput::SearchText {
+        target,
+        result: doc.session().search_text_page(&request, offset)?,
+    })
+}
 fn execute(
     owner: &mut Option<OwnedDocument>,
     id: NativeRequestId,
     command: NativeRuntimeCommand,
     shared: &Shared,
-    phase: &AtomicU8,
+    phase: &RequestPhase,
+    reservation: &ByteReservation,
+    open_timings: &mut Option<Box<NativeOpenTimings>>,
 ) -> Result<NativeRuntimeOutput, NativeHostError> {
     use NativeRuntimeCommand as C;
     use NativeRuntimeOutput as O;
@@ -122,23 +193,40 @@ fn execute(
             replace,
             bytes,
             password,
+            pdf_layout,
         } => {
             replacement(owner, replace)?;
-            let session = NativeDocumentSession::open_bytes(&bytes, password.as_deref())?;
-            *owner = Some(OwnedDocument {
-                id,
-                owner: DocumentOwner::Viewer(Box::new(session)),
-            });
-            Ok(O::Info(document(owner)?.info()))
+            // The current document is replaced only after the import succeeds.
+            let (session, timings) = NativeOpenTimings::capture(|| match pdf_layout {
+                Some(layout) => {
+                    NativeDocumentSession::open_pdf_bytes(&bytes, password.as_deref(), layout)
+                }
+                None => NativeDocumentSession::open_bytes(&bytes, password.as_deref()),
+            })?;
+            *open_timings = Some(Box::new(timings));
+            Ok(publish_open(owner, id, session, phase))
+        }
+        C::OpenViewport {
+            replace,
+            bytes,
+            password,
+        } => {
+            replacement(owner, replace)?;
+            let (session, timings) = NativeOpenTimings::capture(|| {
+                NativeDocumentSession::open_viewport_bytes(&bytes, password.as_deref(), || {
+                    phase.is_cancelled() || shared.lifecycle.load(Ordering::Acquire) != RUNNING
+                })
+            })?;
+            let Some(session) = session else {
+                return Ok(O::Cancelled);
+            };
+            *open_timings = Some(Box::new(timings));
+            Ok(publish_open(owner, id, session, phase))
         }
         C::OpenRecovery { replace, bytes } => {
             replacement(owner, replace)?;
             let session = NativeDocumentSession::open_recovery_bytes(&bytes)?;
-            *owner = Some(OwnedDocument {
-                id,
-                owner: DocumentOwner::Viewer(Box::new(session)),
-            });
-            Ok(O::Info(document(owner)?.info()))
+            Ok(publish_open(owner, id, session, phase))
         }
         C::Info {} => Ok(O::Info(document(owner)?.info())),
         C::ExecuteCommand { target, command } => {
@@ -147,6 +235,68 @@ fn execute(
             doc.editor()?
                 .execute_command(target.revision, command)
                 .map(O::CommandExecuted)
+        }
+        C::InsertPicture { target, bytes } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .insert_picture(target.revision, &bytes)
+                .map(O::Edited)
+        }
+        C::EditableObjectAt { target, page, x, y } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let session = doc.session();
+            let editor_active = matches!(doc.owner, DocumentOwner::Editor(_));
+            let hit = session.editable_object_at(target.revision, page, x, y, editor_active)?;
+            Ok(O::EditableObject {
+                target,
+                font_generation: session.font_generation(),
+                page,
+                object: hit.object,
+                picture_address: hit.picture_address,
+            })
+        }
+        C::ExportPictureOriginal {
+            target,
+            address,
+            max_output_bytes,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let original = doc.session().picture_original(
+                target.revision,
+                &address,
+                max_output_bytes.unwrap_or(MAX_DOCUMENT_BYTES),
+                |bytes| reservation.grow_to(bytes),
+            )?;
+            Ok(O::PictureOriginal { target, original })
+        }
+        C::PictureObjectAt { target, page, x, y } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let session = doc.session();
+            Ok(O::PictureObject {
+                target,
+                font_generation: session.font_generation(),
+                page,
+                picture: session.picture_object_at(target.revision, page, x, y)?,
+            })
+        }
+        C::PictureObject {
+            target,
+            page,
+            address,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let session = doc.session();
+            Ok(O::PictureObject {
+                target,
+                font_generation: session.font_generation(),
+                page,
+                picture: session.picture_object(target.revision, page, address)?,
+            })
         }
         C::SelectionFormatting {
             target,
@@ -164,6 +314,108 @@ fn execute(
                 selection,
                 formatting,
             })
+        }
+        C::ParagraphStyles { target, selection } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let paragraph_styles = doc
+                .editor()?
+                .paragraph_styles(target.revision, &selection)?;
+            Ok(O::ParagraphStyles {
+                target,
+                selection,
+                paragraph_styles,
+            })
+        }
+        C::PageSetup {
+            target,
+            page,
+            section,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let page_setup = doc.session().page_setup(target.revision, page, section)?;
+            Ok(O::PageSetup { target, page_setup })
+        }
+        C::TableObject {
+            target,
+            position,
+            page,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let session = doc.session();
+            Ok(O::TableObject {
+                target,
+                font_generation: session.font_generation(),
+                page,
+                table: session.table_object(target.revision, &position, page)?,
+            })
+        }
+        C::TableCellAppearance {
+            target,
+            selection,
+            all,
+            cells,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            Ok(O::TableCellAppearance {
+                target,
+                appearance: doc.session().table_cell_appearance_for_cells(
+                    target.revision,
+                    &selection,
+                    all,
+                    &cells,
+                )?,
+            })
+        }
+        C::TableCellSelection {
+            target,
+            font_generation,
+            page,
+            anchor,
+            focus,
+            point,
+            grid_range,
+            summary_only,
+            outer_border_tolerance,
+            movement,
+            extend,
+            all,
+            cells,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let selection = doc.session().table_cell_selection(
+                target.revision,
+                crate::native_host::table_cell_selection::NativeTableCellQuery {
+                    font_generation,
+                    page,
+                    anchor,
+                    focus,
+                    point,
+                    grid_range,
+                    summary_only,
+                    outer_border_tolerance,
+                    movement,
+                    extend,
+                    all,
+                    cells,
+                },
+            )?;
+            Ok(O::TableCellSelection {
+                target,
+                font_generation,
+                page,
+                selection,
+            })
+        }
+        C::SystemFontFamilies { target } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let families = doc.session().system_font_families(target.revision)?;
+            Ok(O::SystemFontFamilies { target, families })
         }
         C::ImeContext { target } => {
             let doc = document(owner)?;
@@ -229,9 +481,23 @@ fn execute(
                 .page_size(page)
                 .map(|size| O::PageSize { target, page, size })
         }
+        C::PageSizes {
+            target,
+            first_page,
+            page_count,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            Ok(O::PageSizes {
+                target,
+                first_page,
+                sizes: doc.session().page_sizes(first_page, page_count)?,
+            })
+        }
         C::CaretRect { target, position } => {
             let doc = document(owner)?;
             doc.check(target)?;
+            doc.finish_layout();
             Ok(O::CaretRect {
                 target,
                 caret: Some(doc.session().document().native_caret_rect(&position)?),
@@ -248,6 +514,7 @@ fn execute(
         C::SelectionRects { target, selection } => {
             let doc = document(owner)?;
             doc.check(target)?;
+            doc.finish_layout();
             Ok(O::SelectionRects {
                 target,
                 rects: doc
@@ -273,25 +540,16 @@ fn execute(
                 .replace_all_matches(target.revision, &request, &text)?;
             Ok(O::ReplaceAllMatches { target, result })
         }
-        C::SearchText { target, request } => {
-            let doc = document(owner)?;
-            doc.check(target)?;
-            if matches!(
-                &doc.owner,
-                DocumentOwner::Editor(editor) if editor.composition_id().is_some()
-            ) {
-                return Err(NativeHostError::Unsupported(
-                    "finish or cancel composition before searching".into(),
-                ));
-            }
-            Ok(O::SearchText {
-                target,
-                result: doc.session().search_text(&request)?,
-            })
-        }
+        C::SearchText { target, request } => search(owner, target, request, 0),
+        C::SearchTextPage {
+            target,
+            request,
+            offset,
+        } => search(owner, target, request, offset),
         C::Accessibility { target, request } => {
             let doc = document(owner)?;
             doc.check(target)?;
+            doc.finish_layout();
             let selection = match &doc.owner {
                 DocumentOwner::Editor(editor) => Some(editor.selection()),
                 DocumentOwner::Viewer(_) => None,
@@ -313,6 +571,9 @@ fn execute(
             if doc.session().font_generation() != font_generation {
                 return Err(invalid("stale font generation"));
             }
+            // Presentation snapshots can outlive the worker queue. Their
+            // immutable stamp has no provisional layout generation.
+            doc.finish_layout();
             limits.max_payload_bytes = limits.max_payload_bytes.min(shared.budget.max_bytes);
             let snapshot = doc
                 .session()
@@ -336,6 +597,7 @@ fn execute(
             }
             #[cfg(feature = "native-skia")]
             {
+                doc.finish_layout();
                 if matches!(&doc.owner, DocumentOwner::Editor(editor) if editor.composition_id().is_some())
                 {
                     return Err(NativeHostError::Unsupported(
@@ -365,19 +627,15 @@ fn execute(
             page,
             region,
             scale,
-        } => {
-            let doc = document(owner)?;
-            doc.check(target)?;
-            if doc.session().font_generation() != font_generation {
-                return Err(invalid("stale font generation"));
-            }
-            let frame = doc.session().render_region(page, region.into(), scale)?;
-            Ok(O::Frame {
-                document_id: doc.id,
-                frame,
-            })
         }
-        C::RenderTiledRegion {
+        | C::RenderPatch {
+            target,
+            font_generation,
+            page,
+            region,
+            scale,
+        }
+        | C::RenderTiledRegion {
             target,
             font_generation,
             page,
@@ -386,35 +644,57 @@ fn execute(
         } => {
             let doc = document(owner)?;
             doc.check(target)?;
-            if doc.session().font_generation() != font_generation {
+            let session = doc.session();
+            if session.font_generation() != font_generation {
                 return Err(invalid("stale font generation"));
             }
+            let region = region.into();
             #[cfg(feature = "native-skia")]
-            {
-                let frame = doc.session().render_tiled_region_cancellable(
-                    page,
-                    region.into(),
-                    scale,
-                    || {
-                        phase.load(Ordering::Acquire) != CANCELLED
-                            && shared.lifecycle.load(Ordering::Acquire) == RUNNING
-                            && !shared.superseded(id)
-                    },
-                )?;
-                match frame {
-                    Some(frame) => Ok(O::Frame {
-                        document_id: doc.id,
-                        frame,
-                    }),
-                    None if phase.load(Ordering::Acquire) == CANCELLED => Ok(O::Cancelled),
-                    None => Ok(O::Skipped(NativeRuntimeSkipReason::SupersededRender)),
+            let frame = {
+                let should_continue = || {
+                    !phase.is_cancelled()
+                        && shared.lifecycle.load(Ordering::Acquire) == RUNNING
+                        && !shared.superseded(id)
+                };
+                match command {
+                    C::RenderRegion { .. } => {
+                        session.render_region_cancellable(page, region, scale, should_continue)
+                    }
+                    C::RenderPatch { .. } => {
+                        session.render_patch_cancellable(page, region, scale, should_continue)
+                    }
+                    _ => session.render_tiled_region_cancellable(
+                        page,
+                        region,
+                        scale,
+                        should_continue,
+                    ),
                 }
-            }
+            }?;
+            // Preserve the synchronous entry points' validation order when
+            // Skia is unavailable, including the tiled feature-disabled error.
             #[cfg(not(feature = "native-skia"))]
-            {
-                let _ = (region, scale, shared, phase);
-                Err(NativeHostError::FeatureDisabled)
+            let frame = match command {
+                C::RenderRegion { .. } => session.render_region(page, region, scale),
+                C::RenderPatch { .. } => session.render_patch(page, region, scale),
+                _ => Err(NativeHostError::FeatureDisabled),
             }
+            .map(Some)?;
+            match frame {
+                Some(frame) => Ok(O::Frame {
+                    document_id: doc.id,
+                    layout_generation: session.layout_generation(),
+                    frame,
+                }),
+                None if phase.is_cancelled() => Ok(O::Cancelled),
+                None => Ok(O::Skipped(NativeRuntimeSkipReason::SupersededRender)),
+            }
+        }
+        C::ClearCaches { target } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.session().clear_caches();
+            Ok(O::CachesCleared { target })
         }
         C::SetRasterCacheLimit { target, max_bytes } => {
             let doc = document(owner)?;
@@ -446,10 +726,12 @@ fn execute(
             }
         }
         C::BeginEdit { target, selection } => {
-            document(owner)?.check(target)?;
-            if matches!(&document(owner)?.owner, DocumentOwner::Editor(_)) {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            if matches!(&doc.owner, DocumentOwner::Editor(_)) {
                 return Err(invalid("editor already active"));
             }
+            doc.finish_layout();
             let doc = owner.take().expect("validated document");
             let DocumentOwner::Viewer(session) = doc.owner else {
                 unreachable!("validated viewer");
@@ -547,19 +829,54 @@ fn execute(
             doc.check(target)?;
             doc.editor()?.redo(target.revision).map(O::Edited)
         }
+        C::ExportPdfBackground { .. } | C::PrepareSaveBackground { .. } => {
+            Err(invalid("missing background export state"))
+        }
+        C::ExportRecoverySnapshot { target, format } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            if matches!(&doc.owner, DocumentOwner::Editor(editor) if editor.composition_id().is_some())
+            {
+                return Err(invalid(
+                    "finish composition before creating a recovery snapshot",
+                ));
+            }
+            doc.finish_layout();
+            if phase.is_cancelled() || shared.lifecycle.load(Ordering::Acquire) != RUNNING {
+                return Ok(O::Cancelled);
+            }
+            // Use the stored document state. Even a prepare followed by cancel
+            // would replace a pending user-save checkpoint.
+            let core = doc.session().document();
+            let serialized = match format {
+                NativeSaveFormat::Hwp => core.export_hwp_with_adapter_snapshot_with_report(),
+                NativeSaveFormat::Hwpx => core.export_hwpx_native_with_report(),
+            }?;
+            if serialized.bytes().len() > MAX_DOCUMENT_BYTES {
+                return Err(NativeHostError::LimitExceeded(
+                    "runtime recovery snapshot exceeds its reserved byte limit".into(),
+                ));
+            }
+            let (bytes, content_loss) = serialized.into_parts();
+            Ok(O::RecoverySnapshot {
+                target,
+                format,
+                bytes: bytes.into_boxed_slice(),
+                content_loss,
+            })
+        }
         C::PrepareSave { target, format } => {
             let doc = document(owner)?;
             doc.check(target)?;
+            doc.finish_layout();
             let prepared = match &mut doc.owner {
-                DocumentOwner::Viewer(session) => session.prepare_save(format),
-                DocumentOwner::Editor(editor) => editor.prepare_save(format),
+                DocumentOwner::Viewer(session) => {
+                    session.prepare_save_bounded(format, MAX_DOCUMENT_BYTES)
+                }
+                DocumentOwner::Editor(editor) => {
+                    editor.prepare_save_bounded(format, MAX_DOCUMENT_BYTES)
+                }
             }?;
-            if prepared.bytes().len() > MAX_DOCUMENT_BYTES {
-                let _ = doc.cancel_save(prepared.token());
-                return Err(NativeHostError::LimitExceeded(
-                    "runtime save exceeds its reserved byte limit".into(),
-                ));
-            }
             Ok(O::PreparedSave {
                 document_id: doc.id,
                 prepared: NativeRuntimePreparedSave::from_prepared(prepared),
@@ -621,7 +938,20 @@ fn accessibility_retained_bytes(snapshot: &NativeAccessibilitySnapshot) -> usize
             .saturating_add(node.key.capacity())
             .saturating_add(node.text.capacity())
             .saturating_add(position_bytes(&node.start))
-            .saturating_add(position_bytes(&node.end));
+            .saturating_add(position_bytes(&node.end))
+            .saturating_add(
+                node.page_bounds
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<
+                        crate::document_core::native_interaction::NativeInteractionBounds,
+                    >()),
+            )
+            .saturating_add(node.page_fragment.as_ref().map_or(0, |fragment| {
+                fragment
+                    .inline_offsets
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>())
+            }));
     }
     if let Some(selection) = &snapshot.selection {
         bytes = bytes
@@ -654,29 +984,94 @@ fn discard_prepared(
     }
 }
 
+// The owner is also the idle scheduler. Check the FIFO before every batch;
+// never reserve a request or publish a completion for background progress.
+fn next_request(
+    requests: &Receiver<WorkerEvent>,
+    owner: &mut Option<OwnedDocument>,
+    shared: &Shared,
+    mut yield_to_viewport: bool,
+) -> Option<WorkerEvent> {
+    while shared.lifecycle.load(Ordering::Acquire) == RUNNING {
+        let Some(doc) = owner.as_mut().filter(|doc| doc.session().layout_pending()) else {
+            return requests.recv().ok();
+        };
+        // Let the host hand off its first visible request after opening or
+        // querying dimensions. This wait ends immediately on input or close.
+        if yield_to_viewport {
+            yield_to_viewport = false;
+            match requests.recv_timeout(Duration::from_millis(2)) {
+                Ok(request) => return Some(request),
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => (),
+            }
+        } else {
+            match requests.try_recv() {
+                Ok(request) => return Some(request),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => (),
+            }
+        }
+        let DocumentOwner::Viewer(session) = &mut doc.owner else {
+            return requests.recv().ok();
+        };
+        session.step_layout();
+        shared.set_current(Some(doc.stamp()));
+    }
+    None
+}
+
 // Return false only for an impossible full completion queue. Disconnect/close
 // is normal; neither path blocks or leaks an undisclosed save checkpoint.
-pub(super) fn worker_loop(
-    requests: Receiver<Request>,
-    results: SyncSender<NativeRuntimeCompletion>,
-    shared: &Shared,
+pub(super) fn worker_loop<'scope, 'env: 'scope>(
+    requests: Receiver<WorkerEvent>,
+    results: SyncSender<NativeRuntimeTimedCompletion>,
+    shared: &'env Shared,
+    scope: &'scope thread::Scope<'scope, 'env>,
 ) -> bool {
+    let mut pending = None;
     let mut owner = None; // All !Send document/renderer state is born here.
-    while let Ok(request) = requests.recv() {
+    let mut yield_to_viewport = false;
+    while let Some(event) = next_request(&requests, &mut owner, shared, yield_to_viewport) {
         if shared.lifecycle.load(Ordering::Acquire) != RUNNING {
             break;
         }
+        let (request, finished) = match event {
+            WorkerEvent::Command(request) => (request, None),
+            WorkerEvent::Finished(output) => {
+                let Some(request) = pending.take() else {
+                    return false;
+                };
+                (request, Some(output))
+            }
+        };
         let render = request.command.is_render();
-        let exports_snapshot = matches!(
+        yield_to_viewport = matches!(
+            &request.command,
+            NativeRuntimeCommand::OpenViewport { .. }
+                | NativeRuntimeCommand::PageSize { .. }
+                | NativeRuntimeCommand::PageSizes { .. }
+        );
+        let grows_output_reservation = matches!(
             &request.command,
             NativeRuntimeCommand::ExportRenderSnapshot { .. }
+                | NativeRuntimeCommand::ParagraphStyles { .. }
+                | NativeRuntimeCommand::TableCellAppearance { .. }
         );
-        let mut result = if request
-            .phase
-            .compare_exchange(QUEUED, CLAIMED, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let mut open_timings = None;
+        let mut result = if let Some(output) = finished {
+            background::publish(&mut owner, &request, output).map_err(NativeRuntimeFailure::from)
+        } else if !request.phase.try_claim() {
             Ok(NativeRuntimeOutput::Cancelled)
+        } else if let Some(progress) = &request.progress {
+            let started = background::start(scope, shared, &mut owner, &request, progress.clone());
+            if let Err(error) = started {
+                Err(error.into())
+            } else {
+                shared.set_current(owner.as_ref().map(OwnedDocument::stamp));
+                pending = Some(request);
+                continue;
+            }
         } else if render && shared.superseded(request.id) {
             Ok(NativeRuntimeOutput::Skipped(
                 NativeRuntimeSkipReason::SupersededRender,
@@ -688,6 +1083,8 @@ pub(super) fn worker_loop(
                 request.command,
                 shared,
                 &request.phase,
+                &request.reservation,
+                &mut open_timings,
             )
             .map_err(NativeRuntimeFailure::from)
         };
@@ -699,7 +1096,17 @@ pub(super) fn worker_loop(
                 .capacity()
                 .saturating_add(context.context.selected_text.capacity()),
             Ok(NativeRuntimeOutput::Frame { frame, .. }) => frame.pixels.bytes.capacity(),
-            Ok(NativeRuntimeOutput::ExportedPdf { bytes, .. }) => bytes.len(),
+            Ok(NativeRuntimeOutput::PageSizes { sizes, .. }) => {
+                std::mem::size_of_val(sizes.as_ref())
+            }
+            Ok(NativeRuntimeOutput::PictureOriginal { original, .. }) => original.bytes.len(),
+            Ok(
+                NativeRuntimeOutput::ExportedPdf { bytes, .. }
+                | NativeRuntimeOutput::RecoverySnapshot { bytes, .. },
+            ) => bytes.len(),
+            Ok(NativeRuntimeOutput::EditableObject { object, .. }) => {
+                object.as_ref().map_or(0, |o| o.retained_bytes())
+            }
             Ok(NativeRuntimeOutput::PreparedSave { prepared, .. }) => prepared.bytes.len(),
             Ok(NativeRuntimeOutput::SelectionRects { rects, .. }) => rects
                 .capacity()
@@ -708,13 +1115,39 @@ pub(super) fn worker_loop(
             Ok(NativeRuntimeOutput::Accessibility { snapshot, .. }) => {
                 accessibility_retained_bytes(snapshot)
             }
+            Ok(NativeRuntimeOutput::TableCellAppearance { appearance, .. }) => {
+                appearance.retained_bytes()
+            }
+            Ok(NativeRuntimeOutput::TableCellSelection { selection, .. }) => {
+                selection.as_ref().map_or(0, |s| {
+                    s.bounds
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<
+                            crate::document_core::native_interaction::NativeInteractionBounds,
+                        >())
+                        .saturating_add(
+                            s.cell_indices
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<u32>()),
+                        )
+                        .saturating_add(
+                            (s.anchor.cell_path.capacity() + s.focus.cell_path.capacity())
+                                .saturating_mul(std::mem::size_of::<
+                                    crate::document_core::native_interaction::NativeCellPathEntry,
+                                >()),
+                        )
+                })
+            }
             Ok(NativeRuntimeOutput::SearchText { result, .. }) => result.retained_bytes(),
+            Ok(NativeRuntimeOutput::ParagraphStyles {
+                paragraph_styles, ..
+            }) => paragraph_styles.retained_bytes(),
             Ok(NativeRuntimeOutput::RenderSnapshot { snapshot, .. }) => {
                 snapshot.usage().estimated_bytes
             }
             _ => 0,
         };
-        let covered = if exports_snapshot {
+        let covered = if grows_output_reservation {
             request.reservation.grow_to(retained)
         } else {
             request.reservation.covers(retained)
@@ -733,26 +1166,29 @@ pub(super) fn worker_loop(
                 NativeRuntimeSkipReason::SupersededRender,
             ));
         }
-        // A running tiled cancellation either wins before this transition and
-        // receives Cancelled, or observes COMPLETED and reports TooLate.
-        if request.phase.swap(COMPLETED, Ordering::AcqRel) == CANCELLED {
+        // Opens exclude cancellation at publication. Renders and recovery
+        // exports can still discard their output at this final transition.
+        if request.phase.complete() {
             result = Ok(NativeRuntimeOutput::Cancelled);
         }
         if shared.lifecycle.load(Ordering::Acquire) != RUNNING {
             discard_prepared(&mut owner, &result);
             break;
         }
+        if !matches!(&result, Ok(NativeRuntimeOutput::Info(_))) {
+            open_timings = None;
+        }
         let completion = NativeRuntimeCompletion {
             request_id: request.id,
             result,
         };
-        match results.try_send(completion) {
+        match results.try_send((completion, open_timings)) {
             Ok(()) => (),
-            Err(TrySendError::Disconnected(completion)) => {
+            Err(TrySendError::Disconnected((completion, _))) => {
                 discard_prepared(&mut owner, &completion.result);
                 break;
             }
-            Err(TrySendError::Full(completion)) => {
+            Err(TrySendError::Full((completion, _))) => {
                 discard_prepared(&mut owner, &completion.result);
                 return false;
             }

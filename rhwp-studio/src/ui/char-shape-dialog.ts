@@ -35,7 +35,7 @@ import { enableDialogDrag } from './dialog-drag';
 import { populateFillSelection, updateFillControls } from './fill-selection';
 
 import { t as i18nText } from '../i18n/index.ts';
-const LANG_NAMES = [i18nText('dialog.charShape.label'), i18nText('dialog.charShape.label.x885288'), i18nText('dialog.charShape.label.x8a6f8c'), i18nText('dialog.charShape.label.xd19d19'), i18nText('dialog.charShape.label.xfeeb82'), i18nText('dialog.charShape.label.x6a36a4'), i18nText('dialog.charShape.label.x35b98e'), i18nText('dialog.charShape.label.x2f0255')];
+const languageNames = () => [i18nText('dialog.charShape.label'), i18nText('dialog.charShape.label.x885288'), i18nText('dialog.charShape.label.x8a6f8c'), i18nText('dialog.charShape.label.xd19d19'), i18nText('dialog.charShape.label.xfeeb82'), i18nText('dialog.charShape.label.x6a36a4'), i18nText('dialog.charShape.label.x35b98e'), i18nText('dialog.charShape.label.x2f0255')];
 
 /** 웹폰트 + 로컬 글꼴을 합친 목록 (정렬됨) */
 function buildFontList(): string[] {
@@ -43,16 +43,23 @@ function buildFontList(): string[] {
   return fonts;
 }
 
+/** 원본 선 모양이 목록에 없으면 선택값이 비므로 사용자가 새 모양을 고를 때까지 보존한다. */
+function changedLineShape(select: HTMLSelectElement, original = 0): number | undefined {
+  if (select.value === '') return undefined;
+  const shape = Number(select.value);
+  return Number.isInteger(shape) && shape !== original ? shape : undefined;
+}
+
 /** 속성 아이콘 정의: HWP 원본의 가 문자 변형 */
 const ATTR_ICONS: { id: string; title: string }[] = [
-  { id: 'bold',          title: i18nText('dialog.charShape.buildFontList.tooltip') },
-  { id: 'italic',        title: i18nText('dialog.charShape.buildFontList.tooltip.x6b5191') },
-  { id: 'underline',     title: i18nText('dialog.charShape.buildFontList.tooltip.xf93e72') },
-  { id: 'strikethrough', title: i18nText('dialog.charShape.buildFontList.tooltip.x7a227b') },
-  { id: 'outline',       title: i18nText('dialog.charShape.buildFontList.tooltip.x5d725b') },
-  { id: 'shadow',        title: i18nText('dialog.charShape.buildFontList.tooltip.x020ab1') },
-  { id: 'superscript',   title: i18nText('dialog.charShape.buildFontList.tooltip.x29b381') },
-  { id: 'subscript',     title: i18nText('dialog.charShape.buildFontList.tooltip.x6f4624') },
+  { id: 'bold',          get title() { return i18nText('dialog.charShape.buildFontList.tooltip'); } },
+  { id: 'italic',        get title() { return i18nText('dialog.charShape.buildFontList.tooltip.x6b5191'); } },
+  { id: 'underline',     get title() { return i18nText('dialog.charShape.buildFontList.tooltip.xf93e72'); } },
+  { id: 'strikethrough', get title() { return i18nText('dialog.charShape.buildFontList.tooltip.x7a227b'); } },
+  { id: 'outline',       get title() { return i18nText('dialog.charShape.buildFontList.tooltip.x5d725b'); } },
+  { id: 'shadow',        get title() { return i18nText('dialog.charShape.buildFontList.tooltip.x020ab1'); } },
+  { id: 'superscript',   get title() { return i18nText('dialog.charShape.buildFontList.tooltip.x29b381'); } },
+  { id: 'subscript',     get title() { return i18nText('dialog.charShape.buildFontList.tooltip.x6f4624'); } },
 ];
 
 function createAttrIconContent(id: string): HTMLSpanElement {
@@ -147,6 +154,7 @@ export class CharShapeDialog {
   private patShapeSelect!: HTMLSelectElement;
 
   private currentLang = 0;
+  private changedFonts: (string | null)[] = Array(7).fill(null);
   private props: CharProperties | null = null;
   private initialProps: CharProperties | null = null;
 
@@ -164,6 +172,7 @@ export class CharShapeDialog {
     this.build();
     this.props = JSON.parse(JSON.stringify(charProps));
     this.initialProps = JSON.parse(JSON.stringify(charProps));
+    this.changedFonts = Array(7).fill(null);
     this.currentLang = 0;
     this.langSelect.value = '0';
     this.populateFromProps();
@@ -303,7 +312,7 @@ export class CharShapeDialog {
     this.langSelect = document.createElement('select');
     this.langSelect.className = 'dialog-select';
     this.langSelect.style.width = '72px';
-    LANG_NAMES.forEach((name, i) => {
+    languageNames().forEach((name, i) => {
       const opt = document.createElement('option');
       opt.value = String(i);
       opt.textContent = name;
@@ -322,10 +331,22 @@ export class CharShapeDialog {
     this.fontSelect = document.createElement('select');
     this.fontSelect.className = 'dialog-select';
     this.fontSelect.style.width = '140px';
+    this.fontSelect.addEventListener('change', () => {
+      if (!this.props || !this.fontSelect.value) return;
+      const name = this.fontSelect.value;
+      const families = Array.from({ length: 7 }, (_, slot) => this.props?.fontFamilies?.[slot] ?? this.props?.fontFamily ?? '');
+      for (let slot = 0; slot < 7; slot++) {
+        if (this.currentLang === 0 || slot === this.currentLang - 1) {
+          this.changedFonts[slot] = name;
+          families[slot] = name;
+        }
+      }
+      this.props.fontFamilies = families;
+    });
 
     // 웹폰트 optgroup
     const webGroup = document.createElement('optgroup');
-    webGroup.label = '웹 글꼴';
+    webGroup.label = i18nText('ui.char.shape.dialog.x84020a33c');
     buildFontList().forEach(f => {
       const opt = document.createElement('option');
       opt.value = f;
@@ -338,7 +359,7 @@ export class CharShapeDialog {
     const localFonts = getLocalFonts().sort(compareFontNames);
     if (localFonts.length > 0) {
       const localGroup = document.createElement('optgroup');
-      localGroup.label = '로컬 글꼴';
+      localGroup.label = i18nText('ui.char.shape.dialog.x9275828c4');
       localFonts.forEach(f => {
         const opt = document.createElement('option');
         opt.value = f;
@@ -499,11 +520,20 @@ export class CharShapeDialog {
     this.ulPosSelect = document.createElement('select');
     this.ulPosSelect.className = 'dialog-select';
     this.ulPosSelect.style.width = '68px';
-    for (const [val, lbl] of [['None', i18nText('dialog.charShape.buildExtendedPanel.label')], ['Bottom', i18nText('dialog.charShape.buildExtendedPanel.label.x313c9d')], ['Top', i18nText('dialog.charShape.buildExtendedPanel.label.x2c954b')]] as const) {
+    for (const [val, lbl] of [
+      ['None', i18nText('dialog.charShape.buildExtendedPanel.label')],
+      ['Bottom', i18nText('dialog.charShape.buildExtendedPanel.label.x313c9d')],
+      ['Center', i18nText('dialog.charShape.underline.center')],
+      ['Top', i18nText('dialog.charShape.buildExtendedPanel.label.x2c954b')],
+    ] as const) {
       const o = document.createElement('option');
       o.value = val; o.textContent = lbl;
       this.ulPosSelect.appendChild(o);
     }
+    this.ulPosSelect.addEventListener('change', () => {
+      this.setAttrBtn('underline', this.ulPosSelect.value !== 'None');
+      this.updatePreview();
+    });
     ulRow.appendChild(this.ulPosSelect);
 
     const ulmLabel = this.label(i18nText('dialog.charShape.label.label.x86c14d'));
@@ -512,13 +542,16 @@ export class CharShapeDialog {
     this.ulShapeSelect = document.createElement('select');
     this.ulShapeSelect.className = 'dialog-select';
     this.ulShapeSelect.style.width = '90px';
-    for (const [val, lbl] of [
+    const lineShapes = [
       ['0', i18nText('dialog.charShape.buildExtendedPanel.label.xa89456')], ['1', i18nText('dialog.charShape.buildExtendedPanel.label.x337a08')], ['2', i18nText('dialog.charShape.buildExtendedPanel.label.x7f4591')],
       ['3', i18nText('dialog.charShape.buildExtendedPanel.label.xbefc68')], ['4', i18nText('dialog.charShape.buildExtendedPanel.label.xe5d6b9')],
       ['5', i18nText('dialog.charShape.buildExtendedPanel.label.xb37b87')], ['6', i18nText('dialog.charShape.buildExtendedPanel.label.x30f323')],
       ['7', i18nText('dialog.charShape.buildExtendedPanel.label.x4c9f9c')], ['8', i18nText('dialog.charShape.buildExtendedPanel.label.xf7c2a0')],
       ['9', i18nText('dialog.charShape.buildExtendedPanel.label.xe98b08')], ['10', i18nText('dialog.charShape.buildExtendedPanel.label.x5ef4ed')],
-    ] as const) {
+      ['11', i18nText('option.diagonalLineTypeOptions.12')],
+      ['12', i18nText('option.diagonalLineTypeOptions.13')],
+    ] as const;
+    for (const [val, lbl] of lineShapes) {
       const o = document.createElement('option');
       o.value = val; o.textContent = lbl;
       this.ulShapeSelect.appendChild(o);
@@ -542,13 +575,7 @@ export class CharShapeDialog {
     this.strikeShapeSelect = document.createElement('select');
     this.strikeShapeSelect.className = 'dialog-select';
     this.strikeShapeSelect.style.width = '90px';
-    for (const [val, lbl] of [
-      ['0', i18nText('dialog.charShape.buildExtendedPanel.label.xa89456')], ['1', i18nText('dialog.charShape.buildExtendedPanel.label.x337a08')], ['2', i18nText('dialog.charShape.buildExtendedPanel.label.x7f4591')],
-      ['3', i18nText('dialog.charShape.buildExtendedPanel.label.xbefc68')], ['4', i18nText('dialog.charShape.buildExtendedPanel.label.xe5d6b9')],
-      ['5', i18nText('dialog.charShape.buildExtendedPanel.label.xb37b87')], ['6', i18nText('dialog.charShape.buildExtendedPanel.label.x30f323')],
-      ['7', i18nText('dialog.charShape.buildExtendedPanel.label.x4c9f9c')], ['8', i18nText('dialog.charShape.buildExtendedPanel.label.xf7c2a0')],
-      ['9', i18nText('dialog.charShape.buildExtendedPanel.label.xe98b08')], ['10', i18nText('dialog.charShape.buildExtendedPanel.label.x5ef4ed')],
-    ] as const) {
+    for (const [val, lbl] of lineShapes) {
       const o = document.createElement('option');
       o.value = val; o.textContent = lbl;
       this.strikeShapeSelect.appendChild(o);
@@ -572,7 +599,7 @@ export class CharShapeDialog {
     this.outlineTypeSelect = document.createElement('select');
     this.outlineTypeSelect.className = 'dialog-select';
     this.outlineTypeSelect.style.width = '80px';
-    ['없음', '실선', '점선', '굵은 선', '파선', '일점쇄선', '이점쇄선'].forEach((lbl, i) => {
+    [i18nText('ui.char.shape.dialog.xd58fa73ad'), i18nText('ui.char.shape.dialog.x38b4975ef'), i18nText('ui.char.shape.dialog.x563243ca4'), i18nText('ui.char.shape.dialog.x4dd4d1bd1'), i18nText('ui.char.shape.dialog.x6ceb9caf3'), i18nText('ui.char.shape.dialog.xbd8d958d1'), i18nText('ui.char.shape.dialog.xbd46a5799')].forEach((lbl, i) => {
       const o = document.createElement('option');
       o.value = String(i); o.textContent = lbl;
       this.outlineTypeSelect.appendChild(o);
@@ -932,10 +959,13 @@ export class CharShapeDialog {
     if (this.fontSelect?.value) styles.push(`font-family:'${this.fontSelect.value}'`);
     if (this.attrBtns['bold']?.classList.contains('active')) styles.push('font-weight:bold');
     if (this.attrBtns['italic']?.classList.contains('active')) styles.push('font-style:italic');
-    const decs: string[] = [];
-    if (this.attrBtns['underline']?.classList.contains('active')) decs.push('underline');
-    if (this.attrBtns['strikethrough']?.classList.contains('active')) decs.push('line-through');
-    if (decs.length) styles.push(`text-decoration:${decs.join(' ')}`);
+    const decs = new Set<string>();
+    if (this.attrBtns['underline']?.classList.contains('active')) {
+      const position = this.ulPosSelect.value;
+      decs.add(position === 'Center' ? 'line-through' : position === 'Top' ? 'overline' : 'underline');
+    }
+    if (this.attrBtns['strikethrough']?.classList.contains('active')) decs.add('line-through');
+    if (decs.size) styles.push(`text-decoration:${[...decs].join(' ')}`);
     if (this.textColorInput?.value) styles.push(`color:${this.textColorInput.value}`);
     this.previewEl.style.cssText = styles.join(';');
   }
@@ -990,20 +1020,20 @@ export class CharShapeDialog {
 
     // 확장 탭 — 밑줄
     const ulPos = this.ulPosSelect.value;
-    if (ulPos !== (p.underlineType || 'None')) mods.underlineType = ulPos;
+    if (ulPos && ulPos !== (p.underlineType || 'None')) mods.underlineType = ulPos;
     if (this.ulColorInput.value !== (p.underlineColor || '#000000')) mods.underlineColor = this.ulColorInput.value;
 
     // 확장 탭 — 밑줄 모양
-    const ulShape = parseInt(this.ulShapeSelect.value);
-    if (ulShape !== (p.underlineShape ?? 0)) mods.underlineShape = ulShape;
+    const ulShape = changedLineShape(this.ulShapeSelect, p.underlineShape);
+    if (ulShape !== undefined) mods.underlineShape = ulShape;
     // 밑줄 위치/모양/색이 변경되면 underline 자동 활성화
     if ((mods.underlineType !== undefined || mods.underlineShape !== undefined || mods.underlineColor !== undefined) && !p.underline) {
       mods.underline = true;
     }
 
     // 확장 탭 — 취소선
-    const strikeShape = parseInt(this.strikeShapeSelect.value);
-    if (strikeShape !== (p.strikeShape ?? 0)) mods.strikeShape = strikeShape;
+    const strikeShape = changedLineShape(this.strikeShapeSelect, p.strikeShape);
+    if (strikeShape !== undefined) mods.strikeShape = strikeShape;
     if (this.strikeColorInput.value !== (p.strikeColor || '#000000')) mods.strikeColor = this.strikeColorInput.value;
     // 취소선 모양/색이 변경되면 strikethrough 자동 활성화
     if ((mods.strikeShape !== undefined || mods.strikeColor !== undefined) && !p.strikethrough) {
@@ -1033,10 +1063,9 @@ export class CharShapeDialog {
     }
 
     // 글꼴 변경
-    const arrIdx = this.currentLang === 0 ? 0 : this.currentLang - 1;
-    const origFont = (p.fontFamilies || [])[arrIdx] || '';
-    if (this.fontSelect.value && this.fontSelect.value !== origFont) {
-      mods.fontName = this.fontSelect.value;
+    if (this.changedFonts.some(name => name !== null)) {
+      const fontSlotIds = this.wasm.resolveFontSlotIds(this.changedFonts);
+      if (fontSlotIds) mods.fontSlotIds = fontSlotIds;
     }
 
     // 테두리/배경 탭

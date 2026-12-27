@@ -55,6 +55,14 @@ pub(super) fn extend(tools: &mut Vec<serde_json::Value>) {
                 "emptyPageCount", "hasSignal", "pages",
             ],
         ),
+        tool(
+            "hwp_bench",
+            "문서 한 건을 워밍업 후 3회 처리해 단계별 시간 중앙값(ms)을 측정한다. 편집은 메모리에서만 수행한다. samples[].timings에서 값이 null인 단계는 unavailable에 사유를 표시한다. 같은 환경의 전후 비교에 사용한다.",
+            path_schema(serde_json::json!({})),
+            "bench",
+            serde_json::json!(["bench", "--json", "{path}"]),
+            super::super::BENCH_FIELDS,
+        ),
         tool_with_optional_args(
             "hwp_set_chart_data",
             "문서 순번 차트의 숫자 데이터를 JSON 으로 바꾼다. 코어 set_chart_data_by_index_native 배선. chart 는 문서 순서 1부터. data.structure=true 면 행렬이 목표 상태다 — 행 추가·삭제(꼬리 기준), 계열 추가·삭제(이름·값 대응이 서면 정체 보존: insertSeries 가 새 계열을 지정 자리에 기본 스타일로 끼우고 removeSeries 가 요소째 들어내 잔여 계열이 자기 스타일을 지킨다. 대응이 모호하면 꼬리 기준 폴백), 계열명·라벨 변경까지 쓴다(주식형 캔들 양끝 계열 고정·마지막 1점/1계열 삭제 거부). 없으면 값만 바꾸고 치수·이름·라벨 불일치는 invalid 로 거부. dryRun 도 코어 검증을 거쳐 거부 사유와 changed[].op 를 돌려준다.",
@@ -148,27 +156,45 @@ pub(super) fn extend(tools: &mut Vec<serde_json::Value>) {
         ),
         tool_with_optional_args(
             "hwp_set_picture",
-            "본문 그림 속성을 JSON 으로 바꾼다. section/para/ctrl 은 0 기준이며 hwp_insert_picture 결과의 section/paragraph/ctrl 을 그대로 쓸 수 있다. 코어 set_picture_properties_native 배선. 받는 키: width·height(HWPUNIT), treatAsChar, textWrap(Square|Tight|Through|TopAndBottom|BehindText|InFrontOfText), vertRelTo(Paper|Page|Para), horzRelTo(Paper|Page|Column|Para), vertAlign(Top|Center|Bottom), horzAlign(Left|Center|Right), vertOffset·horzOffset, restrictInPage, allowOverlap, sizeProtect, brightness, contrast, transparency, effect(RealPic|GrayScale|BlackWhite|Pattern8x8), rotationAngle, horzFlip, vertFlip, cropLeft·cropTop·cropRight·cropBottom, paddingLeft·paddingTop·paddingRight·paddingBottom, outerMarginLeft·outerMarginTop·outerMarginRight·outerMarginBottom, borderColor, borderWidth, description, hasCaption, captionDirection(Left|Right|Top|Bottom)·captionVertAlign(Top|Center|Bottom)·captionWidth·captionSpacing·captionIncludeMargin(hasCaption:true 와 함께). 모르는 키나 허용하지 않는 값이 하나라도 있으면 문서를 쓰지 않고 인자 오류로 끝난다. 중복 키는 거부하며 Unicode escape로 쓴 키·값도 JSON 의미대로 적용한다.",
+            "본문 또는 표 칸 그림 속성을 JSON으로 바꾼다. 본문은 section/paragraph/ctrl, 칸은 table/row/col과 선택적인 cellPara 및 ctrl을 쓴다. 칸의 ctrl은 삽입 결과 cellCtrl이다. 모든 번호는 0부터 시작한다. 받는 키: width·height(HWPUNIT), treatAsChar, textWrap(Square|Tight|Through|TopAndBottom|BehindText|InFrontOfText), vertRelTo(Paper|Page|Para), horzRelTo(Paper|Page|Column|Para), vertAlign(Top|Center|Bottom), horzAlign(Left|Center|Right), vertOffset·horzOffset, restrictInPage, allowOverlap, sizeProtect, brightness, contrast, transparency, effect(RealPic|GrayScale|BlackWhite|Pattern8x8), rotationAngle, horzFlip, vertFlip, cropLeft·cropTop·cropRight·cropBottom, paddingLeft·paddingTop·paddingRight·paddingBottom, outerMarginLeft·outerMarginTop·outerMarginRight·outerMarginBottom, borderColor, borderWidth, description, hasCaption, captionDirection(Left|Right|Top|Bottom)·captionVertAlign(Top|Center|Bottom)·captionWidth·captionSpacing·captionIncludeMargin(hasCaption:true 와 함께). 모르는 키나 허용하지 않는 값이 하나라도 있으면 문서를 쓰지 않고 인자 오류로 끝난다. 중복 키는 거부하며 Unicode escape로 쓴 키·값도 JSON 의미대로 적용한다.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "section": { "type": "integer", "minimum": 0 },
                     "paragraph": { "type": "integer", "minimum": 0 },
+                    "table": { "type": "integer", "minimum": 0 },
+                    "row": { "type": "integer", "minimum": 0 },
+                    "col": { "type": "integer", "minimum": 0 },
+                    "cellPara": { "type": "integer", "minimum": 0 },
                     "ctrl": { "type": "integer", "minimum": 0 },
                     "props": { "type": "string", "description": "그림 속성 JSON 객체 (예: {\"textWrap\":\"TopAndBottom\",\"horzAlign\":\"Center\"}). 받는 키와 값은 도구 설명 참조" },
                     "output": { "type": "string" },
                     "dryRun": { "type": "boolean" }
                 },
-                "required": ["path", "section", "paragraph", "ctrl", "props"],
+                "required": ["path", "ctrl", "props"],
+                "oneOf": [
+                    { "required": ["section", "paragraph"], "not": { "anyOf": [
+                        {"required": ["table"]}, {"required": ["row"]}, {"required": ["col"]}, {"required": ["cellPara"]}
+                    ] } },
+                    { "required": ["table", "row", "col"], "not": { "anyOf": [
+                        {"required": ["section"]}, {"required": ["paragraph"]}
+                    ] } }
+                ],
             }),
             "edit",
-            serde_json::json!(["edit", "set-picture", "{path}", "--section", "{section}", "--para", "{paragraph}", "--ctrl", "{ctrl}", "--props", "{props}", "--json"]),
+            serde_json::json!(["edit", "set-picture", "{path}", "--ctrl", "{ctrl}", "--props", "{props}", "--json"]),
             serde_json::json!([
+                { "when": "section", "args": ["--section", "{section}"] },
+                { "when": "paragraph", "args": ["--para", "{paragraph}"] },
+                { "when": "table", "args": ["--table", "{table}"] },
+                { "when": "row", "args": ["--row", "{row}"] },
+                { "when": "col", "args": ["--col", "{col}"] },
+                { "when": "cellPara", "args": ["--cell-para", "{cellPara}"] },
                 { "when": "output", "args": ["-o", "{output}"] },
                 { "when": "dryRun", "args": ["--dry-run"] }
             ]),
-            &["schemaVersion", "source", "section", "paragraph", "ctrl", "dryRun", "changedPages", "output", "outputFormat", "verify"],
+            &["schemaVersion", "source", "section", "paragraph", "ctrl", "table", "row", "col", "cellPara", "cellCtrl", "dryRun", "changedPages", "output", "outputFormat", "verify"],
         ),
         tool_with_optional_args(
             "hwp_move_picture",

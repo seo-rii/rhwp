@@ -193,7 +193,24 @@ impl TypesetEngine {
 
         let is_native_hwp5_figure_table_overlay_guide_empty = profile
             .hwp5_stored_pagination_layout()
-            && native_hwp5_figure_table_overlay_guide_empty(para_idx, para, paragraphs);
+            && native_hwp5_figure_table_overlay_guide_empty(para_idx, para, paragraphs)
+            // 표가 쪽을 넘겨 이어졌으면 호스트 줄은 앞 쪽 좌표, 이 빈 줄은 이 쪽 좌표다.
+            // 서로 다른 쪽의 저장 위치로 「표 띠 안」을 판정하지 않는다(HACCP 연구보고서
+            // 42쪽 pi=654~659: 이어진 조각 끝 622.9px = pi=654 저장 46720HU, 한/글은
+            // 빈 줄 여섯을 모두 두고 pi=660 을 저장 58240HU 에 놓는다).
+            && !st.current_items.iter().any(|item| {
+                matches!(
+                    item,
+                    PageItem::PartialTable {
+                        para_index,
+                        is_continuation: true,
+                        ..
+                    } if *para_index < para_idx
+                        && paragraphs[*para_index + 1..para_idx]
+                            .iter()
+                            .all(|p| p.controls.is_empty() && !para_has_visible_text(p))
+                )
+            });
         if is_native_hwp5_figure_table_overlay_guide_empty {
             // `그림 67` 같은 2×1 그림 표는 선언한 표 높이로 이미 flow를 예약한다.
             // 표 paint span 내부의 빈 HWP line은 다시 높이를 소비하면 안 되지만,
@@ -341,10 +358,23 @@ impl TypesetEngine {
         {
             st.force_new_page_with_storage(storage)?;
             // [#8471] 앞 문단의 넘긴 표가 이 쪽을 차지했으면 쪽 나누기는 그다음 쪽에서 시작한다.
-            if (force_page_break || para_style_break)
-                && st.page_start_owns_deferred_table_before(para_idx)
-            {
-                st.force_new_page_with_storage(storage)?;
+            if force_page_break || para_style_break {
+                // 쪽 기준 장식 표의 잔여 행도 앞 문단에 소속된다. 명시적 쪽
+                // 나눔은 그 조각을 담은 쪽을 먼저 확정한 뒤 적용한다.
+                let owns_page_overlay = st.current_column_overlay_continuations.iter().any(|cont| {
+                    cont.para_index < para_idx
+                        && matches!(
+                            paragraphs.get(cont.para_index)
+                                .and_then(|p| p.controls.get(cont.control_index)),
+                            Some(Control::Table(table)) if table.common.vert_rel_to == crate::model::shape::VertRelTo::Page
+                        )
+                });
+                if owns_page_overlay {
+                    st.flush_column_always_with_storage(storage)?;
+                    st.push_new_page_with_storage(storage)?;
+                } else if st.page_start_owns_deferred_table_before(para_idx) {
+                    st.force_new_page_with_storage(storage)?;
+                }
             }
             // [Task #702] 쪽나누기 + 새 ColumnDef = 새 페이지에서 col 정의 적용.
             // 단 수·종류가 같아도 단 너비·방향·구분선이 바뀐 정의는 새 쪽부터 그 배치를 쓴다.

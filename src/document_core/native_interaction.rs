@@ -36,12 +36,41 @@ pub struct NativeTextPosition {
     pub cell_path: Vec<NativeCellPathEntry>,
 }
 
+impl NativeTextPosition {
+    pub(crate) fn leaf_paragraph(&self) -> u32 {
+        self.cell_path
+            .last()
+            .map_or(self.paragraph, |entry| entry.paragraph)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_leaf_paragraph(&mut self, paragraph: u32) {
+        if let Some(entry) = self.cell_path.last_mut() {
+            entry.paragraph = paragraph;
+        } else {
+            self.paragraph = paragraph;
+        }
+    }
+}
+
 /// Anchor/focus order is preserved; geometry normalizes their document order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NativeTextSelection {
     pub anchor: NativeTextPosition,
     pub focus: NativeTextPosition,
+}
+
+impl NativeTextSelection {
+    pub(crate) fn ordered(&self) -> (&NativeTextPosition, &NativeTextPosition) {
+        let key =
+            |position: &NativeTextPosition| (position.leaf_paragraph(), position.scalar_offset);
+        if key(&self.anchor) <= key(&self.focus) {
+            (&self.anchor, &self.focus)
+        } else {
+            (&self.focus, &self.anchor)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -51,6 +80,22 @@ pub struct NativeInteractionBounds {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+/// Text runs provide their original geometry directly. Preserve the distinct
+/// wire formats for transformed text, fields, text boxes and other objects.
+pub(super) enum PageHit {
+    Text {
+        section: usize,
+        paragraph: usize,
+        offset: usize,
+        context: Option<crate::renderer::layout::CellContext>,
+        is_textbox: bool,
+        x: f64,
+        y: f64,
+        height: f64,
+    },
+    Legacy(String),
 }
 
 /// Page-local layout coordinates, in the same units as the core page tree.
@@ -140,13 +185,7 @@ impl DocumentCore {
         &self,
         position: &NativeTextPosition,
     ) -> Result<(), NativeInteractionError> {
-        let paragraph = self.native_text_paragraph(position)?;
-        if paragraph.controls.iter().any(Control::is_logical_inline) {
-            return Err(NativeInteractionError::Unsupported(
-                "inline-object affinity is not supported by scalar interaction positions",
-            ));
-        }
-        Ok(())
+        check_scalar_interaction(self.native_text_paragraph(position)?)
     }
 
     pub fn native_caret_rect(
@@ -183,7 +222,15 @@ impl DocumentCore {
                 "hit coordinates must be finite",
             ));
         }
-        let hit: LegacyHit = decode(&self.hit_test_native(page, x, y)?)?;
+        let hit = self.resolve_page_hit(page, x, y)?;
+        if let Some((position, caret)) = hit.text_geometry(page) {
+            self.check_native_interaction_support(&position)?;
+            return Ok(NativeHitTest {
+                position,
+                caret: Some(self.native_decode_caret(caret)?),
+            });
+        }
+        let hit: LegacyHit = decode(&hit.into_json(page))?;
         Ok(NativeHitTest {
             position: self.native_decode_position(hit.position)?,
             caret: hit
@@ -199,78 +246,56 @@ impl DocumentCore {
         &self,
         selection: &NativeTextSelection,
     ) -> Result<Vec<NativeSelectionRect>, NativeInteractionError> {
-        let mut start = &selection.anchor;
-        let mut end = &selection.focus;
+        self.check_native_selection_support(selection)?;
+        let (start, end) = selection.ordered();
+        if start == end {
+            return Ok(Vec::new());
+        }
+        let mut rects = self.selection_rects_for_positions(start, end)?;
+        for rect in &mut rects {
+            self.native_validate_page(rect.page)?;
+            let b = &mut rect.bounds;
+            b.x = geometry_tenth(b.x);
+            b.y = geometry_tenth(b.y);
+            b.width = geometry_tenth(b.width);
+            b.height = geometry_tenth(b.height);
+            validate_bounds(*b)?;
+        }
+        Ok(rects)
+    }
+
+    pub(crate) fn check_native_selection_support(
+        &self,
+        selection: &NativeTextSelection,
+    ) -> Result<(), NativeInteractionError> {
+        let (start, end) = selection.ordered();
         self.check_native_interaction_support(start)?;
+        if start == end {
+            return Ok(());
+        }
         self.check_native_interaction_support(end)?;
         if !same_container(start, end) {
             return Err(NativeInteractionError::Unsupported(
                 "selection across sections or cell containers is not supported",
             ));
         }
-        if position_order(start) > position_order(end) {
-            std::mem::swap(&mut start, &mut end);
-        }
-        // Intermediate paragraphs also need scalar-only geometry. Checking only
-        // the endpoints would silently reinterpret inline slots in the middle.
-        for paragraph in position_order(start).0..=position_order(end).0 {
-            let mut position = start.clone();
-            position.scalar_offset = 0;
-            if let Some(leaf) = position.cell_path.last_mut() {
-                leaf.paragraph = paragraph;
-            } else {
-                position.paragraph = paragraph;
+        if start.leaf_paragraph() != end.leaf_paragraph() {
+            // A logical object in an intermediate paragraph also changes the
+            // meaning of the scalar positions used for the selection geometry.
+            let paragraphs = self.native_text_container(start)?;
+            let first = start.leaf_paragraph() as usize + 1;
+            let last = end.leaf_paragraph() as usize;
+            for paragraph in &paragraphs[first..last] {
+                check_scalar_interaction(paragraph)?;
             }
-            self.check_native_interaction_support(&position)?;
         }
-        if start == end {
-            return Ok(Vec::new());
-        }
-        let json = if start.cell_path.is_empty() {
-            self.get_selection_rects_native(
-                start.section as usize,
-                start.paragraph as usize,
-                start.scalar_offset as usize,
-                end.paragraph as usize,
-                end.scalar_offset as usize,
-                None,
-                None,
-            )?
-        } else {
-            self.get_selection_rects_in_cell_by_path_native(
-                start.section as usize,
-                start.paragraph as usize,
-                &legacy_path_json(&start.cell_path),
-                position_order(start).0 as usize,
-                start.scalar_offset as usize,
-                position_order(end).0 as usize,
-                end.scalar_offset as usize,
-                None,
-            )?
-        };
-        let rects: Vec<LegacySelectionRect> = decode(&json)?;
-        rects
-            .into_iter()
-            .map(|rect| {
-                self.native_validate_page(rect.page_index)?;
-                let bounds = NativeInteractionBounds {
-                    x: rect.x,
-                    y: rect.y,
-                    width: rect.width,
-                    height: rect.height,
-                };
-                validate_bounds(bounds)?;
-                Ok(NativeSelectionRect {
-                    page: rect.page_index,
-                    bounds,
-                })
-            })
-            .collect()
+        Ok(())
     }
 
     /// Move one visual line through the existing navigation implementation.
-    /// Nested cells preserve the complete path. Their existing table-boundary
-    /// behavior is retained: navigation can stay at the boundary rather than exit.
+    /// Nested cells preserve the complete path. At a table's first or last line,
+    /// navigation continues in the enclosing cell or table, and leaving the
+    /// outermost table follows the flat (body) navigation.
     pub fn native_move_vertical(
         &self,
         position: &NativeTextPosition,
@@ -329,6 +354,13 @@ impl DocumentCore {
         self.resolve_native_text_paragraph(position, false)
     }
 
+    pub(crate) fn native_text_container(
+        &self,
+        position: &NativeTextPosition,
+    ) -> Result<&[Paragraph], NativeInteractionError> {
+        self.resolve_native_text_container(position, false)
+    }
+
     /// Selection and geometry can still read protected cells.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn native_editable_text_paragraph<'a>(
@@ -343,25 +375,38 @@ impl DocumentCore {
         position: &NativeTextPosition,
         for_edit: bool,
     ) -> Result<&'a Paragraph, NativeInteractionError> {
+        let paragraph = self
+            .resolve_native_text_container(position, for_edit)?
+            .get(position.leaf_paragraph() as usize)
+            .ok_or_else(invalid_position)?;
+        if position.scalar_offset as usize > paragraph.text.chars().count() {
+            return Err(invalid_position());
+        }
+        Ok(paragraph)
+    }
+
+    fn resolve_native_text_container(
+        &self,
+        position: &NativeTextPosition,
+        for_edit: bool,
+    ) -> Result<&[Paragraph], NativeInteractionError> {
         if position.cell_path.len() > NATIVE_CELL_PATH_MAX_DEPTH {
             return Err(NativeInteractionError::InvalidInput(
                 "cell path exceeds depth limit",
             ));
         }
-        let invalid = || {
-            NativeInteractionError::InvalidPosition("text position is outside the document".into())
-        };
-        let mut paragraph = self
+        let mut paragraphs = &self
             .document
             .sections
             .get(position.section as usize)
-            .and_then(|section| section.paragraphs.get(position.paragraph as usize))
-            .ok_or_else(invalid)?;
+            .ok_or_else(invalid_position)?
+            .paragraphs;
+        let mut paragraph_index = position.paragraph;
         for entry in &position.cell_path {
-            let control = paragraph
-                .controls
-                .get(entry.control as usize)
-                .ok_or_else(invalid)?;
+            let control = paragraphs
+                .get(paragraph_index as usize)
+                .and_then(|paragraph| paragraph.controls.get(entry.control as usize))
+                .ok_or_else(invalid_position)?;
             let Control::Table(table) = control else {
                 return Err(NativeInteractionError::Unsupported(
                     "only table-cell paths are supported",
@@ -375,21 +420,16 @@ impl DocumentCore {
                     "table-caption paths are not supported by native text positions",
                 ));
             }
-            let cell = table.cells.get(cell_index).ok_or_else(invalid)?;
+            let cell = table.cells.get(cell_index).ok_or_else(invalid_position)?;
             if for_edit && (table.common.locked || cell.cell_protect()) {
                 return Err(NativeInteractionError::Unsupported(
                     "protected table cells cannot be edited",
                 ));
             }
-            paragraph = cell
-                .paragraphs
-                .get(entry.paragraph as usize)
-                .ok_or_else(invalid)?;
+            paragraphs = &cell.paragraphs;
+            paragraph_index = entry.paragraph;
         }
-        if position.scalar_offset as usize > paragraph.text.chars().count() {
-            return Err(invalid());
-        }
-        Ok(paragraph)
+        Ok(paragraphs)
     }
 
     fn native_validate_page(&self, page: u32) -> Result<(), NativeInteractionError> {
@@ -490,17 +530,86 @@ impl DocumentCore {
     }
 }
 
-fn position_order(position: &NativeTextPosition) -> (u32, u32) {
-    (
-        position
-            .cell_path
-            .last()
-            .map_or(position.paragraph, |entry| entry.paragraph),
-        position.scalar_offset,
-    )
+impl PageHit {
+    fn text_geometry(&self, page_index: u32) -> Option<(NativeTextPosition, LegacyCaret)> {
+        let Self::Text {
+            section,
+            paragraph,
+            offset,
+            context,
+            is_textbox,
+            x,
+            y,
+            height,
+        } = self
+        else {
+            return None;
+        };
+        // Preserve the decoder's rejection of object addresses, index overflow
+        // and invalid JSON numbers. Their original diagnostics are observable.
+        if (*is_textbox && context.is_some()) || ![x, y, height].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mut position = NativeTextPosition {
+            section: u32::try_from(*section).ok()?,
+            paragraph: u32::try_from(*paragraph).ok()?,
+            scalar_offset: u32::try_from(*offset).ok()?,
+            cell_path: Vec::new(),
+        };
+        if let Some(ctx) = context {
+            position.paragraph = u32::try_from(ctx.parent_para_index).ok()?;
+            position.cell_path.reserve(ctx.path.len());
+            for entry in &ctx.path {
+                position.cell_path.push(NativeCellPathEntry {
+                    control: u32::try_from(entry.control_index).ok()?,
+                    cell: u32::try_from(entry.cell_index).ok()?,
+                    paragraph: u32::try_from(entry.cell_para_index).ok()?,
+                });
+            }
+        }
+        let caret = LegacyCaret {
+            page_index,
+            x: geometry_tenth(*x),
+            y: geometry_tenth(*y),
+            height: geometry_tenth(*height),
+            cell_bounds: None,
+            cell_overflowed: false,
+        };
+        Some((position, caret))
+    }
 }
 
-fn same_container(a: &NativeTextPosition, b: &NativeTextPosition) -> bool {
+// Match the legacy {:.1} coordinates, including ties to even. Multiplication
+// can itself round to an apparent tie (e.g. 0.15). Recover which side of the
+// midpoint the original float was on without formatting or parsing a number.
+fn geometry_tenth(value: f64) -> f64 {
+    let scaled = value * 10.0;
+    if scaled.fract().abs() == 0.5 {
+        let remainder = value.mul_add(10.0, -scaled);
+        if remainder > 0.0 {
+            return scaled.ceil() / 10.0;
+        }
+        if remainder < 0.0 {
+            return scaled.floor() / 10.0;
+        }
+    }
+    scaled.round_ties_even() / 10.0
+}
+
+fn invalid_position() -> NativeInteractionError {
+    NativeInteractionError::InvalidPosition("text position is outside the document".into())
+}
+
+fn check_scalar_interaction(paragraph: &Paragraph) -> Result<(), NativeInteractionError> {
+    if paragraph.controls.iter().any(Control::is_logical_inline) {
+        return Err(NativeInteractionError::Unsupported(
+            "inline-object affinity is not supported by scalar interaction positions",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn same_container(a: &NativeTextPosition, b: &NativeTextPosition) -> bool {
     a.section == b.section
         && match (a.cell_path.split_last(), b.cell_path.split_last()) {
             (None, None) => true,
@@ -620,14 +729,4 @@ struct LegacyMove {
 
 fn true_value() -> bool {
     true
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LegacySelectionRect {
-    page_index: u32,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
 }
