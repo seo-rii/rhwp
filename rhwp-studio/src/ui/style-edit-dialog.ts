@@ -78,7 +78,7 @@ export class StyleEditDialog extends ModalDialog {
   ) {
     super(mode === 'add' ? t('dialog.styleEdit.title') : t('dialog.styleEdit.title.x136817'), 480);
     this.addMode = mode === 'add';
-    this.styleInfo = styleInfo ?? { id: -1, name: '새 스타일', englishName: '', type: 0, nextStyleId: 0 };
+    this.styleInfo = styleInfo ?? { id: -1, name: t('dialog.styleEdit.defaultName'), englishName: '', type: 0, nextStyleId: 0 };
     this.baseInfo = baseInfo ?? {};
   }
 
@@ -254,11 +254,6 @@ export class StyleEditDialog extends ModalDialog {
     if (this.addMode && this.styleInfo.id < 0) {
       const dialog = new CharShapeDialog(this.wasm, this.eventBus);
       dialog.onApply = (mods) => {
-        if (mods.fontName) {
-          const fontId = this.wasm.findOrCreateFontId(mods.fontName);
-          if (fontId >= 0) mods.fontId = fontId;
-          delete mods.fontName;
-        }
         this.charModsJson = JSON.stringify(mods);
       };
       dialog.show(this.baseInfo.charProps ?? {});
@@ -268,11 +263,6 @@ export class StyleEditDialog extends ModalDialog {
       const detail = this.wasm.getStyleDetail(this.styleInfo.id);
       const dialog = new CharShapeDialog(this.wasm, this.eventBus);
       dialog.onApply = (mods) => {
-        if (mods.fontName) {
-          const fontId = this.wasm.findOrCreateFontId(mods.fontName);
-          if (fontId >= 0) mods.fontId = fontId;
-          delete mods.fontName;
-        }
         this.charModsJson = JSON.stringify(mods);
       };
       dialog.show(detail.charProps);

@@ -19,7 +19,7 @@ use crate::paint::{
     ResolvedColor, ResourceArena, TextVariantQuality,
 };
 use crate::renderer::render_tree::BoundingBox;
-use crate::renderer::{svg_arc_to_beziers, PathCommand};
+use crate::renderer::{svg_arc_curves, svg_arc_to_beziers, PathCommand};
 
 use super::renderer::{
     colorref_to_skia, NativeGlyphPreparationFailure, NativeGlyphRunReplayProofReason as FontFailure,
@@ -379,18 +379,14 @@ fn prepare_glyph_effects(
     }
     let style = &run.paint_style;
     let fill = fill_paint(colorref_to_skia(style.color, 1.0));
-    let highlight = fill_paint(Color::WHITE);
     let mut passes = Vec::with_capacity(3);
-    if style.emboss || style.engrave {
-        let offset = (style.font_size as f32 / 20.0).max(1.0);
-        let relief_shadow = fill_paint(Color::from_rgb(0x80, 0x80, 0x80));
-        let (upper, lower) = if style.emboss {
-            (highlight, relief_shadow)
-        } else {
-            (relief_shadow, highlight)
-        };
-        passes.push((upper, (-offset, -offset)));
-        passes.push((lower, (offset, offset)));
+    if let Some(relief) =
+        crate::paint::text_relief::passes(style.emboss, style.engrave, style.font_size)
+    {
+        for (offset, color) in relief {
+            let offset = offset as f32;
+            passes.push((fill_paint(colorref_to_skia(color, 1.0)), (offset, offset)));
+        }
         passes.push((fill, (0.0, 0.0)));
     } else {
         if style.shadow_type > 0 {
@@ -487,18 +483,38 @@ fn path(commands: &[PathCommand], fill_rule: GlyphOutlineFillRule) -> Option<Pat
                 if rx == 0.0 || ry == 0.0 {
                     builder.line_to((x as f32, y as f32));
                 } else {
-                    for segment in svg_arc_to_beziers(
+                    let mut segments = svg_arc_to_beziers(
                         current.0, current.1, rx, ry, rotation, large, sweep, x, y,
-                    ) {
-                        if let PathCommand::CurveTo(x1, y1, x2, y2, ex, ey) = segment {
-                            if ![x1, y1, x2, y2, ex, ey].into_iter().all(finite_scalar) {
-                                return None;
+                    );
+                    if segments.is_empty() && current != (x, y) {
+                        // Endpoints within the page-space tolerance can still bound
+                        // a visible arc after the glyph transform. Preserve both flags.
+                        segments = svg_arc_curves(
+                            current,
+                            (x, y),
+                            (rx.abs(), ry.abs()),
+                            rotation,
+                            large,
+                            sweep,
+                            0.0,
+                        );
+                    }
+                    for segment in segments {
+                        match segment {
+                            PathCommand::LineTo(ex, ey) => {
+                                builder.line_to((ex as f32, ey as f32));
                             }
-                            builder.cubic_to(
-                                (x1 as f32, y1 as f32),
-                                (x2 as f32, y2 as f32),
-                                (ex as f32, ey as f32),
-                            );
+                            PathCommand::CurveTo(x1, y1, x2, y2, ex, ey) => {
+                                if ![x1, y1, x2, y2, ex, ey].into_iter().all(finite_scalar) {
+                                    return None;
+                                }
+                                builder.cubic_to(
+                                    (x1 as f32, y1 as f32),
+                                    (x2 as f32, y2 as f32),
+                                    (ex as f32, ey as f32),
+                                );
+                            }
+                            _ => return None,
                         }
                     }
                 }

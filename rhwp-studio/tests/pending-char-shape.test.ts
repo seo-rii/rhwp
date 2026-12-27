@@ -52,6 +52,22 @@ test('굵게/색/캐럿 대기 서식이 실제 문서에 반영된다 (자식 �
   assert.match(res.stdout, /PENDING_CHAR_SHAPE_OK/, '행위 검증 성공 마커가 있어야 함');
 });
 
+test('셀 조합에 예약 서식을 적용하면 캐럿·조합 상자·다시 그릴 범위가 새 줄에 맞는다 (자식 프로세스)', (t) => {
+  if (!transformTypesSupported()) {
+    t.skip('현재 Node 가 --experimental-transform-types / registerHooks 미지원 — 행위 테스트 skip');
+    return;
+  }
+  const res = spawnSync(
+    process.execPath,
+    ['--experimental-transform-types', '--no-warnings',
+      join(here, 'support', 'pending-char-shape-composition.runner.mjs')],
+    { encoding: 'utf8' },
+  );
+  assert.equal(res.status, 0,
+    `러너가 비정상 종료했습니다.\n--- stdout ---\n${res.stdout}\n--- stderr ---\n${res.stderr}`);
+  assert.match(res.stdout, /PENDING_CHAR_SHAPE_COMPOSITION_OK/, '행위 검증 성공 마커가 있어야 함');
+});
+
 // ─── 라우팅 가드 (소스 계약) ────────────────────────────────────────────────
 // 위 행위 테스트는 커맨드 계층까지만 닿는다. InputHandler 는 DOM 이 필요해 로드할 수 없으므로,
 // "선택이 없으면 예약한다 / 토글 방향을 선택 첫 글자로 정한다" 는 분기 자체를 소스로 고정한다.
@@ -136,7 +152,7 @@ test('삽입 경로가 예약 서식을 실어 나른다', () => {
   );
   assert.match(
     inputHandlerSrc,
-    /if \(desc\.command\.type === 'insertText'\) \{\s*\n\s*this\.advancePendingCharShapeAnchor/,
-    '삽입으로 캐럿이 전진한 것은 "캐럿 이동"이 아니므로 예약을 이어가야 한다',
+    /if \(desc\.command\.type === 'insertText'\s*\|\| desc\.command\.type === 'splitParagraph'\s*\|\| desc\.command\.type === 'splitParagraphInCell'\) \{\s*\n\s*this\.advancePendingCharShapeAnchor/,
+    '삽입과 본문·셀 문단 분할에 따른 캐럿 전진은 예약 서식을 이어가야 한다',
   );
 });

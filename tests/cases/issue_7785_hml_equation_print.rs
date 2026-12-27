@@ -169,6 +169,94 @@ fn print_retains_equation_order_and_body_ownership() {
 }
 
 #[test]
+fn print_svg_falls_back_for_uncovered_original_equation_glyphs() {
+    // 같은 원본의 HWPX 재저장본과 한컴 Print의 수식은 x² + 1 두 개와 3 두 개다.
+    // pdf/issue7642-equation-print/hml-saved-hwpx-exambank_math_equations_min-2020.pdf
+    let mut core = DocumentCore::from_bytes(include_bytes!(
+        "../../samples/hml/exambank_math_equations_min.hwpx"
+    ))
+    .unwrap();
+    let source_family = "HyhwpEQ";
+    let render = |core: &DocumentCore, profile| {
+        core.render_page_svg_layer_with_profile_native(0, profile)
+            .unwrap()
+    };
+    let screen = render(&core, RenderProfile::Screen);
+    let missing = render(&core, RenderProfile::Print);
+    // 공개 fixture의 실제 cmap으로 원본 PUA 공급 분기를 검사한다.
+    let coverage_font = include_bytes!("../fixtures/fonts/last-resort/LastResortHE-Regular.ttf");
+    assert!(core
+        .register_text_font_glyph_coverage_native(source_family, coverage_font, 0)
+        .unwrap());
+    let supplied = render(&core, RenderProfile::Print);
+    let screen_supplied = render(&core, RenderProfile::Screen);
+
+    struct Glyph {
+        text: String,
+        original_face: bool,
+        italic: bool,
+        geometry: [String; 4],
+        frame: String,
+    }
+    let svg_glyphs = |svg: &str| {
+        let document = roxmltree::Document::parse(svg).unwrap();
+        document
+            .descendants()
+            .filter(|element| element.has_tag_name("text") && element.has_attribute("transform"))
+            .filter_map(|element| {
+                let family = element.attribute("font-family")?;
+                if family == source_family || family.starts_with("'Latin Modern Math',") {
+                    let geometry = ["x", "y", "font-size", "transform"]
+                        .map(|name| element.attribute(name).unwrap().to_owned());
+                    let frame = element.parent_element()?.attribute("transform")?.to_owned();
+                    Some(Glyph {
+                        text: element.text()?.to_owned(),
+                        original_face: family == source_family,
+                        italic: element.attribute("font-style") == Some("italic"),
+                        geometry,
+                        frame,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    // #10243: 화면에서도 원 face 공급 유무에 맞는 글리프를 선택한다.
+    for (missing, supplied) in [(&missing, &supplied), (&screen, &screen_supplied)] {
+        let missing = svg_glyphs(missing);
+        let supplied = svg_glyphs(supplied);
+        assert_eq!(
+            missing
+                .iter()
+                .map(|glyph| glyph.text.as_str())
+                .collect::<String>(),
+            "x2+1x2+133"
+        );
+        assert!(missing
+            .iter()
+            .all(|glyph| !glyph.original_face && glyph.italic == (glyph.text == "x")));
+        assert_eq!(
+            supplied
+                .iter()
+                .map(|glyph| glyph.text.as_str())
+                .collect::<String>(),
+            "\u{e0fc}\u{e035}\u{e048}\u{e034}\u{e0fc}\u{e035}\u{e048}\u{e034}\u{e036}\u{e036}"
+        );
+        assert!(supplied
+            .iter()
+            .all(|glyph| glyph.original_face && !glyph.italic));
+        assert!(missing
+            .iter()
+            .zip(&supplied)
+            .all(
+                |(fallback, original)| fallback.geometry == original.geometry
+                    && fallback.frame == original.frame
+            ));
+    }
+}
+
+#[test]
 fn equation_script_edit_preserves_hml_frame_and_other_scripts() {
     let mut core = DocumentCore::from_bytes(INPUT).unwrap();
     let frame = |equation: &Equation| {
@@ -254,4 +342,167 @@ fn unknown_equation_save_state_survives_edit_undo_and_redo() {
     document.restore_snapshot_native(after).unwrap();
     assert_eq!(save_state(&document), original);
     assert_eq!(scripts(document.document()), [(0, "x^2 + 2")]);
+}
+
+/// 상대 크기가 0인 글은 머리말·각주·미주·회전한 글상자에서도 글줄 높이의 캐럿을 가진다.
+/// 누른 자리의 캐럿은 그 위치를 다시 조회한 캐럿과 같다.
+#[test]
+fn zero_size_text_outside_the_body_flow_keeps_the_line_box_caret() {
+    const TEXT: &str = "가나글";
+
+    fn parse(json: String) -> Value {
+        serde_json::from_str(&json).unwrap()
+    }
+    fn index(value: &Value, key: &str) -> usize {
+        value[key].as_u64().unwrap() as usize
+    }
+    /// 본문 "본문" 뒤에 `insert`가 만든 글을 두고, 모든 글자 모양의 상대 크기를 0으로 바꾼다.
+    fn hidden(insert: impl FnOnce(&mut DocumentCore)) -> DocumentCore {
+        let mut core = DocumentCore::new_empty();
+        core.create_blank_document_native().unwrap();
+        core.insert_text_native(0, 0, 0, "본문").unwrap();
+        insert(&mut core);
+        let mut document = core.document().clone();
+        for shape in &mut document.doc_info.char_shapes {
+            shape.relative_sizes = [0; 7];
+        }
+        core.set_document(document);
+        core
+    }
+    /// 첫 쪽에서 `TEXT`로 끝나는 런의 글줄 상자.
+    fn line_box(core: &DocumentCore) -> BoundingBox {
+        fn find(node: &RenderNode) -> Option<BoundingBox> {
+            if let RenderNodeType::TextRun(run) = &node.node_type {
+                if run.char_start.is_some() && run.text.ends_with(TEXT) {
+                    assert_eq!(run.style.font_size, 0.0);
+                    return Some(node.bbox);
+                }
+            }
+            node.children.iter().find_map(find)
+        }
+        let line = find(&core.build_page_render_tree(0).unwrap().root).unwrap();
+        assert!(line.height > 0.0);
+        line
+    }
+    let assert_height = |area: &str, caret: &Value, line: &BoundingBox| {
+        let height = caret["height"].as_f64().unwrap();
+        assert!(
+            (height - line.height).abs() < 0.051,
+            "{area}: {caret}, 글줄={line:?}"
+        );
+    };
+    let assert_line_box = |area: &str, caret: &Value, line: &BoundingBox| {
+        assert_height(area, caret, line);
+        let y = caret["y"].as_f64().unwrap();
+        assert!((y - line.y).abs() < 0.051, "{area}: {caret}, 글줄={line:?}");
+    };
+    // 폭이 없는 글이라 글줄 가운데 높이에서 글 바로 오른쪽을 누른다.
+    let beside = |caret: &Value| {
+        let [x, y, height] = ["x", "y", "height"].map(|key| caret[key].as_f64().unwrap());
+        (x + 1.0, y + height / 2.0)
+    };
+    let end = TEXT.chars().count();
+
+    for is_header in [true, false] {
+        let core = hidden(|core| {
+            core.create_header_footer_native(0, is_header, 0).unwrap();
+            core.insert_text_in_header_footer_native(0, is_header, 0, 0, 0, TEXT)
+                .unwrap();
+        });
+        let area = if is_header { "머리말" } else { "꼬리말" };
+        let caret_at = |para, offset| {
+            parse(
+                core.get_cursor_rect_in_header_footer_native(0, is_header, 0, para, offset, 0)
+                    .unwrap(),
+            )
+        };
+        let caret = caret_at(0, end);
+        assert_line_box(area, &caret, &line_box(&core));
+        let (x, y) = beside(&caret);
+        let hit = parse(
+            core.hit_test_in_header_footer_native(0, is_header, x, y)
+                .unwrap(),
+        );
+        assert_eq!(hit["hit"], true, "{area}: {hit}");
+        assert_eq!(
+            hit["cursorRect"],
+            caret_at(index(&hit, "paraIndex"), index(&hit, "charOffset")),
+            "{area}: {hit}"
+        );
+    }
+
+    // 주석 문단은 번호 자리와 띄움 공백 두 글자로 시작한다.
+    let mut control = 0;
+    let core = hidden(|core| {
+        let note = parse(core.insert_footnote_native(0, 0, 1).unwrap());
+        control = index(&note, "controlIdx");
+        core.insert_text_in_footnote_native(0, 0, control, 0, 2, TEXT)
+            .unwrap();
+    });
+    let caret = parse(
+        core.get_cursor_rect_in_note_native(0, 0, control, 0, 2 + end)
+            .unwrap(),
+    );
+    assert_line_box("각주", &caret, &line_box(&core));
+    let (x, y) = beside(&caret);
+    let hit = parse(core.hit_test_in_footnote_native(0, x, y).unwrap());
+    assert_eq!(hit["hit"], true, "각주: {hit}");
+    let queried = core
+        .get_cursor_rect_in_footnote_native(
+            0,
+            index(&hit, "footnoteIndex"),
+            index(&hit, "fnParaIndex"),
+            index(&hit, "charOffset"),
+        )
+        .unwrap();
+    assert_eq!(hit["cursorRect"], parse(queried), "각주: {hit}");
+
+    let core = hidden(|core| {
+        let note = parse(core.insert_endnote_native(0, 0, 1).unwrap());
+        control = index(&note, "controlIdx");
+        core.insert_text_in_footnote_native(0, 0, control, 0, 2, TEXT)
+            .unwrap();
+    });
+    let caret = parse(
+        core.get_cursor_rect_in_note_native(0, 0, control, 0, 2 + end)
+            .unwrap(),
+    );
+    assert_line_box("미주", &caret, &line_box(&core));
+
+    let mut host = 0;
+    let core = hidden(|core| {
+        let shape = parse(
+            core.create_shape_control_native(
+                0,
+                0,
+                0,
+                8000,
+                4000,
+                0,
+                0,
+                false,
+                "InFrontOfText",
+                "textbox",
+                false,
+                false,
+                &[],
+            )
+            .unwrap(),
+        );
+        host = index(&shape, "paraIdx");
+        control = index(&shape, "controlIdx");
+        core.insert_text_in_cell_native(0, host, control, 0, 0, 0, TEXT)
+            .unwrap();
+        core.set_shape_properties_native(0, host, control, r#"{"rotationAngle":30}"#)
+            .unwrap();
+    });
+    let caret = parse(
+        core.get_cursor_rect_in_cell_native(0, host, control, 0, 0, end)
+            .unwrap(),
+    );
+    assert!(
+        (caret["rotation"].as_f64().unwrap() - 30.0).abs() < 1e-3,
+        "{caret}"
+    );
+    assert_height("회전한 글상자", &caret, &line_box(&core));
 }
