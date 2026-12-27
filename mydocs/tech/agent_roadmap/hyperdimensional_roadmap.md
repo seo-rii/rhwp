@@ -2,10 +2,15 @@
 kind: guide
 status: active
 canonical: mydocs/tech/agent_roadmap/hyperdimensional_roadmap.md
-last_verified: 2026-08-28
+last_verified: 2026-12-25
 ---
 
 # 초차원 로드맵 v2 — 검증 사다리 완주와 채택 축 개통의 조망
+
+> [#10828](https://github.com/edwardkim/rhwp/issues/10828)에서 Gym 운영을 종료했다.
+> 아래 운동장과 리더보드의 설명은 2026년 8월 당시의 기록이다.
+> [종료 전 자료](https://github.com/edwardkim/rhwp/tree/dd02c9d02b92115294c81d1a57dc735cced24d2e/gym)와
+> [현재 부서 안내](../agent_org/README.md)를 참고한다.
 
 - 좌표 이슈: [#4463](https://github.com/edwardkim/rhwp/issues/4463) (초차원 통합 조망)
 - v1(이슈 본문, 2026-08-10) 대비 v2 의 변화: **사다리 1~10년 전 축 코드화 완료**
@@ -16,7 +21,7 @@ last_verified: 2026-08-28
   수용되며 닫혔고, §2 표의 상태 열이 착지 커밋 링크를 가리킨다(#3608 규칙).
   이후 사다리 **위에** 새 층이 하나 더 섰다: 위조 불가능한 리더보드
   ([`35776b2f9`](https://github.com/edwardkim/rhwp/commit/35776b2f9), #4659 —
-  `gym/leaderboard/`가 anchor 체인·keyring·claims 로 운영된다).
+  리더보드는 당시 anchor 체인·keyring·claims로 운영했다).
 
 ## 0. 한 문장 요약
 
@@ -134,7 +139,7 @@ plan 문자열 잎 전부 sha256(값‖salt) 커밋 치환 + 비밀 개봉 파�
 
 | 인프라 | 현황 | 다음 |
 |---|---|---|
-| gym (운동장) | T01~T14 · 살아있는 오라클(채점 시 재계산) · 이후 core-cli T15+ 입문 온램프 확장([`2b88e8c4f`](https://github.com/edwardkim/rhwp/commit/2b88e8c4f)) · **사다리-검증 리더보드 가동**(`gym/leaderboard/` — anchor 체인·keyring·claims, [`35776b2f9`](https://github.com/edwardkim/rhwp/commit/35776b2f9)) | #4560 이 계획한 정산·감사 전용 4부 과제는 별도 미착지 — 온램프·리더보드가 먼저 섰다 |
+| gym (운동장) | T01~T14 · 살아있는 오라클(채점 시 재계산) · 이후 core-cli T15+ 입문 온램프 확장([`2b88e8c4f`](https://github.com/edwardkim/rhwp/commit/2b88e8c4f)) · **사다리 검증 리더보드 운영 이력**(anchor 체인·keyring·claims, [`35776b2f9`](https://github.com/edwardkim/rhwp/commit/35776b2f9)) | #4560 이 계획한 정산·감사 전용 4부 과제는 별도 미착지 — 온램프·리더보드가 먼저 섰다 |
 | 대전 (living codex) | **82 명령** 자기서술+실측 표본 18, 재생성 δ=2장·`--check` 0 멱등 (2026-08-11 계측 — 이후 명령 수 증가, 재계측은 대전 재생성 명령으로) | 축 추가 시 자동 확장 |
 | 지식 지도 사전 | §2-2 **264 필드** 전수(가드가 유일 계수 검증) (2026-08-11 계측) | 표준 문서 용어 사전의 원형 |
 | 주도 지표 | origin/devel 병합 이력 기준 에이전트 축 **77% 줄 / 58% 커밋** (기계 계산, 2026-08-11 계측) | 사다리 착지 완료분 반영 재계측 |
@@ -147,33 +152,32 @@ plan 문자열 잎 전부 sha256(값‖salt) 커밋 치환 + 비밀 개봉 파�
 
 **가림 캡슐 왕복 — 같은 캡슐의 네 시점 (8년)**
 
-![가림 캡슐 왕복 — 같은 캡슐의 네 시점 (8년)](https://raw.githubusercontent.com/edwardkim/rhwp/devel/mydocs/report/edit_demo_4551/02_redact_roundtrip.png)
+![가림 캡슐 왕복 — 같은 캡슐의 네 시점 (8년)](https://raw.githubusercontent.com/edwardkim/rhwp/devel/mydocs/report/archives/edit_demo_4551/02_redact_roundtrip.png)
 
 **실문서 편집 전/후 — 서명 캡슐 발급 (8년)**
 
-![실문서 편집 전/후 — 서명 캡슐 발급 (8년)](https://raw.githubusercontent.com/edwardkim/rhwp/devel/mydocs/report/edit_demo_4551/01_document_edit.png)
+![실문서 편집 전/후 — 서명 캡슐 발급 (8년)](https://raw.githubusercontent.com/edwardkim/rhwp/devel/mydocs/report/archives/edit_demo_4551/01_document_edit.png)
 
 **정산 왕복 — 발주·검수(실제 gate --deep)·청구·원장 (9년)**
 
-![정산 왕복 — 발주·검수(실제 gate --deep)·청구·원장 (9년)](https://raw.githubusercontent.com/edwardkim/rhwp/devel/mydocs/report/edit_demo_4553/02_settle_roundtrip.png)
+![정산 왕복 — 발주·검수(실제 gate --deep)·청구·원장 (9년)](https://raw.githubusercontent.com/edwardkim/rhwp/devel/mydocs/report/archives/edit_demo_4553/02_settle_roundtrip.png)
 
 **납품 전/후 — 검수 대상 실문서 (9년)**
 
-![납품 전/후 — 검수 대상 실문서 (9년)](https://raw.githubusercontent.com/edwardkim/rhwp/devel/mydocs/report/edit_demo_4553/01_delivery.png)
+![납품 전/후 — 검수 대상 실문서 (9년)](https://raw.githubusercontent.com/edwardkim/rhwp/devel/mydocs/report/archives/edit_demo_4553/01_delivery.png)
 
 **가시 3링크 계보 체인 — 원본→1차→2차→3차 (10년)**
 
-![가시 3링크 계보 체인 — 원본→1차→2차→3차 (10년)](https://raw.githubusercontent.com/edwardkim/rhwp/devel/mydocs/report/edit_demo_4558/01_lineage_chain.png)
+![가시 3링크 계보 체인 — 원본→1차→2차→3차 (10년)](https://raw.githubusercontent.com/edwardkim/rhwp/devel/mydocs/report/archives/edit_demo_4558/01_lineage_chain.png)
 
 **감사 표준 왕복 — 보고·리콜·적합성 (10년)**
 
-![감사 표준 왕복 — 보고·리콜·적합성 (10년)](https://raw.githubusercontent.com/edwardkim/rhwp/devel/mydocs/report/edit_demo_4558/02_audit_standard.png)
+![감사 표준 왕복 — 보고·리콜·적합성 (10년)](https://raw.githubusercontent.com/edwardkim/rhwp/devel/mydocs/report/archives/edit_demo_4558/02_audit_standard.png)
 
 ## 7. 다음 지평 (조합의 시대)
 
 | 후보 | 내용 | 성격 |
 |---|---|---|
-| gym 4부 (#4560) | 정산·감사 과제 T15~T18 — 사다리 완주분의 폐루프 과제화 | 이슈는 닫힘·전용 과제는 미착지 (T15 번호대는 입문 온램프가 선점 — 재설계 필요) |
 | 캡슐 자동 재검증 CI | PR 첨부 캡슐을 액션이 재계산 검증 — 증빙 문화의 기계화 | 채택 축 2호 |
 | bundle --redact | 7년×8년 조합 — 내용 비밀 연합 교환 한 방 | 조합 |
 | 합류 DAG × recall | 다부모 계보의 role 별 material 경로 리콜 반영 | 조합 |
