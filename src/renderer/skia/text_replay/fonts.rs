@@ -20,13 +20,107 @@ pub(in crate::renderer::skia) fn compatibility_glyph(font: &Font, text: &str) ->
         })
 }
 
+const MAX_FACE_DECISIONS: usize = 256;
+const MAX_CACHED_FAMILY_BYTES: usize = 256;
+
 thread_local! {
     static OUTLINE_REPLAY_FACES: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::new());
     static OWN_HEAVY_FACES: RefCell<HashMap<(u32, String), bool>> = RefCell::new(HashMap::new());
     static VERIFIED_SYSTEM_GLYPHS: RefCell<HashMap<(u32, u32, char), bool>> = RefCell::new(HashMap::new());
 }
 
-include!("system_program_face.inc.rs");
+// Once full, start admitting the next document's faces. These decisions own
+// IDs and metadata only, so evicting them never changes the selected face.
+fn remember_face_decision<K: Eq + std::hash::Hash>(
+    cache: &mut HashMap<K, bool>,
+    key: K,
+    value: bool,
+) {
+    if cache.len() >= MAX_FACE_DECISIONS {
+        cache.clear();
+    }
+    cache.insert(key, value);
+}
+
+#[derive(Default)]
+struct SystemProgramFaces {
+    faces: HashMap<u32, Option<SystemProgramFace>>,
+    bytes: usize,
+}
+
+#[derive(Clone)]
+struct SystemProgramFace {
+    face: Typeface,
+    static_truetype: bool,
+}
+
+/// 시스템 face의 조회 메트릭과 실제 paint가 같은 프로그램을 소비하게 한다.
+/// 등록된 같은 이름의 여러 버전에서 OS face의 cmap과 그리기 프로그램이 어긋나도
+/// 선택한 face가 제공하는 바이트를 다시 열면 같은 glyph 번호·윤곽을 함께 소유한다.
+fn system_program_face(font_mgr: &FontMgr, original: &Typeface) -> Option<SystemProgramFace> {
+    const MAX_FACES: usize = 256;
+    const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+    let id = original.unique_id();
+    if let Some(found) = SYSTEM_PROGRAM_FACES.with(|cache| cache.borrow().faces.get(&id).cloned()) {
+        return found;
+    }
+    let prepared = (|| {
+        let (bytes, index) = original.to_font_bytes()?;
+        if bytes.len() > MAX_SOURCE_BYTES {
+            return None;
+        }
+        let index = u32::try_from(index).ok()?;
+        let mut face = super::super::font_catalog::typeface_from_data(font_mgr, &bytes, index)?;
+        let coordinates = original.variation_design_position().unwrap_or_default();
+        if !coordinates.is_empty() {
+            let mut arguments =
+                FontArguments::new().set_variation_design_position(VariationPosition {
+                    coordinates: &coordinates,
+                });
+            // nonzero TTC face를 독립 SFNT로 복구한 경우의 실제 index도 보존한다.
+            let physical_index = face
+                .to_existing_font_data()
+                .and_then(|(_, index)| usize::try_from(index).ok())
+                .unwrap_or(usize::try_from(index).ok()?);
+            arguments.set_collection_index(physical_index);
+            face = face.clone_with_arguments(&arguments)?;
+        }
+        let static_truetype = index == 0
+            && bytes.get(..4) != Some(b"ttcf")
+            && original.font_style() == face.font_style()
+            && original.read_table_tags().is_some_and(|tags| {
+                tags.contains(&u32::from_be_bytes(*b"glyf"))
+                    && [
+                        *b"fvar", *b"COLR", *b"SVG ", *b"sbix", *b"CBLC", *b"CBDT", *b"EBLC",
+                        *b"EBDT",
+                    ]
+                    .iter()
+                    .all(|tag| !tags.contains(&u32::from_be_bytes(*tag)))
+            });
+        Some((
+            SystemProgramFace {
+                face,
+                static_truetype,
+            },
+            bytes.len(),
+        ))
+    })();
+    let retained = prepared.as_ref().map_or(0, |(_, bytes)| *bytes);
+    let face = prepared.map(|(face, _)| face);
+    SYSTEM_PROGRAM_FACES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.faces.len() >= MAX_FACES
+            || cache.bytes.saturating_add(retained) > MAX_RETAINED_BYTES
+        {
+            cache.faces.clear();
+            cache.bytes = 0;
+        }
+        cache.bytes += retained;
+        cache.faces.insert(id, face.clone());
+    });
+    face
+}
 
 /// 실제 glyph ID·무힌팅 윤곽·자연 전진이 같은 정적 TTF만 OS의 raster 설정을 유지한다.
 /// CFF·TTC·가변·컬러 face와 불일치 glyph는 기존 실제 프로그램 재개방을 그대로 쓴다.
@@ -92,8 +186,13 @@ fn owns_intrinsic_heavy_face(typeface: &Typeface, style: &TextStyle) -> bool {
     if !crate::renderer::style_resolver::is_heavy_display_face(requested) {
         return false;
     }
-    let key = (typeface.unique_id(), requested.to_owned());
-    if let Some(owned) = OWN_HEAVY_FACES.with(|cache| cache.borrow().get(&key).copied()) {
+    // 따옴표를 감싼 굵은 계열 이름은 임의로 길 수 있다. 긴 입력도 같은 방식으로 판정한다.
+    let key = (requested.len() <= MAX_CACHED_FAMILY_BYTES)
+        .then(|| (typeface.unique_id(), requested.to_owned()));
+    if let Some(owned) = key
+        .as_ref()
+        .and_then(|key| OWN_HEAVY_FACES.with(|cache| cache.borrow().get(key).copied()))
+    {
         return owned;
     }
     let primary = typeface.family_name();
@@ -110,7 +209,9 @@ fn owns_intrinsic_heavy_face(typeface: &Typeface, style: &TextStyle) -> bool {
                 })
             })
             .unwrap_or(false);
-    OWN_HEAVY_FACES.with(|cache| cache.borrow_mut().insert(key, owned));
+    if let Some(key) = key {
+        OWN_HEAVY_FACES.with(|cache| remember_face_decision(&mut cache.borrow_mut(), key, owned));
+    }
     owned
 }
 
@@ -127,9 +228,14 @@ pub(super) fn for_text(
         .chars()
         .find(|ch| !crate::renderer::text_glyph_visibility::is_nonprinting_character(*ch))
     {
-        let Some(candidate) =
-            resolve_typeface_for_character(chain, ch, font_mgr, font_style_for_text(style))
-        else {
+        let Some(candidate) = resolve_typeface_for_character(
+            chain,
+            ch,
+            font_mgr,
+            font_style_for_text(style),
+            replay.custom_typefaces,
+            replay.bundled_typefaces,
+        ) else {
             if let Some(observer) = observer {
                 observer.missing(&style.font_family);
             }
@@ -251,9 +357,7 @@ fn has_monochrome_source_outline(font: &Font) -> bool {
                 .iter()
                 .any(contains)
         });
-        if cache.borrow().len() < 256 {
-            cache.borrow_mut().insert(id, supported);
-        }
+        remember_face_decision(&mut cache.borrow_mut(), id, supported);
         supported
     })
 }

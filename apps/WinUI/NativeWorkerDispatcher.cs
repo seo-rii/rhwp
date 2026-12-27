@@ -332,7 +332,7 @@ internal sealed partial class NativeWorkerDispatcher
         return bytes;
     }
 
-    private static byte[] ToBgra(byte[] rgba, int width, int height, int stride)
+    internal static byte[] ToBgra(byte[] rgba, int width, int height, int stride)
     {
         int rowBytes = width * 4;
         byte[] bgra = stride == rowBytes ? rgba : new byte[rowBytes * height];
@@ -351,6 +351,19 @@ internal sealed partial class NativeWorkerDispatcher
             }
         }
         for (; offset < bgra.Length; offset += 4)
+            (bgra[offset], bgra[offset + 2]) = (bgra[offset + 2], bgra[offset]);
+
+        int offset = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            ref byte first = ref MemoryMarshal.GetArrayDataReference(bgra);
+            for (; offset <= pixelBytes - Vector128<byte>.Count; offset += Vector128<byte>.Count)
+            {
+                Vector128<byte> pixels = Vector128.LoadUnsafe(ref first, (nuint)offset);
+                Vector128.Shuffle(pixels, BgraShuffle).StoreUnsafe(ref first, (nuint)offset);
+            }
+        }
+        for (; offset < pixelBytes; offset += 4)
             (bgra[offset], bgra[offset + 2]) = (bgra[offset + 2], bgra[offset]);
 
         return bgra;

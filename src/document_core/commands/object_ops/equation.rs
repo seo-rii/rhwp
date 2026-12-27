@@ -106,6 +106,7 @@ impl DocumentCore {
             1000
         };
         common.ctrl_id = CTRL_EQUATION;
+        common.numbering_type = crate::model::shape::ObjectNumberingType::Equation;
         if common.description.is_empty() {
             common.description = "레거시 OLE 수식에서 변환한 수식입니다.".to_string();
         }
@@ -273,7 +274,7 @@ impl DocumentCore {
         _dpi: f64,
         props_json: &str,
     ) {
-        use crate::document_core::helpers::{json_i32, json_str, json_u32};
+        use crate::document_core::helpers::{json_i16, json_i32, json_str, json_u32};
 
         // [#6807] 자동 크기 재계산의 근거는 "크기 키가 없다" 가 아니라 "크기를 결정하는 값이
         // 바뀌었다" 다. 종전에는 색·기준선·글꼴 이름만 담은 봉지에도 `intrinsic_size_hwp` 가
@@ -291,8 +292,8 @@ impl DocumentCore {
         if let Some(c) = json_u32(props_json, "color") {
             eq.color = c;
         }
-        if let Some(bl) = json_i32(props_json, "baseline") {
-            eq.baseline = bl as i16;
+        if let Some(bl) = json_i16(props_json, "baseline") {
+            eq.baseline = bl;
         }
         if let Some(fn_) = json_str(props_json, "fontName") {
             eq.font_name = fn_;
@@ -640,7 +641,7 @@ impl DocumentCore {
         let paragraph = &mut self.document.sections[section_idx].paragraphs[para_idx];
 
         let insert_idx = {
-            let positions = crate::document_core::helpers::find_control_text_positions(paragraph);
+            let positions = paragraph.control_edit_positions();
             let mut idx = paragraph.controls.len();
             for (i, &pos) in positions.iter().enumerate() {
                 if pos > char_offset {

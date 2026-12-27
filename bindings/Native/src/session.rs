@@ -38,7 +38,9 @@ use rhwp_core::native_host::table_cell_selection::{
 use rhwp_core::native_host::view::{
     NativePagePoint, NativeView, NativeViewConfig, NativeViewPoint, NativeViewRect, NativeViewState,
 };
-use rhwp_core::native_host::{NativeDocumentSession, NativeHostError, MAX_DOCUMENT_BYTES};
+use rhwp_core::native_host::{
+    NativeDocumentSession, NativeHostError, NativePdfImportLayout, MAX_DOCUMENT_BYTES,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -200,6 +202,11 @@ thread_local! {
     deny_unknown_fields
 )]
 enum Request {
+    ExportPictureOriginal {
+        expected_revision: u64,
+        address: NativePictureObjectAddress,
+        max_output_bytes: Option<usize>,
+    },
     ExecuteCommand {
         command: rhwp_core::native_host::commands::NativeEditCommand,
         expected_revision: u64,
@@ -413,11 +420,23 @@ enum Request {
     PageSize {
         page: u32,
     },
+    PageSizes {
+        first_page: u32,
+        page_count: u32,
+    },
     Render {
         page: u32,
         scale: f64,
     },
     RenderRegion {
+        page: u32,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        scale: f64,
+    },
+    RenderPatch {
         page: u32,
         x: f64,
         y: f64,
@@ -452,6 +471,12 @@ enum HostRequest {
         command: Box<NativeRuntimeCommand>,
     },
     WorkerOpen {
+        worker: u64,
+        replace: Option<NativeRuntimeTarget>,
+        password: Option<Vec<u8>>,
+        pdf_layout: Option<NativePdfImportLayout>,
+    },
+    WorkerOpenViewport {
         worker: u64,
         replace: Option<NativeRuntimeTarget>,
         password: Option<Vec<u8>>,
@@ -600,10 +625,19 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                 let runtime=host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
                 Ok(worker_submit_result(runtime.try_submit(*command)))
             }),
-            HostRequest::WorkerOpen { worker,replace,password } => HOST.with(|host| {
+            HostRequest::WorkerOpen { worker,replace,password,pdf_layout } => HOST.with(|host| {
                 let mut host=host.borrow_mut();
                 let runtime=host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
-                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::Open {replace,bytes:data.to_vec(),password})))
+                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::Open {replace,bytes:data.to_vec(),password,pdf_layout})))
+            }),
+            HostRequest::WorkerOpenViewport { worker, replace, password } => HOST.with(|host| {
+                let mut host = host.borrow_mut();
+                let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::OpenViewport {
+                    replace,
+                    bytes: data.to_vec(),
+                    password,
+                })))
             }),
             HostRequest::WorkerOpenRecovery { worker,replace } => HOST.with(|host| {
                 let mut host=host.borrow_mut();
@@ -658,7 +692,18 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                     Ok(Some(completion)) => {
                         let mut output=match completion.result {
                             Ok(output) => worker_output(&mut host,worker,output),
-                            Err(error) => json!({"ok":false,"code":error.code,"error":error.message}),
+                            Err(error) => {
+                                let response = json!({"ok":false,"code":error.code,"error":error.message});
+                                #[cfg(feature = "native-skia")]
+                                let response = if let Some(diagnostic) = error.pdf_diagnostic {
+                                    let mut response = response;
+                                    response["pdfDiagnostic"] = json!(diagnostic);
+                                    response
+                                } else {
+                                    response
+                                };
+                                response
+                            },
                         };
                         // Retaining the finished PDF buffer can also fail at the host boundary.
                         failed = Some(completion.request_id) == progress_request_id
@@ -936,6 +981,9 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 json!({"ok":true,"kind":"info","info":encoded})
             }
             NativeRuntimeOutput::DocumentClosed => json!({"ok":true,"kind":"documentClosed"}),
+            NativeRuntimeOutput::CachesCleared { target } => {
+                json!({"ok":true,"kind":"cachesCleared","target":target})
+            }
             NativeRuntimeOutput::RasterCacheLimit { target, max_bytes } => {
                 json!({"ok":true,"kind":"rasterCacheLimit","target":target,"maxBytes":max_bytes})
             }
@@ -945,6 +993,13 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             }
             NativeRuntimeOutput::PageSize { target, page, size } => {
                 json!({"ok":true,"kind":"pageSize","target":target,"page":page,"size":size})
+            }
+            NativeRuntimeOutput::PageSizes {
+                target,
+                first_page,
+                sizes,
+            } => {
+                json!({"ok":true,"kind":"pageSizes","target":target,"firstPage":first_page,"sizes":sizes})
             }
             NativeRuntimeOutput::CaretRect { target, caret } => {
                 json!({"ok":true,"kind":"caret","target":target,"caret":caret})
@@ -988,10 +1043,15 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 json!({"ok":true,"kind":"exportedPdf","buffer":buffer,"byteLength":byte_length,
                 "target":target,"fontGeneration":font_generation,"firstPage":first_page,"pageCount":page_count})
             }
-            NativeRuntimeOutput::Frame { document_id, frame } => {
+            NativeRuntimeOutput::Frame {
+                document_id,
+                frame,
+                layout_generation,
+            } => {
                 let mut value = frame_result(host, frame)?;
                 value["kind"] = json!("frame");
                 value["documentId"] = json!(document_id);
+                value["layoutGeneration"] = json!(layout_generation);
                 value
             }
             NativeRuntimeOutput::DocumentSnapshot {
@@ -1181,6 +1241,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "recoveryOpen":true,
         "tableCellTextClipboard":true,
         "atomicImeEdits":true,
+        "imeParagraphBreaks":true,
         "workerTextSearch":true,
         "workerWait":true,
         "replaceAllMatches":true,
@@ -1329,6 +1390,19 @@ pub unsafe extern "C" fn rhwp_session_request(
             .map_err(|_| NativeHostError::InvalidArgument("invalid native request JSON".into()))?;
         HOST.with(|host| {
             let mut host = host.borrow_mut();
+            if let Request::ExportPictureOriginal { expected_revision, address, max_output_bytes } = request {
+                let limit = max_output_bytes.unwrap_or(MAX_BUFFER_BYTES);
+                if !(1..=MAX_BUFFER_BYTES).contains(&limit) {
+                    return Err(NativeHostError::InvalidArgument("invalid original image byte limit".into()));
+                }
+                let record = host.sessions.get(&handle).ok_or_else(invalid_handle)?;
+                let original = record.session().picture_original(expected_revision, &address, limit, |bytes| {
+                    host.buffers.len() < MAX_BUFFERS && bytes <= MAX_BUFFER_BYTES.saturating_sub(host.buffer_bytes)
+                })?;
+                let mut value = picture_original_result(&mut host, original)?;
+                value["revision"] = json!(expected_revision);
+                return Ok(value);
+            }
             if let Request::BeginEdit { selection, expected_revision } = request {
                 return host.begin_edit(handle, expected_revision, selection);
             }
@@ -1457,6 +1531,7 @@ pub unsafe extern "C" fn rhwp_session_request(
                     let status = record.cancel_save(token)?;
                     Ok(json!({"ok":true,"isDirty":status.dirty,"status":status}))
                 }
+                Request::ExportPictureOriginal { .. } => unreachable!("handled before borrowing session"),
                 Request::BeginEdit { .. } => unreachable!("handled before borrowing session"),
                 Request::SetSelection { selection, expected_revision } => Ok(edit_result(record.editor_mut()?.set_selection(expected_revision,selection)?)),
                 Request::ReplaceSelection { text, expected_revision } => Ok(edit_result(record.editor_mut()?.replace_selection(expected_revision,&text)?)),
@@ -1506,13 +1581,19 @@ pub unsafe extern "C" fn rhwp_session_request(
                     Ok(json!({"ok":true,"pageCount":session.document().page_count(),"revision":session.revision(),"fontGeneration":session.font_generation(),"canUndo":can_undo,"canRedo":can_redo,"compositionId":composition_id,"isDirty":session.is_dirty()}))
                 },
                 Request::PageSize { page } => Ok(json!({"ok":true,"page":page,"size":session.page_size(page)?})),
+                Request::PageSizes { first_page, page_count } => Ok(json!({"ok":true,"firstPage":first_page,"sizes":session.page_sizes(first_page, page_count)?})),
                 Request::Render { page, scale } => {
                     let frame = session.render_page(page, scale)?;
                     frame_result(&mut host, frame)
                 }
-                Request::RenderRegion { page, x, y, width, height, scale } => {
-                    let frame = session.render_region(page,
-                        rhwp_core::renderer::raster_pixels::RasterRegion { x, y, width, height }, scale)?;
+                Request::RenderRegion { page, x, y, width, height, scale }
+                | Request::RenderPatch { page, x, y, width, height, scale } => {
+                    let region = rhwp_core::renderer::raster_pixels::RasterRegion { x, y, width, height };
+                    let frame = if matches!(request, Request::RenderPatch { .. }) {
+                        session.render_patch(page, region, scale)?
+                    } else {
+                        session.render_region(page, region, scale)?
+                    };
                     frame_result(&mut host, frame)
                 }
                 Request::RenderTiledRegion { page, x, y, width, height, scale } => {
