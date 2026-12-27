@@ -25,6 +25,7 @@ public sealed partial class DocumentEditor
 
     private void ResetContinuousPages()
     {
+        ResetForwardDelete();
         continuousPages = null;
         firstPaintDocument = null;
         pendingPriorityRenderPage = null;
@@ -50,6 +51,8 @@ public sealed partial class DocumentEditor
 
     private void UpdatePageExtent(ContinuousPageLayout layout)
     {
+        if (editLine is { } deleting && deleting.Zoom != zoom)
+            ResetForwardDelete();
         PageCanvas.Width = layout.Width * zoom;
         PageCanvas.Height = layout.Height * zoom;
         foreach (var (index, surface) in pageSurfaces)
@@ -385,7 +388,7 @@ public sealed partial class DocumentEditor
 
     private bool OwnsRender(PageInfo current, ContinuousPageLayout layout, ulong placementVersion,
         double renderZoom, double deviceScale, CancellationTokenSource request) =>
-        !closing && !request.IsCancellationRequested && ReferenceEquals(continuousPages, layout) &&
+        !closing && !DeferPageRaster && !request.IsCancellationRequested && ReferenceEquals(continuousPages, layout) &&
         layout.PlacementVersion == placementVersion && page is { } active &&
         active.Target == current.Target && active.FontGeneration == current.FontGeneration &&
         ViewZoom == renderZoom && !PinchOwnsViewport && (Root.XamlRoot?.RasterizationScale ?? 1) == deviceScale;
