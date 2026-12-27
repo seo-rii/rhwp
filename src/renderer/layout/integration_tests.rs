@@ -84,6 +84,7 @@ mod tests {
             source_hwp3_native: false,
             legacy_body_symbols: false,
             word_compat_target: false,
+            word_cell_trailing_spacing: false,
             word_spacing: Default::default(),
             source_program_projection_slots: Default::default(),
             unsubstituted_font_slots: Default::default(),
@@ -133,6 +134,7 @@ mod tests {
             page_index: 0,
             page_number: 0,
             page_number_restarted: false,
+            page_number_parity: None,
             section_index: 0,
             layout,
             column_contents: vec![ColumnContent {
