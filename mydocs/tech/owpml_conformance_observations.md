@@ -2,7 +2,7 @@
 kind: reference
 status: active
 canonical: mydocs/tech/owpml_conformance_observations.md
-last_verified: 2026-11-12
+last_verified: 2026-12-21
 ---
 
 # HWP/OWPML 정합 관찰 노트
@@ -16,16 +16,22 @@ last_verified: 2026-11-12
 > **모든 항목의 공통 경고**: OWPML 서면 스펙(Core/Header/Body/ParaList XML schema)과 실제 한컴
 > 익스포터·에디터 동작은 다르다. 아래는 "스펙이 이렇게 쓰여 있다"가 아니라 "실측 결과 이렇더라"다.
 
-## 1. HWPX `strikeout shape="3D"` — OWPML에 없는 값이 실제 파일의 기본 placeholder
+## 1. 글자 모양의 가운데 선과 비활성 취소선
 
-- **관찰**: 한컴오피스 HWPX 익스포터는 본문 `charPr`에 `<hh:strikeout shape="3D"/>`를
-  placeholder 기본값으로 채워 넣는 경우가 많다. `"3D"`는 OWPML `LineSym2`(표 27 선 종류) 열거에
-  유효한 값이 아니며, 한컴 뷰어도 이를 취소선으로 그리지 않는다.
-- **한컴 동작 의존**: 화이트리스트 방식 — 한컴이 실제 렌더링하는 `LineSym2` 13종만 취소선으로
-  인정하고, `"NONE"`·`"3D"`·미지값은 fail-closed(취소선 없음)로 처리해야 한다.
-- **근거**: `src/parser/hwpx/header.rs:22-39`(`is_real_strike_shape` 독스트링), `:742-748`.
-- **HWP5 쪽 동형 현상**: 바이너리에서도 취소선 없는 문자에 bit 18~20=1(기본값)이 박히고 실판별자는
-  모양 bit 26~29다 — `hwp_spec_errata.md` §34, PR #2258 실증.
+한/글 2024(13.0.0.4225)의 인쇄와 HWP 변환·HWPX 재저장을 대조했다.
+이 관찰은 `hh:charPr`의 `hh:underline`과 `hh:strikeout`에 적용한다.
+
+- 위치 `CENTER`와 독립 취소선은 서로 다른 저장 속성이다. 둘 다 켠 경우 가운데 선의 색과 모양만 인쇄한다.
+  편집기에서는 두 속성을 유지하므로 가운데 선을 끄면 원래 취소선이 드러난다. 한/글이 HWP를 거쳐
+  HWPX로 다시 저장한 문서는 표시되는 가운데 선을 취소선 하나로 정리했다.
+- 보존한 Core XML 스키마의 `LineType2`와 한컴 [공개 모델의 LINETYPE2](https://github.com/hancom-io/hwpx-owpml-model/blob/1453388472c703a4b299a0834f425cdac16644b9/OWPML/Class/enumdef.h#L134-L172)는
+  열거 범위가 다르다. 공개 모델과 한/글 저장본에서 이중 물결선은 `DOUBLEWAVE`이다.
+  이전 rhwp 표기 `DOUBLE_WAVE`도 읽는다. 파선은 `DOT`(HWP 모양 1), 점선은 `DASH`(모양 2)였다.
+- 공개 모델은 `3D`도 열거한다. 한/글이 취소선 없는 글자에 기록한 `3D`는 인쇄되지 않았다.
+  `NONE`, `3D`, 알 수 없는 값은 취소선을 켜지 않는다. 실제 선 13종의 변환표는
+  [line_shape.rs](../../src/serializer/hwpx/char_shape_tables/line_shape.rs)를 참조한다.
+
+[HWP 비트 대조](hwp_spec_errata.md#character-lines) · [#10416 검증 결과](../report/task_m100_10416_report.md)
 
 ## 2. OWPML `LineType3` 리터럴 — 스펙 표기와 rhwp 내부 이름이 달라 탭 리더가 유실
 
@@ -204,10 +210,27 @@ last_verified: 2026-11-12
   갱신하는 것은 별도 단계다. 원본 fallback으로 모든 저장 줄 경계를 재현한 경우에만
   기존 공통 프레임이 새 줄과 후속 문단 원점을 함께 발행한다. 단위가 다르거나 줄 수가
   줄었다는 이유만으로 저장 캐시를 일괄 폐기하지 않는다.
-- **근거**: [작업 기록](../working/task_m100_7754_stage2.md),
+- **근거**: [작업 기록](../working/archives/task_m100_7754_stage2.md),
   [공식 로컬 Core 스키마](<../manual/OWPML SCHEMA/Core XML schema.xml>),
   `src/parser/hwpx/header.rs`와 `src/renderer/composer/stored_margin_context.rs`.
   이 관찰은 독립 단위·Print 계약의 입증이며, 해당 문서의 최종 전쪽 시각 통과 선언이 아니다.
+
+## 20. 그림 아래에 단색을 둔 BorderFill
+
+[Core XML 스키마](<../manual/OWPML SCHEMA/Core XML schema.xml>)의 `FillBrushType`(646~890행)은
+`xs:choice`로 자식 하나를 받는다. 반면 [한컴 공개 모델](https://github.com/hancom-io/hwpx-owpml-model/blob/1453388472c703a4b299a0834f425cdac16644b9/OWPML/Class/Core/FillBrushType.cpp#L47-L119)은
+같은 객체 목록에 `winBrush`와 `imgBrush`를 각각 넣고 종류별로 조회한다.
+
+한/글 11.0.0.8227이 저장한 XML 1.4 문서 `samples/hwpx/opengov/36382669_*.hwpx`의
+SHA-256은 `0f2ae84c476985c6966a1950b8339d339b5099dc3d3d7bc915e7a99823edc524`다.
+`Contents/header.xml`의 63번은 같은 `fillBrush` 안에 흰색 `winBrush`와 `TOTAL` 방식의
+`imgBrush`(`image2`)를 순서대로 담는다. 47번에는 `imgBrush`(`image1`)만 있다.
+[한컴 인쇄본](../../pdf/issue7702/36382669_instructor_selection_result-2024.pdf) 1쪽에서
+두 그림의 배치를 확인했다. 흰 바탕의 유무는 원본 XML로 구분한다.
+
+[HWP 5 표본과 저장 검증](../../pdf/docs1095/1057198.md)에서도 그림과 단색이 함께 있으면
+두 요소의 순서를 유지한다. 그림만 있거나 편집으로 채움을 지운 경우에는 바탕색을 추가하지 않는다.
+다른 채움 조합과 스키마 전체에 이 관찰을 일반화하지 않는다.
 
 ## 이 문서가 하지 않는 것
 

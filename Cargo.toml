@@ -2,7 +2,7 @@
 rust-version = "1.93.1"
 publish = ["crates-io"]
 name = "rhwp"
-version = "0.9.1"
+version = "0.9.3"
 edition = "2021"
 description = "HWP/HWPX document engine for Rust applications, WebAssembly, and CLI automation"
 license = "MIT"
@@ -16,17 +16,48 @@ include = [
     "/Cargo.lock",
     "/build.rs",
     "/src/**",
+    # 저장소 전용 회귀 자료와 cfg(test) 모듈만 제외한다. source-policy.json과 순서를 맞춘다.
+    "!/src/renderer/equation/fixtures/**",
+    "!/src/agent/dsel/eval_tests.rs",
+    "!/src/diagnostics/layout_anomaly/tests/empty_carrier_off_canvas.rs",
+    "!/src/diagnostics/layout_anomaly/tests/layout_anomaly_tests.rs",
+    "!/src/emf/tests.rs",
+    "!/src/model/control/parameter_list_codec_tests.rs",
+    "!/src/model/control/tests.rs",
+    "!/src/model/paragraph/tests.rs",
+    "!/src/model/table/tests.rs",
+    "!/src/paint/builder/tests.rs",
+    "!/src/parser/body_text/tests.rs",
+    "!/src/parser/control/tests.rs",
+    "!/src/renderer/composer/lineseg_compare_tests.rs",
+    "!/src/renderer/composer/re_sample_gen.rs",
+    "!/src/renderer/composer/tests.rs",
+    "!/src/renderer/equation/parser_latex_compat_tests.rs",
+    "!/src/renderer/equation/tokenizer/tests.rs",
+    "!/src/renderer/layout/column_width_contract_tests.rs",
+    "!/src/renderer/layout/integration_tests.rs",
+    "!/src/renderer/layout/tests.rs",
+    "!/src/renderer/pagination/tests.rs",
+    "!/src/renderer/style_resolver/tests.rs",
+    "!/src/renderer/svg/tests.rs",
+    "!/src/serializer/cfb_writer/tests.rs",
+    "!/src/serializer/control/tests.rs",
+    "!/src/serializer/doc_info/tests.rs",
+    "!/src/wasm_api/tests/issue_7813_deferred_pagination.rs",
+    "!/src/wasm_api/tests.rs",
     "/LICENSE",
-    "/README.md",
-    "/README_EN.md",
     "/THIRD_PARTY_LICENSES.md",
     "/llms.txt",
     "/saved/blank2010.hwp",
     "/assets/fonts/enclosed-pua-metrics.json",
     "/assets/fonts/LatinModernMath-VariableOutline-subset.otf",
     "/assets/fonts/MANIFEST-RHWP-LMM-VariableOutline.txt",
-    "/assets/fonts/licenses/**",
+    "/assets/fonts/licenses/*.txt",
+    "/assets/fonts/licenses/*.md",
+    "/assets/fonts/licenses/font-notices.json",
+    "/assets/fonts/licenses/HappinessSans-LICENSE.pdf",
     "/assets/native-skia/RHWPParagraphMark-Regular.ttf",
+    "/scripts/generate-paragraph-mark-font.py",
     "/assets/font-rules/font_rule_registry_v2.json",
     "/data/font-metrics/nimbus-roman/**",
     "/mydocs/manual/agent_knowledge_map.md",
@@ -275,15 +306,15 @@ path = "tests/overflow_cell_baseline.rs"
 [dependencies]
 chrono = "0.4"
 rhwp-codec-resource = { path = "vendor/rhwp-codec-resource", version = "=0.1.1" }
-rhwp-contracts = { path = "crates/rhwp-contracts", version = "0.1.0" }
-rhwp-ooxml-chart = { path = "crates/rhwp-ooxml-chart", version = "0.1.1" }
-rhwp-password-crypto = { path = "crates/rhwp-password-crypto", version = "0.1.0" }
-pdf_oxide = { package = "rhwp-pdf-import-backend", path = "vendor/rhwp-pdf-import-backend", version = "=0.3.78-rhwp.2", default-features = false, optional = true }
+rhwp-contracts = { path = "crates/rhwp-contracts", version = "0.1.1" }
+rhwp-ooxml-chart = { path = "crates/rhwp-ooxml-chart", version = "0.1.3" }
+rhwp-password-crypto = { path = "crates/rhwp-password-crypto", version = "0.1.1" }
+pdf_oxide = { package = "rhwp-pdf-import-backend", path = "vendor/rhwp-pdf-import-backend", version = "=0.3.78-rhwp.3", default-features = false, optional = true }
 # pdf_oxide 0.3.78's DocumentIR initializer is incompatible with office_oxide 0.1.13.
 # Keep the compatibility constraint for library consumers that do not use our lockfile.
 office_oxide = { version = "=0.1.9", default-features = false, optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
-cfb = "0.16"
+cfb = "0.17"
 crc32fast = "1"
 des = "0.9"
 flate2 = "1.0"
@@ -359,7 +390,10 @@ console_error_panic_hook = { version = "0.1", optional = true }
 subsecond = { version = "=0.7.10", optional = true }
 
 [features]
-default = ["console_error_panic_hook", "pdf-import", "pdf-jbig2", "pdf-jpeg2000", "pdf-icc", "wasm-api"]
+default = ["console_error_panic_hook", "pdf-import", "pdf-jbig2", "pdf-jpeg2000", "pdf-icc", "wasm-api", "native-webfont-download"]
+# native에서 웹 글꼴을 내려받는 경로(ureq, HTTP/TLS). 끄면 검증된 캐시만 쓰고 네트워크 연결을 열지 않는다.
+# 오프라인·샌드박스 환경에 넣어 쓰는 경우 `default-features = false`로 빼고 빌드할 수 있다.
+native-webfont-download = ["dep:ureq"]
 pdf-import = ["dep:pdf_oxide", "pdf_oxide/legacy-crypto", "dep:office_oxide", "dep:tiny-skia"]
 pdf-icc = ["pdf-import", "pdf_oxide/icc-qcms"]
 pdf-jbig2 = ["pdf-import", "pdf_oxide/jbig2"]
@@ -372,10 +406,12 @@ pdf-jpeg2000 = ["pdf-import", "pdf_oxide/jpeg2000"]
 # 기본값을 끈 Rust 소비자가 `wasm_api`를 쓰려면 `wasm-api`를 명시적으로 켠다.
 # Cargo feature는 합쳐지므로 다른 의존성이 이 feature를 켜면 다시 포함된다.
 wasm-api = ["dep:wasm-bindgen"]
-native-skia = ["dep:skia-safe", "dep:icy_sixel"]
-# Host-owned Linux GL context/FBO adapter. Default and native-skia stay CPU-only.
+native-skia = ["dep:skia-safe", "dep:icy_sixel", "image/webp"]
+# Host-owned Linux GL / Android GLES context/FBO adapter. CPU defaults stay unchanged.
 native-skia-gl = ["native-skia", "skia-safe/gl"]
-# Host-owned Metal device/queue/texture adapter, compiled only on macOS.
+# Host-owned Ganesh Vulkan context and surface. The host submits and presents.
+native-skia-vulkan = ["native-skia", "skia-safe/ganesh", "skia-safe/vulkan"]
+# Host-owned Metal device/queue/texture adapter for macOS and iOS.
 native-skia-metal = ["native-skia", "skia-safe/ganesh", "skia-safe/metal"]
 # Explicit Windows D3D12/Ganesh producer; CPU/default builds do not enable it.
 native-skia-d3d = ["native-skia", "skia-safe/d3d", "dep:windows"]
@@ -390,19 +426,20 @@ libc = "0.2"
 # PDF 내보내기·SVG 웹폰트 부분집합 (네이티브 전용)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # #8174: root patch는 외부 Rust 소비자에게 전달되지 않는다. 보정 fork를 직접 연결한다.
-svg2pdf = { package = "rhwp-svg2pdf", path = "vendor/svg2pdf", version = "=0.13.0-rhwp.1" }
+svg2pdf = { package = "rhwp-svg2pdf", path = "vendor/svg2pdf", version = "=0.13.0-rhwp.3" }
 usvg = "0.45"
 pdf-writer = "0.12"
+rayon = "1.12"
 read-fonts = "0.47"
 skera = "0.10"
-skia-safe = { version = "0.157.0", optional = true, default-features = false, features = ["binary-cache", "embed-icudtl", "pdf", "textlayout"] }
+skia-safe = { version = "0.158.0", optional = true, default-features = false, features = ["binary-cache", "embed-icudtl", "pdf", "textlayout"] }
 icy_sixel = { version = "=0.7.0", optional = true }
-ureq = "3.3.0"
+ureq = { version = "3.3.0", optional = true }
 wuff = "0.2.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# Same COM types/version as skia-safe 0.156's D3D backend.
-windows = { version = "=0.62.2", optional = true, default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+# Same COM types/version as the pinned skia-safe D3D backend.
+windows = { version = "=0.62.2", optional = true, default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_Threading"] }
 
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -420,6 +457,8 @@ web-sys = { version = "0.3", features = [
     "CanvasGradient",
     "CanvasPattern",
     "HtmlCanvasElement",
+    "OffscreenCanvas",
+    "OffscreenCanvasRenderingContext2d",
     "HtmlImageElement",
     "ImageData",
     "TextMetrics",
@@ -444,6 +483,8 @@ sha2 = "0.11"
 # [#5382] M04-3 HWP5 왕복 property. 기존 run step 만 조합한다. 왕복 본체는 통합 시험.
 # [#5388] M04-4 왕복 property CI 배선. 문서 IrDiff-0 본체는 M04-2/3.
 proptest = "1.6"
+# [#10839] CLI와 통합 검사가 직접 생성한 임시 폴더의 수명을 관리한다.
+tempfile = "3.27"
 
 # ── Clippy 린트 정책 ──
 # 리팩토링(타스크 142) 각 단계 완료 시 allow → warn → deny 전환
@@ -577,6 +618,10 @@ path = "tools/fixture_generators/build_side_by_side_photo_cell_fixture.rs"
 [[example]]
 name = "build_square_floor_empty_lead_fixture"
 path = "tools/fixture_generators/build_square_floor_empty_lead_fixture.rs"
+
+[[example]]
+name = "build_cell_tac_picture_rows_fixture"
+path = "tools/fixture_generators/build_cell_tac_picture_rows_fixture.rs"
 
 [[example]]
 name = "build_square_stamp_cell_fixture"

@@ -276,6 +276,17 @@ impl DocumentCore {
                 Some(Control::Picture(pic)) => pic,
                 _ => return Ok(()),
             };
+            // #9749: front/behind pictures remain anchored to the cell, but
+            // do not reserve its text-flow height. Hangul retains flowWithText.
+            if !pic.common.treat_as_char
+                && matches!(
+                    pic.common.text_wrap,
+                    crate::model::shape::TextWrap::InFrontOfText
+                        | crate::model::shape::TextWrap::BehindText
+                )
+            {
+                return Ok(());
+            }
             let take_place_flow_offset = Self::take_place_picture_flow_offset(pic);
             if table.common.treat_as_char {
                 if let Some(flow_offset) = take_place_flow_offset {
@@ -469,6 +480,30 @@ impl DocumentCore {
         col_count: u16,
         options: &super::TableCreationOptions,
     ) -> Result<String, HwpError> {
+        self.create_block_table(
+            section_idx,
+            para_idx,
+            char_offset,
+            row_count,
+            col_count,
+            options,
+            None,
+        )
+    }
+
+    /// 글자처럼 취급하지 않는 표를 만든다. `row_heights_hu` 는 글자처럼 취급하는 표와 같이
+    /// 글 한 줄이 들어가는 높이보다 작으면 그 높이로 올린다.
+    #[allow(clippy::too_many_arguments)]
+    fn create_block_table(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        char_offset: usize,
+        row_count: u16,
+        col_count: u16,
+        options: &super::TableCreationOptions,
+        row_heights_hu: Option<&[u32]>,
+    ) -> Result<String, HwpError> {
         use crate::model::paragraph::{CharShapeRef, LineSeg};
         use crate::model::style::{
             BorderFill, BorderLine, BorderLineType, CenterLine, DiagonalLine, Fill,
@@ -527,8 +562,25 @@ impl DocumentCore {
         let inherited_line = creation_line::for_cursor(self, section_idx, para_idx, shape_offset);
         let rendered_row_height: u32 =
             cell_pad.top as u32 + inherited_line.line_height.max(0) as u32 + cell_pad.bottom as u32;
+        let row_heights: Option<Vec<u32>> = row_heights_hu.map(|heights| {
+            heights
+                .iter()
+                .map(|h| (*h).max(rendered_row_height))
+                .collect()
+        });
         let total_width: u32 = col_widths.iter().sum();
-        let total_height = rendered_row_height * row_count as u32;
+        let total_height = match &row_heights {
+            Some(heights) => heights
+                .iter()
+                .try_fold(0u32, |sum, h| sum.checked_add(*h))
+                .filter(|sum| *sum <= i32::MAX as u32)
+                .ok_or_else(|| {
+                    HwpError::RenderError(
+                        "행 높이 합계는 2147483647 HWPUNIT 이하여야 합니다".into(),
+                    )
+                })?,
+            None => rendered_row_height * row_count as u32,
+        };
 
         // BorderFill: 실선 테두리가 있는 기존 항목 재사용, 없으면 새로 생성
         let cell_border_fill_id = {
@@ -591,6 +643,9 @@ impl DocumentCore {
         // 셀 목록 생성
         let mut cells = Vec::with_capacity((row_count as usize) * (col_count as usize));
         for r in 0..row_count {
+            let cell_height = row_heights
+                .as_ref()
+                .map_or(cell_height, |heights| heights[usize::from(r)]);
             for c in 0..col_count {
                 let col_width = col_widths[usize::from(c)];
                 let mut cell = Cell::new_empty(c, r, col_width, cell_height, cell_border_fill_id);
@@ -618,10 +673,7 @@ impl DocumentCore {
                     }
                     // line_segs 보정: new_empty()의 기본 LineSeg는 line_height=0이므로 항상 교체
                     let seg_w = (col_width as i32) - 141 - 141; // 셀 폭 - 좌우 패딩
-                    cp.line_segs = vec![LineSeg {
-                        segment_width: seg_w,
-                        ..inherited_line.clone()
-                    }];
+                    creation_line::initialize_cell(cp, &inherited_line, seg_w);
                 }
                 // raw_list_extra: 빈 벡터 (cell.width 필드가 LIST_HEADER에 직렬화됨)
                 cell.raw_list_extra = Vec::new();
@@ -636,10 +688,13 @@ impl DocumentCore {
         // 바이트 레이아웃: flags(4) + v_offset(4) + h_offset(4) + width(4) + height(4)
         //                 + z_order(4) + margin_l(2) + margin_r(2) + margin_t(2) + margin_b(2)
         //                 + instance_id(4) = 36바이트 (+ 여유 2바이트 = 38)
-        // vert=Para(2), horz=Para(3), wrap=TopAndBottom(1)
+        // vert=Para(2), horz=Column(2), wrap=TopAndBottom(1) — 한컴 새 표의 기준이고 아래 `attr`과 같다.
         // width_criterion=Absolute(4), height_criterion=Absolute(2)
         // 새 표의 기본 번호 종류는 TABLE이다. 캡션의 존재가 번호 범주를 정하지 않는다.
-        let flags: u32 = (2 << 3) | (3 << 8) | (4 << 15) | (2 << 18) | (1 << 21) | (2 << 26);
+        // bit 13: 본문 영역 안으로 제한(`flow_with_text`). 한글 새 표의 기본값이고 아래 `attr`에도 켜져 있다.
+        // 빠지면 한글이 쪽 끝 표를 각주 위에 겹쳐 그린다(scaffold 표의 #8520과 같다).
+        let flags: u32 =
+            (2 << 3) | (2 << 8) | (1 << 13) | (4 << 15) | (2 << 18) | (1 << 21) | (2 << 26);
         let outer_margin: i16 = 283; // ~1mm
         let mut raw_ctrl_data = vec![0u8; 38];
         raw_ctrl_data[common_obj_offsets::FLAGS].copy_from_slice(&flags.to_le_bytes());
@@ -654,6 +709,7 @@ impl DocumentCore {
             .copy_from_slice(&outer_margin.to_le_bytes());
         raw_ctrl_data[common_obj_offsets::INSTANCE_ID].copy_from_slice(&instance_id.to_le_bytes());
 
+        let repeat_header = options.repeat_header.unwrap_or(true);
         let mut table = Table {
             attr: 0x082A2210, // 한컴 기본값 (blank_h_saved.hwp)
             row_count,
@@ -670,13 +726,10 @@ impl DocumentCore {
             zones: Vec::new(),
             cells,
             cell_grid: Vec::new(),
-            page_break: if options.repeat_header.is_some() {
-                // HWPX CELL은 저장소 공통 IR의 RowBreak에 대응한다.
-                TablePageBreak::RowBreak
-            } else {
-                TablePageBreak::None
-            },
-            repeat_header: options.repeat_header.unwrap_or(false),
+            // 한컴 새 표는 쪽 경계에서 나누고 제목 줄을 반복한다. HWPX CELL은 저장소 공통 IR의
+            // RowBreak에 대응한다. 제목 셀 표시는 옵션으로 청한 때에만 켠다(한컴 새 표는 0).
+            page_break: TablePageBreak::RowBreak,
+            repeat_header,
             caption: None,
             common: crate::model::shape::CommonObjAttr {
                 attr: flags,
@@ -689,9 +742,10 @@ impl DocumentCore {
                 },
                 instance_id,
                 treat_as_char: false,
+                flow_with_text: true,
                 text_wrap: crate::model::shape::TextWrap::TopAndBottom,
                 vert_rel_to: crate::model::shape::VertRelTo::Para,
-                horz_rel_to: crate::model::shape::HorzRelTo::Para,
+                horz_rel_to: crate::model::shape::HorzRelTo::Column,
                 vert_align: crate::model::shape::VertAlign::Top,
                 horz_align: crate::model::shape::HorzAlign::Left,
                 width: total_width,
@@ -704,12 +758,12 @@ impl DocumentCore {
             outer_margin_bottom: 283,
             raw_ctrl_data,
             raw_ctrl_seal: None,
-            raw_table_record_attr: options.repeat_header.map_or(0x00000006, |repeat| {
-                // 새 표도 HWP5 저장기의 raw TABLE 레코드 우선 계약을 지킨다.
-                2 | (u32::from(repeat) << 2) // HWPX CELL (HWP5 RowBreak) + repeatHeader
-            }),
+            // 새 표도 HWP5 저장기의 raw TABLE 레코드 우선 계약을 지킨다.
+            // HWPX CELL (HWP5 RowBreak) + repeatHeader
+            raw_table_record_attr: 2 | (u32::from(repeat_header) << 2),
             // [#3570] 한컴은 TABLE 레코드를 zone 개수까지만 쓴다 — 여분 2바이트 없음.
             raw_table_record_extra: Vec::new(),
+            hwpx_label: None,
             layout_page_break_cache: Default::default(),
         };
         table.rebuild_grid();
@@ -919,7 +973,7 @@ impl DocumentCore {
         inherited_line: crate::model::paragraph::LineSeg,
         anchor: InlineTableAnchor,
     ) -> Result<(crate::model::table::Table, bool), HwpError> {
-        use crate::model::paragraph::{CharShapeRef, LineSeg};
+        use crate::model::paragraph::CharShapeRef;
         use crate::model::style::{
             BorderFill, BorderLine, BorderLineType, CenterLine, DiagonalLine, Fill,
         };
@@ -1023,10 +1077,7 @@ impl DocumentCore {
                         cp.raw_header_extra = rhe;
                     }
                     let seg_w = (col_w as i32) - 141 - 141;
-                    cp.line_segs = vec![LineSeg {
-                        segment_width: seg_w,
-                        ..inherited_line.clone()
-                    }];
+                    creation_line::initialize_cell(cp, &inherited_line, seg_w);
                 }
                 cell.raw_list_extra = Vec::new();
                 cells.push(cell);
@@ -1100,6 +1151,7 @@ impl DocumentCore {
             raw_table_record_attr: 0x04000006,
             // [#3570] 한컴은 TABLE 레코드를 zone 개수까지만 쓴다 — 여분 2바이트 없음.
             raw_table_record_extra: Vec::new(),
+            hwpx_label: None,
             layout_page_break_cache: Default::default(),
         };
         table.rebuild_grid();
@@ -1144,12 +1196,21 @@ impl DocumentCore {
         }
 
         if !treat_as_char {
-            return self.create_table_native(
+            // 개수가 행·열 수와 다르면 글자처럼 취급하는 표와 같이 기본 크기를 쓴다.
+            let column_widths = col_widths_hu
+                .filter(|widths| widths.len() == usize::from(col_count))
+                .map(|widths| super::TableColumnWidths::Absolute(widths.to_vec()));
+            return self.create_block_table(
                 section_idx,
                 para_idx,
                 char_offset,
                 row_count,
                 col_count,
+                &super::TableCreationOptions {
+                    column_widths,
+                    ..Default::default()
+                },
+                row_heights_hu.filter(|heights| heights.len() == usize::from(row_count)),
             );
         }
 
@@ -1678,7 +1739,7 @@ impl DocumentCore {
 
         // page_hint부터 뒤쪽 탐색
         // [#4117] hover 경로가 이 질의를 표 진입마다 부르므로, 캐시 히트에서
-        // 트리 전체를 clone 하는 build_page_tree_cached 대신 참조로 읽는다.
+        // with_page_tree_cached로 쪽 트리를 빌려 읽는다.
         let mut found = false;
         for page_num in start..total_pages {
             let found_here = self.with_page_tree_cached(page_num as u32, |tree| {
@@ -1826,7 +1887,7 @@ impl DocumentCore {
             restrict_enabled_by_this_call || json_i32(props_json, "vertOffset").is_some();
         let caption_styles = self.resolve_render_styles();
         let (dpi, hwp3_layout) = (self.dpi, self.document.layout_profile().hwp3_layout());
-        let caption_changed = {
+        let (caption_changed, reflow_inline) = {
             let section = self.document.sections.get_mut(section_idx).ok_or_else(|| {
                 HwpError::RenderError(format!("구역 인덱스 {} 범위 초과", section_idx))
             })?;
@@ -1854,7 +1915,15 @@ impl DocumentCore {
                 }
             };
             let had_caption = pic.caption.is_some();
+            let was_inline = pic.common.treat_as_char;
+            let old_size = (pic.common.width, pic.common.height);
             let caption_width_before = super::picture::picture_caption_text_width(pic);
+            let locked = serde_json::from_str::<serde_json::Value>(props_json)
+                .ok()
+                .and_then(|props| props.get("locked").and_then(serde_json::Value::as_bool));
+            if let Some(locked) = locked {
+                pic.set_locked(locked);
+            }
             let caption_created = Self::apply_picture_props_inner(pic, props_json);
             Self::apply_picture_caption_text(pic, props_json, &caption_styles, dpi, hwp3_layout)?;
             super::picture::reflow_picture_caption_if_width_changed(
@@ -1864,7 +1933,10 @@ impl DocumentCore {
                 dpi,
                 hwp3_layout,
             );
-            caption_created || (had_caption && pic.caption.is_none())
+            let caption_changed = caption_created || (had_caption && pic.caption.is_none());
+            let reflow_inline = was_inline != pic.common.treat_as_char
+                || (was_inline && old_size != (pic.common.width, pic.common.height));
+            (caption_changed, reflow_inline)
         };
         if caption_changed {
             crate::parser::assign_auto_numbers(&mut self.document);
@@ -1885,7 +1957,23 @@ impl DocumentCore {
             inner_control_idx,
         )?;
         section.raw_stream = None;
-        self.recompose_section(section_idx);
+        if reflow_inline {
+            let cell_para_idx = path.last().unwrap().2;
+            self.reflow_cell_paragraph_by_path(section_idx, parent_para_idx, &path, cell_para_idx);
+            self.recalculate_cell_paragraph_vpos_by_path(
+                section_idx,
+                parent_para_idx,
+                &path,
+                cell_para_idx,
+                None,
+            );
+            self.mark_cell_control_dirty(section_idx, parent_para_idx, path[0].0);
+        }
+        if caption_changed {
+            self.recompose_section(section_idx);
+        } else {
+            self.recompose_edited_hosts(section_idx, [parent_para_idx]);
+        }
         self.paginate_if_needed();
         self.invalidate_page_tree_cache();
         let outer_table_ctrl = path.first().unwrap().0;

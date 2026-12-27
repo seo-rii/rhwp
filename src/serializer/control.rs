@@ -110,7 +110,18 @@ pub fn serialize_control(
                 &serialize_char_overlap(co),
             ));
         }
-        Control::Equation(eq) => serialize_equation_control(eq, level, records),
+        Control::Equation(eq) => {
+            match serialize_equation_control(
+                eq,
+                level,
+                ctrl_data_record,
+                records,
+                &crate::storage::Unbounded,
+            ) {
+                Ok(()) => return,
+                Err(never) => match never {},
+            }
+        }
         Control::Field(f) => {
             // 필드 컨트롤 직렬화 (표 154)
             // ctrl_id(4) + 속성(4) + 기타속성(1) + command_len(2) + command(가변) + id(4)
@@ -275,6 +286,9 @@ pub(crate) fn try_serialize_control<S: crate::storage::Storage>(
 ) -> Result<(), S::Error> {
     let insert_pos = records.len();
     match ctrl {
+        Control::Equation(eq) => {
+            return serialize_equation_control(eq, level, ctrl_data_record, records, storage);
+        }
         Control::Table(table) => try_serialize_table(table, level, records, storage)?,
         Control::Picture(picture) => {
             return try_serialize_picture_control(
@@ -333,7 +347,7 @@ enum ControlPayload<'a> {
     PageBorder(&'a PageBorderFill),
     HeaderFooterList(ListHeaderFields),
     Common(&'a CommonObjAttr),
-    Table(&'a Table),
+    Table(&'a Table, &'a [i16]),
     Cell(&'a Cell),
     CellExtra(&'a Cell),
     Caption(&'a Caption),
@@ -353,7 +367,7 @@ impl super::byte_writer::BinaryProducer for ControlPayload<'_> {
             Self::PageBorder(value) => write_serialize_page_border_fill(value, writer),
             Self::HeaderFooterList(value) => write_header_footer_list_header(value, writer),
             Self::Common(value) => write_serialize_common_obj_attr(value, writer),
-            Self::Table(value) => write_serialize_table_record(value, writer),
+            Self::Table(value, row_sizes) => write_serialize_table_record(value, row_sizes, writer),
             Self::Cell(value) => write_cell_list(value, writer),
             Self::CellExtra(value) => write_cell_list_extra(value, writer),
             Self::Caption(value) => write_caption_list(value, writer),
@@ -873,7 +887,7 @@ fn write_column_def<W: std::io::Write>(
             w.write_i16(gap)?;
         }
     } else {
-        // same_width=true: [gap(2)] [attr2(2)]
+        // 너비 동일 또는 기본 단 정의(0단): [gap(2)] [attr2(2)]
         w.write_i16(cd.spacing)?;
         w.write_u16(0)?; // attr2
     }
@@ -921,7 +935,24 @@ fn try_serialize_table<S: crate::storage::Storage>(
     let ctrl_data: &[u8] = if !table.raw_ctrl_data.is_empty() && raw_permitted {
         &table.raw_ctrl_data
     } else {
-        composed_common = storage.binary(&ControlPayload::Common(&table.common))?;
+        // #8114. 새 단일 칸 표에서만 비어 있는 공통 크기를 셀 크기로 채운다.
+        let mut common = std::borrow::Cow::Borrowed(&table.common);
+        if let [cell] = table.cells.as_slice() {
+            if table.row_count == 1
+                && table.col_count == 1
+                && table.common.attr == 0
+                && table.common.width == 0
+                && table.common.height == 0
+                && table.raw_ctrl_data.is_empty()
+                && cell.width > 0
+                && cell.height > 0
+            {
+                let generated = common.to_mut();
+                generated.width = cell.width;
+                generated.height = cell.height;
+            }
+        }
+        composed_common = storage.binary(&ControlPayload::Common(&common))?;
         &composed_common
     };
     // [일곱 번째 계약] 개체 공통 속성 attr **bit 29 = 캡션 존재 플래그**. 한글 2022 는
@@ -940,6 +971,21 @@ fn try_serialize_table<S: crate::storage::Storage>(
         try_serialize_caption(caption, level + 1, records, storage)?;
     }
 
+    // A newly constructed table has no original TABLE record. Its row cache
+    // is derived from actual cell starts, including rows covered by spans.
+    let synthesized_sizes = if table.raw_ctrl_data.is_empty() && !table.cells.is_empty() {
+        let mut counts = storage.vec(table.row_count as usize)?;
+        counts.resize(table.row_count as usize, 0u16);
+        for cell in &table.cells {
+            if let Some(count) = counts.get_mut(cell.row as usize) {
+                *count = count.saturating_add(1);
+            }
+        }
+        Some(storage.collect(counts.into_iter().map(|count| count as i16))?)
+    } else {
+        None
+    };
+    let row_sizes = synthesized_sizes.as_deref().unwrap_or(&table.row_sizes);
     // HWPTAG_TABLE 레코드
     storage.push(
         records,
@@ -947,7 +993,7 @@ fn try_serialize_table<S: crate::storage::Storage>(
             tag_id: tags::HWPTAG_TABLE,
             level: level + 1,
             size: 0,
-            data: storage.binary(&ControlPayload::Table(table))?,
+            data: storage.binary(&ControlPayload::Table(table, row_sizes))?,
         },
     )?;
 
@@ -988,11 +1034,12 @@ fn table_record_attr(table: &Table) -> u32 {
 }
 
 fn serialize_table_record(table: &Table) -> Vec<u8> {
-    plain_control_payload(ControlPayload::Table(table))
+    plain_control_payload(ControlPayload::Table(table, &table.row_sizes))
 }
 
 fn write_serialize_table_record<W: std::io::Write>(
     table: &Table,
+    row_sizes: &[i16],
     w: &mut ByteWriter<W>,
 ) -> std::io::Result<()> {
     w.write_u32(table_record_attr(table))?;
@@ -1008,8 +1055,8 @@ fn write_serialize_table_record<W: std::io::Write>(
     w.write_i16(table.padding.bottom)?;
 
     // 행별 셀 수 (HWP 스펙: UINT16[NRows])
-    for &h in &table.row_sizes {
-        w.write_i16(h)?;
+    for &count in row_sizes {
+        w.write_i16(count)?;
     }
 
     w.write_u16(table.border_fill_id)?;
@@ -1196,13 +1243,13 @@ fn write_caption_list<W: std::io::Write>(
     // LIST_HEADER 공통 (8바이트: n_para + list_attr + width_ref)
     let n_paragraphs = caption.paragraphs.len() as u16;
     w.write_u16(n_paragraphs)?;
-    // list_attr: bit 21~22 = 세로 정렬 (Left/Right 캡션용)
+    // list_attr: bit 19~20 = 줄바꿈 방식, bit 21~22 = 세로 정렬 (Left/Right 캡션용)
     let vert_align_bits: u32 = match caption.vert_align {
         CaptionVertAlign::Top => 0,
         CaptionVertAlign::Center => 1,
         CaptionVertAlign::Bottom => 2,
     };
-    let list_attr: u32 = vert_align_bits << 21;
+    let list_attr: u32 = (u32::from(caption.line_wrap) & 0x03) << 19 | vert_align_bits << 21;
     w.write_u32(list_attr)?;
     w.write_u16(0)?; // width_ref
 
@@ -1566,6 +1613,48 @@ fn serialize_picture_control(
     }
 }
 
+// #8114. 기본 모델에 크기와 내장 이미지 픽셀 수만 채워 만든 그림에는
+// 프레임이 없다. 명시적으로 저장된 좌표와 자르기, 변환 행렬은 그대로 둔다.
+fn embedded_picture_frame(pic: &Picture) -> Option<Picture> {
+    let shape = &pic.shape_attr;
+    let (width, height) = pic.img_dim;
+    let frame = &pic.common;
+    if pic.image_attr.bin_data_id == 0
+        || pic.image_attr.external_path.is_some()
+        || frame.attr != 0
+        || frame.width == 0
+        || frame.height == 0
+        || frame.width > i32::MAX as u32
+        || frame.height > i32::MAX as u32
+        || width == 0
+        || height == 0
+        || width > i32::MAX as u32 / 75
+        || height > i32::MAX as u32 / 75
+        || shape.local_file_version != 0
+        || shape.original_width != 0
+        || shape.original_height != 0
+        || shape.current_width != 0
+        || shape.current_height != 0
+        || !shape.raw_rendering.is_empty()
+        || !pic.raw_picture_extra.is_empty()
+        || pic.hwpx_zero_img_rect
+        || pic.border_x != [0; 4]
+        || pic.border_y != [0; 4]
+        || [pic.crop.left, pic.crop.top, pic.crop.right, pic.crop.bottom] != [0; 4]
+    {
+        return None;
+    }
+    let geometry =
+        Picture::from_embedded_image(frame.clone(), pic.image_attr.bin_data_id, width, height);
+    let mut saved = pic.clone();
+    saved.shape_attr = geometry.shape_attr;
+    saved.border_x = geometry.border_x;
+    saved.border_y = geometry.border_y;
+    saved.crop = geometry.crop;
+    saved.img_dim = geometry.img_dim;
+    Some(saved)
+}
+
 fn try_serialize_picture_control<S: crate::storage::Storage>(
     pic: &Picture,
     level: u16,
@@ -1573,6 +1662,8 @@ fn try_serialize_picture_control<S: crate::storage::Storage>(
     records: &mut Vec<Record>,
     storage: &S,
 ) -> Result<(), S::Error> {
+    let generated = embedded_picture_frame(pic);
+    let pic = generated.as_ref().unwrap_or(pic);
     let drop_cap = pic.common.drop_cap_style.hwp5_ctrl_data();
     let (header_data, component_data) = shape_ctrl_data(
         &pic.common,
@@ -2056,9 +2147,24 @@ fn try_serialize_shape_control<S: crate::storage::Storage>(
         ctrl_data_record,
         drop_cap.as_ref().map(|p| p.as_slice()),
     );
+    let logical_margin = common.margin;
+    let physical_margin = crate::model::shape::shadow::hwp_margin(shape);
+    let shadowed;
+    let common = if physical_margin != common.margin {
+        shadowed = crate::model::shape::CommonObjAttr {
+            margin: physical_margin,
+            ..common.clone()
+        };
+        &shadowed
+    } else {
+        common
+    };
     let mut header = storage.binary(&ControlPayload::Common(common))?;
     set_caption_attr_bit(&mut header, caption.is_some());
     let record = try_make_ctrl_record(tags::CTRL_GEN_SHAPE, level, &header, storage)?;
+    if physical_margin != logical_margin {
+        super::shadow_margin_metadata::record(&record, logical_margin, storage)?;
+    }
     storage.push(records, record)?;
     try_ctrl_data_record(header_data, level + 1, records, storage)?;
     if let Some(caption) = caption {
@@ -2539,14 +2645,20 @@ fn serialize_ole_data(ole: &OleShape) -> Vec<u8> {
         return ole.raw_tag_data.clone();
     }
 
+    // [#9893] 파서(`parse_ole_shape`)가 읽는 26바이트 배치로 쓴다: 속성, extent,
+    // BinData ID(UINT16), 테두리 색·두께·속성. 종전엔 BinData ID 를 UINT32 로 써
+    // 테두리 자리가 0 이 됐다. 속성은 개체 종류·기준선 등 모델 필드에서 만든다.
+    let property = ole.hwp5_property();
+    let border = &ole.drawing.border_line;
     let mut w = ByteWriter::new();
-    w.write_u32(1).unwrap(); // property/type
+    w.write_u32(property).unwrap();
     w.write_i32(ole.extent_x).unwrap();
     w.write_i32(ole.extent_y).unwrap();
-    w.write_u32(ole.bin_data_id).unwrap();
-    w.write_u32(0).unwrap();
-    w.write_u32(0).unwrap();
-    w.write_u16(0).unwrap();
+    // HWP BinData ID 는 UINT16 이다(DocInfo BinData 목록 번호).
+    w.write_u16(ole.bin_data_id as u16).unwrap();
+    w.write_u32(border.color).unwrap();
+    w.write_i32(border.width).unwrap();
+    w.write_u32(border.attr).unwrap();
     w.into_bytes()
 }
 
@@ -3245,7 +3357,8 @@ fn serialize_list_header_with_paragraphs(
     records: &mut Vec<Record>,
 ) {
     let mut w = ByteWriter::new();
-    w.write_u16(paragraphs.len() as u16).unwrap();
+    // 독립 한컴 HWP의 tcmt LIST_HEADER: 4바이트 문단 수 슬롯과 4바이트 속성.
+    w.write_u32(paragraphs.len() as u32).unwrap();
     w.write_u32(0).unwrap(); // list_attr
 
     records.push(Record {
@@ -3255,7 +3368,7 @@ fn serialize_list_header_with_paragraphs(
         data: w.into_bytes(),
     });
 
-    serialize_paragraph_list(paragraphs, level + 1, records);
+    serialize_paragraph_list(paragraphs, level, records);
 }
 
 struct HeaderFooterListLayout {
@@ -3339,19 +3452,34 @@ fn write_header_footer_list_header<W: std::io::Write>(
 /// 수식 컨트롤 직렬화
 ///
 /// raw_ctrl_data를 보존하여 라운드트립 무손실 직렬화.
-fn serialize_equation_control(eq: &Equation, level: u16, records: &mut Vec<Record>) {
+fn serialize_equation_control<S: crate::storage::Storage>(
+    eq: &Equation,
+    level: u16,
+    ctrl_data_record: Option<&[u8]>,
+    records: &mut Vec<Record>,
+    storage: &S,
+) -> Result<(), S::Error> {
     // CTRL_HEADER with CommonObjAttr (또는 원본 ctrl_data)
     // [#4495] 표 CTRL_HEADER 와 동일한 봉인 검증 — `common` 직접 변경 시 raw 대신
     // IR 합성으로 쓴다.
     let raw_permitted = eq
         .raw_ctrl_seal
         .is_none_or(|sealed| sealed == crate::model::raw_provenance::record_digest(&eq.common));
-    let ctrl_data = if eq.raw_ctrl_data.is_empty() || !raw_permitted {
-        serialize_common_obj_attr(&eq.common)
+    let mut ctrl_data = if eq.raw_ctrl_data.len() < 4 || !raw_permitted {
+        storage.binary(&ControlPayload::Common(&eq.common))?
     } else {
-        eq.raw_ctrl_data.clone()
+        storage.copy_slice(&eq.raw_ctrl_data)?
     };
-    records.push(make_ctrl_record(tags::CTRL_EQUATION, level, &ctrl_data));
+    set_caption_attr_bit(&mut ctrl_data, eq.caption.is_some());
+    storage.push(
+        records,
+        try_make_ctrl_record(tags::CTRL_EQUATION, level, &ctrl_data, storage)?,
+    )?;
+    if let Some(caption) = &eq.caption {
+        try_serialize_caption(caption, level + 1, records, storage)?;
+    }
+
+    try_ctrl_data_record(ctrl_data_record, level + 1, records, storage)?;
 
     // HWPTAG_EQEDIT 자식 레코드
     let mut w = ByteWriter::new();
@@ -3375,12 +3503,15 @@ fn serialize_equation_control(eq: &Equation, level: u16, records: &mut Vec<Recor
         w.write_hwp_string(&eq.font_name).unwrap();
     }
 
-    records.push(Record {
-        tag_id: tags::HWPTAG_EQEDIT,
-        level: level + 1,
-        size: 0,
-        data: w.into_bytes(),
-    });
+    storage.push(
+        records,
+        Record {
+            tag_id: tags::HWPTAG_EQEDIT,
+            level: level + 1,
+            size: 0,
+            data: w.into_bytes(),
+        },
+    )
 }
 
 // ============================================================

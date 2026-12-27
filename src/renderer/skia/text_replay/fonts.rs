@@ -29,7 +29,30 @@ thread_local! {
     static VERIFIED_SYSTEM_GLYPHS: RefCell<HashMap<(u32, u32, char), bool>> = RefCell::new(HashMap::new());
 }
 
-include!("system_program_face.inc.rs");
+// Once full, start admitting the next document's faces. These decisions own
+// IDs and metadata only, so evicting them never changes the selected face.
+fn remember_face_decision<K: Eq + std::hash::Hash>(
+    cache: &mut HashMap<K, bool>,
+    key: K,
+    value: bool,
+) {
+    if cache.len() >= MAX_FACE_DECISIONS {
+        cache.clear();
+    }
+    cache.insert(key, value);
+}
+
+#[derive(Default)]
+struct SystemProgramFaces {
+    faces: HashMap<u32, Option<SystemProgramFace>>,
+    bytes: usize,
+}
+
+#[derive(Clone)]
+struct SystemProgramFace {
+    face: Typeface,
+    static_truetype: bool,
+}
 
 // Once full, start admitting the next document's faces. These decisions own
 // IDs and metadata only, so evicting them never changes the selected face.
@@ -150,9 +173,14 @@ pub(super) fn for_text(
         .chars()
         .find(|ch| !crate::renderer::text_glyph_visibility::is_nonprinting_character(*ch))
     {
-        let Some(candidate) =
-            resolve_typeface_for_character(chain, ch, font_mgr, font_style_for_text(style))
-        else {
+        let Some(candidate) = resolve_typeface_for_character(
+            chain,
+            ch,
+            font_mgr,
+            font_style_for_text(style),
+            replay.custom_typefaces,
+            replay.bundled_typefaces,
+        ) else {
             if let Some(observer) = observer {
                 observer.missing(&style.font_family);
             }

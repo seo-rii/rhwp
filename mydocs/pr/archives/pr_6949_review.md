@@ -17,7 +17,7 @@
 - 소스·테스트 7개 파일, 최종 PDF 2개와 대표 PNG 5개를 리베이스 전 head `8be25bae1`와 Git blob 대조했고 모두 동일했다. SHA-256도 다시 산출했다. 상세 해시와 커밋 대응표는 [통합 기록](pr_6949_6952_review_impl.md#리베이스-해시-대응표)을 따른다.
 - 기존 전체 회귀·Clippy·Native Skia·WASM·시각 증적은 리베이스 전 검증 결과다. 작업지시자의 "다른 conflict가 없으면 추가 테스트 없이 PR" 지시에 따라 리베이스 후 build/test/lint/시각 출력은 재실행하지 않았다. 기존 바이너리 해시는 보존된 검증 실행 파일의 식별자이며 최신 base 재빌드 증거가 아니다.
 - 최신 base에는 #6773의 표 삭제 및 관련 model/WASM 변경이 포함됐다. 이번 PR 파일의 바이트 동일성과 무충돌 리베이스가 저장소 전체의 실행 호환성을 보장하지는 않으므로, 최신 통합 head의 GitHub CI와 작업지시자 승인 게이트를 유지한다.
-- 현재 판정은 `메인터너 보정 후 수용 가능`을 유지한다. 원격 PR 번호·head·CI의 최신 진행 상태는 [오늘할일](../../orders/20260909.md)의 통합 PR 항목과 채번 후 생성하는 self-review 기록을 따른다. 아래 검증 당시의 미게시·미생성 문구는 당시 작업 범위의 이력이다.
+- 현재 판정은 `메인터너 보정 후 수용 가능`을 유지한다. 원격 PR 번호·head·CI의 최신 진행 상태는 [오늘할일](../../orders/archives/20260909.md)의 통합 PR 항목과 채번 후 생성하는 self-review 기록을 따른다. 아래 검증 당시의 미게시·미생성 문구는 당시 작업 범위의 이력이다.
 
 ## 발견 사항과 최종 판정
 
@@ -73,7 +73,7 @@
 
 ## 원 PR 시각 자료 판독
 
-원 PR에 포함된 [before p3](../../report/6865-wmf-monochrome-mask-rop/before-p3.png), [after p3](../../report/6865-wmf-monochrome-mask-rop/after-p3.png), [before p7](../../report/6865-wmf-monochrome-mask-rop/before-p7.png), [after p7](../../report/6865-wmf-monochrome-mask-rop/after-p7.png)를 실제 열었다.
+원 PR에 포함된 [before p3](../../report/archives/6865-wmf-monochrome-mask-rop/before-p3.png), [after p3](../../report/archives/6865-wmf-monochrome-mask-rop/after-p3.png), [before p7](../../report/archives/6865-wmf-monochrome-mask-rop/before-p7.png), [after p7](../../report/archives/6865-wmf-monochrome-mask-rop/after-p7.png)를 실제 열었다.
 
 3쪽 패널의 체커보드 감소와 7쪽 배너의 어두운 파란 면 노출은 제공 이미지에서 보인다. 그러나 after p3는 영역 이미지이며, 이 자료는 원 contributor가 만든 before/after다. 통합 candidate를 다시 렌더한 자료도, maintainer가 기준 한컴 PDF와 직접 대조한 review PNG도 아니다. 7쪽 영문 제목 주변의 얼룩도 남아 있어 전체 도해 fidelity 해결로 표현하지 않는다.
 

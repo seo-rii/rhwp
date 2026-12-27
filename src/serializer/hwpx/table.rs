@@ -159,6 +159,9 @@ where
         end_tag_with_storage(w, "hp:tr", storage)?;
     }
 
+    if let Some(prop) = &table.hwpx_label {
+        super::property::write(w, prop, storage)?;
+    }
     end_tag_with_storage(w, "hp:tbl", storage)?;
     Ok(())
 }
@@ -435,33 +438,36 @@ pub(super) fn write_sub_list_with_storage<W: Write, S: crate::storage::Storage>(
 where
     S::Error: std::fmt::Display,
 {
-    start_tag_attrs_with_storage(
-        w,
-        "hp:subList",
-        &[
-            ("id", ""),
-            (
-                "textDirection",
-                // [#8334] HWP5 셀 방향 값 2 는 세로 영문 세움(`VERTICALALL`)이다.
-                match cell.text_direction {
-                    1 => "VERTICAL",
-                    2 => "VERTICALALL",
-                    _ => "HORIZONTAL",
-                },
-            ),
-            // [#4898] 종전엔 상수 "BREAK" 였다 — 원본이 SQUEEZE 인 셀도 BREAK 로 굳어
-            // x2x 왕복에서 조용히 소실됐다(코퍼스 표본 3,019회). IR 값을 그대로 되돌린다.
-            ("lineWrap", cell_line_wrap_str(cell.line_wrap)),
-            ("vertAlign", cell_vert_align_str(cell.vertical_align)),
-            ("linkListIDRef", "0"),
-            ("linkListNextIDRef", "0"),
-            ("textWidth", "0"),
-            ("textHeight", "0"),
-            ("hasTextRef", "0"),
-            ("hasNumRef", "0"),
-        ],
-        storage,
-    )?;
+    let attrs = [
+        ("id", ""),
+        (
+            "textDirection",
+            // [#8334] HWP5 셀 방향 값 2 는 세로 영문 세움(`VERTICALALL`)이다.
+            match cell.text_direction {
+                1 => "VERTICAL",
+                2 => "VERTICALALL",
+                _ => "HORIZONTAL",
+            },
+        ),
+        // [#4898] 종전엔 상수 "BREAK" 였다 — 원본이 SQUEEZE 인 셀도 BREAK 로 굳어
+        // x2x 왕복에서 조용히 소실됐다(코퍼스 표본 3,019회). IR 값을 그대로 되돌린다.
+        ("lineWrap", sub_list_line_wrap_str(cell.line_wrap)),
+        ("vertAlign", cell_vert_align_str(cell.vertical_align)),
+        ("linkListIDRef", "0"),
+        ("linkListNextIDRef", "0"),
+        ("textWidth", "0"),
+        ("textHeight", "0"),
+        ("hasTextRef", "0"),
+        ("hasNumRef", "0"),
+    ];
+    if let Some(tag) = cell.sub_list_metatag.as_deref() {
+        let tagged = storage
+            .collect(attrs.into_iter().chain([("metatag", tag)]))
+            .map_err(xml_error)?;
+        start_tag_attrs_with_storage(w, "hp:subList", &tagged, storage)?;
+    } else {
+        start_tag_attrs_with_storage(w, "hp:subList", &attrs, storage)?;
+    }
 
     write_sub_list_paragraphs_with_storage(w, &cell.paragraphs, ctx, storage)?;
 
@@ -546,9 +552,8 @@ where
 /// `<hp:caption>` 직렬화 (#1387) — 자식 순서상 outMargin 과 inMargin 사이 (모듈 doc).
 ///
 /// 속성 순서는 한컴 실물(ta-pic-001-r) 기준: side, fullSz, width, gap, lastWidth.
-/// 캡션 subList 의 lineWrap/textDirection 은 파서가 적재하지 않으며 samples/hwpx 전수
-/// 17건 동일(lineWrap=BREAK textDirection=HORIZONTAL — 1단계 측정) — 실물 고정값 방출.
-/// vertAlign 은 IR(`caption.vert_align`, table_ops.rs 편집 경로 존재)을 실제로 반영한다(#3035).
+/// 캡션 subList 의 textDirection 은 파서가 적재하지 않으며 samples/hwpx 전수 17건
+/// 동일(HORIZONTAL — 1단계 측정) — 실물 고정값 방출. lineWrap 과 vertAlign 은 IR(`caption.vert_align`, table_ops.rs 편집 경로 존재)을 실제로 반영한다(#3035).
 /// 그림/도형/묶음 캡션(#1403)도 동일 경로를 공유한다 (pub(super)).
 pub(super) fn write_caption<W: Write>(
     w: &mut Writer<W>,
@@ -602,7 +607,7 @@ where
         &[
             ("id", ""),
             ("textDirection", "HORIZONTAL"),
-            ("lineWrap", "BREAK"),
+            ("lineWrap", sub_list_line_wrap_str(caption.line_wrap)),
             ("vertAlign", vert_align),
             ("linkListIDRef", "0"),
             ("linkListNextIDRef", "0"),
@@ -806,12 +811,12 @@ fn cell_vert_align_str(v: VerticalAlign) -> &'static str {
     }
 }
 
-/// [#4898] 셀 줄바꿈 방식(LIST_HEADER bit 19~20) → OWPML `lineWrap`.
+/// [#4898] 셀·캡션 줄바꿈 방식(LIST_HEADER bit 19~20) → OWPML `lineWrap`.
 ///
 /// 한글 2022 실측으로 확정한 대응이다 — SQUEEZE 만 쓰는 문서를 한글이 HWP5 로 저장하면
 /// LIST_HEADER 가 전부 bit19=1, BREAK 위주 문서는 SQUEEZE 인 셀 하나만 1 이었다.
 /// `KEEP`(=2)은 스키마 열거 순서를 따른다(코퍼스 표본에는 나타나지 않았다).
-fn cell_line_wrap_str(line_wrap: u8) -> &'static str {
+fn sub_list_line_wrap_str(line_wrap: u8) -> &'static str {
     match line_wrap {
         1 => "SQUEEZE",
         2 => "KEEP",
@@ -891,11 +896,11 @@ mod tests {
     /// 19개가 전부 bit19=1, BREAK 위주 문서는 SQUEEZE 셀 하나만 1 이었다.
     #[test]
     fn cell_line_wrap_str_matches_owpml_enum() {
-        assert_eq!(cell_line_wrap_str(0), "BREAK");
-        assert_eq!(cell_line_wrap_str(1), "SQUEEZE");
-        assert_eq!(cell_line_wrap_str(2), "KEEP");
+        assert_eq!(sub_list_line_wrap_str(0), "BREAK");
+        assert_eq!(sub_list_line_wrap_str(1), "SQUEEZE");
+        assert_eq!(sub_list_line_wrap_str(2), "KEEP");
         assert_eq!(
-            cell_line_wrap_str(9),
+            sub_list_line_wrap_str(9),
             "BREAK",
             "미지 값은 기본값으로 관용 처리"
         );

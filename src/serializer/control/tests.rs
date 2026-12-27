@@ -688,7 +688,7 @@ fn test_roundtrip_group_picture_child() {
             ..Default::default()
         },
         children: vec![ShapeObject::Picture(Box::new(pic))],
-        caption: None,
+        ..Default::default()
     };
 
     let para = Paragraph {
@@ -936,6 +936,7 @@ fn caption_fixture(text: &str) -> Caption {
     Caption {
         direction: CaptionDirection::Top,
         vert_align: CaptionVertAlign::Center,
+        line_wrap: 0,
         width: 4321,
         spacing: 850,
         max_width: 30000,
