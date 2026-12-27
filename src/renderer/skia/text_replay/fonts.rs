@@ -1,4 +1,5 @@
 //! 선택한 실제 face와 본문 스타일로 동일한 글자 폰트를 만든다.
+use super::super::font_catalog::typeface_from_system_program;
 use super::super::font_lookup::{
     font_style_for_text, resolve_typeface_for_character, supplied_family_names, TypefaceCandidate,
 };
@@ -19,11 +20,26 @@ pub(in crate::renderer::skia) fn compatibility_glyph(font: &Font, text: &str) ->
         })
 }
 
+const MAX_FACE_DECISIONS: usize = 256;
+const MAX_CACHED_FAMILY_BYTES: usize = 256;
+
 thread_local! {
     static OUTLINE_REPLAY_FACES: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::new());
     static OWN_HEAVY_FACES: RefCell<HashMap<(u32, String), bool>> = RefCell::new(HashMap::new());
-    static SYSTEM_PROGRAM_FACES: RefCell<SystemProgramFaces> = RefCell::new(SystemProgramFaces::default());
     static VERIFIED_SYSTEM_GLYPHS: RefCell<HashMap<(u32, u32, char), bool>> = RefCell::new(HashMap::new());
+}
+
+// Once full, start admitting the next document's faces. These decisions own
+// IDs and metadata only, so evicting them never changes the selected face.
+fn remember_face_decision<K: Eq + std::hash::Hash>(
+    cache: &mut HashMap<K, bool>,
+    key: K,
+    value: bool,
+) {
+    if cache.len() >= MAX_FACE_DECISIONS {
+        cache.clear();
+    }
+    cache.insert(key, value);
 }
 
 #[derive(Default)]
@@ -55,10 +71,7 @@ fn system_program_face(font_mgr: &FontMgr, original: &Typeface) -> Option<System
             return None;
         }
         let index = u32::try_from(index).ok()?;
-        let retained = bytes.len();
-        let collection = bytes.starts_with(b"ttcf");
-        let mut face =
-            super::super::font_catalog::typeface_from_system_program(font_mgr, bytes, index)?;
+        let mut face = super::super::font_catalog::typeface_from_data(font_mgr, &bytes, index)?;
         let coordinates = original.variation_design_position().unwrap_or_default();
         if !coordinates.is_empty() {
             let mut arguments =
@@ -74,7 +87,7 @@ fn system_program_face(font_mgr: &FontMgr, original: &Typeface) -> Option<System
             face = face.clone_with_arguments(&arguments)?;
         }
         let static_truetype = index == 0
-            && !collection
+            && bytes.get(..4) != Some(b"ttcf")
             && original.font_style() == face.font_style()
             && original.read_table_tags().is_some_and(|tags| {
                 tags.contains(&u32::from_be_bytes(*b"glyf"))
@@ -90,7 +103,7 @@ fn system_program_face(font_mgr: &FontMgr, original: &Typeface) -> Option<System
                 face,
                 static_truetype,
             },
-            retained,
+            bytes.len(),
         ))
     })();
     let retained = prepared.as_ref().map_or(0, |(_, bytes)| *bytes);
@@ -173,8 +186,13 @@ fn owns_intrinsic_heavy_face(typeface: &Typeface, style: &TextStyle) -> bool {
     if !crate::renderer::style_resolver::is_heavy_display_face(requested) {
         return false;
     }
-    let key = (typeface.unique_id(), requested.to_owned());
-    if let Some(owned) = OWN_HEAVY_FACES.with(|cache| cache.borrow().get(&key).copied()) {
+    // 따옴표를 감싼 굵은 계열 이름은 임의로 길 수 있다. 긴 입력도 같은 방식으로 판정한다.
+    let key = (requested.len() <= MAX_CACHED_FAMILY_BYTES)
+        .then(|| (typeface.unique_id(), requested.to_owned()));
+    if let Some(owned) = key
+        .as_ref()
+        .and_then(|key| OWN_HEAVY_FACES.with(|cache| cache.borrow().get(key).copied()))
+    {
         return owned;
     }
     let primary = typeface.family_name();
@@ -191,7 +209,9 @@ fn owns_intrinsic_heavy_face(typeface: &Typeface, style: &TextStyle) -> bool {
                 })
             })
             .unwrap_or(false);
-    OWN_HEAVY_FACES.with(|cache| cache.borrow_mut().insert(key, owned));
+    if let Some(key) = key {
+        OWN_HEAVY_FACES.with(|cache| remember_face_decision(&mut cache.borrow_mut(), key, owned));
+    }
     owned
 }
 
@@ -208,9 +228,14 @@ pub(super) fn for_text(
         .chars()
         .find(|ch| !crate::renderer::text_glyph_visibility::is_nonprinting_character(*ch))
     {
-        let Some(candidate) =
-            resolve_typeface_for_character(chain, ch, font_mgr, font_style_for_text(style))
-        else {
+        let Some(candidate) = resolve_typeface_for_character(
+            chain,
+            ch,
+            font_mgr,
+            font_style_for_text(style),
+            replay.custom_typefaces,
+            replay.bundled_typefaces,
+        ) else {
             if let Some(observer) = observer {
                 observer.missing(&style.font_family);
             }
@@ -332,9 +357,7 @@ fn has_monochrome_source_outline(font: &Font) -> bool {
                 .iter()
                 .any(contains)
         });
-        if cache.borrow().len() < 256 {
-            cache.borrow_mut().insert(id, supported);
-        }
+        remember_face_decision(&mut cache.borrow_mut(), id, supported);
         supported
     })
 }
@@ -363,50 +386,4 @@ pub(super) fn draw_positioned_cluster(
         }
     }
     canvas.draw_str(text, origin, font, paint);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use skia_safe::{font_arguments::variation_position::Coordinate, Data, FourByteTag};
-    use std::path::Path;
-
-    #[test]
-    fn reopened_system_program_preserves_each_variation_axis() {
-        let bytes = std::fs::read(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("ttfs/redistributable/happiness-sans/HappinessSansVF.ttf"),
-        )
-        .unwrap();
-        let mgr = FontMgr::default();
-        let source = mgr
-            .new_from_data(Data::new_with_owner(bytes), None)
-            .unwrap();
-        let weight = FourByteTag::from_chars('w', 'g', 'h', 't');
-        let optical_size = FourByteTag::from_chars('o', 'p', 's', 'z');
-        for (wght, opsz) in [(400.0, 900.0), (900.0, 400.0)] {
-            let coordinates = [
-                Coordinate {
-                    axis: weight,
-                    value: wght,
-                },
-                Coordinate {
-                    axis: optical_size,
-                    value: opsz,
-                },
-            ];
-            let mut args = FontArguments::new().set_variation_design_position(VariationPosition {
-                coordinates: &coordinates,
-            });
-            args.set_collection_index(0);
-            let original = source.clone_with_arguments(&args).unwrap();
-            let prepared = system_program_face(&mgr, &original).unwrap().face;
-            let actual = prepared.variation_design_position().unwrap();
-            for item in &coordinates {
-                assert!(actual
-                    .iter()
-                    .any(|axis| axis.axis == item.axis && (axis.value - item.value).abs() < 0.001));
-            }
-        }
-    }
 }

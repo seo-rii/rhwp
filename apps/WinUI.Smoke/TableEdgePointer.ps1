@@ -8,7 +8,12 @@ public static class TableEdgePointer {
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] public struct CursorState { public int Size, Flags; public IntPtr Cursor; public Point Position; }
     [StructLayout(LayoutKind.Sequential)] private struct Mouse { public int X, Y; public uint Data, Flags, Time; public UIntPtr Extra; }
-    [StructLayout(LayoutKind.Sequential)] private struct Input { public uint Type; public Mouse Mouse; }
+    [StructLayout(LayoutKind.Sequential)] private struct Keyboard { public ushort Key, Scan; public uint Flags, Time; public UIntPtr Extra; }
+    [StructLayout(LayoutKind.Explicit)] private struct Packet {
+        [FieldOffset(0)] public Mouse Mouse;
+        [FieldOffset(0)] public Keyboard Keyboard;
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct Input { public uint Type; public Packet Data; }
 
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll", SetLastError=true)] private static extern bool GetCursorInfo(ref CursorState info);
@@ -23,9 +28,13 @@ public static class TableEdgePointer {
         if (!GetCursorInfo(ref state)) throw new Win32Exception(Marshal.GetLastWin32Error());
         return state;
     }
-    private static void Send(Mouse mouse) {
-        if (SendInput(1, new[] { new Input { Mouse = mouse } }, Marshal.SizeOf(typeof(Input))) != 1)
+    private static void Send(Input input) {
+        if (SendInput(1, new[] { input }, Marshal.SizeOf(typeof(Input))) != 1)
             throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+    private static void Send(Mouse mouse) { Send(new Input { Data = new Packet { Mouse = mouse } }); }
+    public static void Control(bool down) {
+        Send(new Input { Type = 1, Data = new Packet { Keyboard = new Keyboard { Key = 0x11, Flags = down ? 0u : 2u } } });
     }
     public static void Button(bool down) { Send(new Mouse { Flags = down ? 2u : 4u }); }
     public static void Move(int x, int y) {

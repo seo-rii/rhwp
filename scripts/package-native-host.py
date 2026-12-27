@@ -206,6 +206,23 @@ def probe_library(library):
     return validate_capabilities(json.loads(result.stdout))
 
 
+APPKIT_ARCHIVE = "RHWP-macOS.zip"
+
+
+def package_appkit(source, library, staging):
+    # ditto preserves the Mach-O executable bit and bundle signature when the
+    # outer CI artifact is downloaded on another computer.
+    with tempfile.TemporaryDirectory(prefix=".rhwp-appkit-", dir=staging.parent) as temporary:
+        bundle = Path(temporary) / "RHWP.app"
+        subprocess.run(["bash", str(source / "apps/AppKit/build-app.sh"), str(library), str(bundle)], check=True)
+        subprocess.run([
+            str(bundle / "Contents/MacOS/RhwpAppKit"), "--acceptance",
+            str(source / "samples/issue5599_oracle/3191107_leave_request_form.hwpx"),
+        ], check=True, timeout=180)
+        subprocess.run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(bundle),
+                        str(staging / APPKIT_ARCHIVE)], check=True)
+
+
 def package(library, output, declared_source_revision, *, source_root=SOURCE_ROOT):
     """Create one new package. The binary/revision association is caller-declared.
 
@@ -246,9 +263,13 @@ def package(library, output, declared_source_revision, *, source_root=SOURCE_ROO
                 path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, path)
             (staging / "run.py").write_text(LAUNCHER, encoding="utf-8")
+            members = [artifact_path, "run.py", *sources]
+            if system == "Darwin":
+                package_appkit(source_root, artifact, staging)
+                members.append(APPKIT_ARCHIVE)
             files = {
                 relative: sha256(staging / relative)
-                for relative in sorted([artifact_path, "run.py", *sources])
+                for relative in sorted(members)
             }
             manifest = {
                 "schemaVersion": 1,

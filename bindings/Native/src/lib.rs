@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use rhwp_core::DocumentCore;
 
+mod document_snapshot;
 #[cfg(all(windows, feature = "native-skia"))]
 mod explorer_preview;
 #[cfg(all(feature = "native-skia", any(windows, test)))]

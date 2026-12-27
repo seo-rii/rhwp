@@ -7,11 +7,15 @@ namespace Rhwp.WinUI;
 
 public sealed partial class MainWindow
 {
+    internal bool HasUnopenedSnapshotToKeep => tabs.TabItems.Cast<TabViewItem>().Any(tab =>
+        ((DocumentEditor)tab.Tag).KeepsUnopenedSnapshotOnClose);
+
     internal bool CanAcceptFileActivation => !managingDocuments && !closingWindow && ActiveEditor is { CanSwitchAway: true };
 
-    internal DocumentEditor AddEditor()
+    internal DocumentEditor AddEditor(WorkspaceTab? workspace = null)
     {
         var editor = new DocumentEditor();
+        if (workspace is not null) editor.SetPendingWorkspace(workspace);
         var tab = new TabViewItem
         {
             Header = editor.DocumentTitle,
@@ -26,24 +30,31 @@ public sealed partial class MainWindow
         return editor;
     }
 
-    internal async Task OpenDocumentAsync(string? path)
+    // A busy window can decline before opening. A handled request includes a
+    // user cancellation or a file error already shown in this window.
+    internal async Task<bool> OpenDocumentAsync(string? path)
     {
         if (managingDocuments || closingWindow || ActiveEditor is not { CanSwitchAway: true } editor)
-            return;
+            return false;
 
         managingDocuments = true;
         try
         {
+            await editor.RestorePendingWorkspaceAsync();
             await editor.SettleForTabSwitchAsync();
             if (!editor.CanTransferView)
-                return;
+                return false;
 
-            bool inNewTab = app.Preferences.OpenDocumentsInTabs && editor.HasDocument &&
-                (path is null || !await editor.IsDisposableBlankAsync());
+            bool inNewTab = editor.HasPendingWorkspace || (app.Preferences.OpenDocumentsInTabs && editor.HasDocument &&
+                (path is null || !await editor.IsDisposableBlankAsync()));
             DocumentEditor target = inNewTab ? AddEditor() : editor;
             await target.WaitForLoadedAsync();
+            bool handled = true;
             if (path is not null)
-                await target.OpenFileInEditorAsync(path);
+            {
+                handled = target.CanTransferView;
+                if (handled) await target.OpenFileInEditorAsync(path);
+            }
             else if (inNewTab)
                 await target.OpenNewDocumentAtStartupAsync();
             else
@@ -54,8 +65,35 @@ public sealed partial class MainWindow
                 await target.FinishCloseAsync();
                 RemoveTab(failedTab);
                 ShowTab(FindTab(editor));
-                editor.ShowDocumentOpenError(target);
+                if (handled) editor.ShowDocumentOpenError(target);
             }
+            return handled;
+        }
+        finally
+        {
+            managingDocuments = false;
+            UpdateTabDragAvailability();
+        }
+    }
+
+    internal async Task<bool> OpenSnapshotInNewTabAsync(DocumentSnapshot snapshot, string title)
+    {
+        if (managingDocuments || closingWindow || ActiveEditor is { CanSwitchAway: false })
+            return false;
+        managingDocuments = true;
+        DocumentEditor? previous = ActiveEditor;
+        DocumentEditor? restored = null;
+        try
+        {
+            if (previous is not null) await previous.SettleForTabSwitchAsync();
+            if (previous is { CanTransferView: false }) return false;
+            restored = AddEditor();
+            await restored.WaitForLoadedAsync();
+            if (await restored.OpenSnapshotInEditorAsync(snapshot, title)) return true;
+            if (FindTab(restored) is { } failed) RemoveTab(failed);
+            await restored.FinishCloseAsync();
+            ShowTab(previous is null ? null : FindTab(previous));
+            return false;
         }
         finally
         {
@@ -68,7 +106,7 @@ public sealed partial class MainWindow
     {
         if (managingDocuments || closingWindow || FindTab(editor) is not { } tab)
             return Task.CompletedTask;
-        if (!app.Preferences.OpenDocumentsInTabs && tabs.TabItems.Count == 1)
+        if (!app.Preferences.OpenDocumentsInTabs && tabs.TabItems.Count == 1 && !editor.HasPendingWorkspace)
             return CloseReplacementDocumentAsync(editor);
         return CloseTabAsync(tab);
     }
@@ -121,6 +159,7 @@ public sealed partial class MainWindow
             }
             await selected.FinishCloseAsync();
             RemoveTab(tab);
+            await app.SaveWorkspaceAsync();
             if (tabs.TabItems.Count == 0)
                 CloseWindow();
         }
@@ -157,13 +196,15 @@ public sealed partial class MainWindow
                 if (editor.NeedsVisibleClosePrompt)
                     ShowTab(tab);
                 await editor.WaitForLoadedAsync();
-                if (!await editor.CanCloseAsync())
+                if (!await editor.CanCloseAsync(keepUnopenedWorkspace: app.KeepsClosingWorkspace(this)))
                 {
                     ShowTab(original);
                     return;
                 }
             }
 
+            ShowTab(original);
+            if (!await app.SaveWorkspaceAsync(closing: this) && HasUnopenedSnapshotToKeep) return;
             await Task.WhenAll(tabsToClose.Select(tab => ((DocumentEditor)tab.Tag).FinishCloseAsync()));
             foreach (TabViewItem tab in tabsToClose)
                 ((DocumentEditor)tab.Tag).DetachFromWindow();
@@ -260,6 +301,7 @@ public sealed partial class MainWindow
         if (previous is not null)
             previous.Visibility = Visibility.Collapsed;
         UpdateTitle(editor);
+        if (!restoringWorkspaceWindow) _ = editor.RestorePendingWorkspaceAsync();
     }
 
     private void InsertTab(TabViewItem tab, int index)

@@ -3,7 +3,9 @@ using System.Text.Json;
 namespace Rhwp.WinUI;
 
 internal sealed record CellPathEntry(uint Control, uint Cell, uint Paragraph);
-internal sealed record TextPosition(uint Section, uint Paragraph, uint ScalarOffset, CellPathEntry[] CellPath);
+internal sealed record TextPosition(uint Section, uint Paragraph, uint ScalarOffset, CellPathEntry[] CellPath,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    uint InlineAffinity = 0);
 internal sealed record TextSelection(TextPosition Anchor, TextPosition Focus);
 internal sealed record CaretBounds(double X, double Y, double Width, double Height);
 internal sealed record PageCaret(uint Page, double X, double Y, double Height, CaretBounds? CellBounds,
@@ -25,7 +27,7 @@ internal sealed record Utf16Selection(uint Anchor, uint Focus);
 internal sealed record ImeReplacement(Utf16Range Range, string Text);
 internal sealed record ImeSurroundingText(string Text, uint CursorScalar, uint? AnchorScalar,
     string SelectedText, uint AbsoluteStartScalar, TextPosition Position, bool TextTruncated,
-    bool SelectionTruncated);
+    bool SelectionTruncated, uint StartInlineAffinity = 0);
 internal sealed record ImeEditContext(ulong Revision, ulong FontGeneration, ImeSurroundingText Context,
     TextSelection Selection, ulong? CompositionId, Utf16Range? Preedit);
 
@@ -61,9 +63,8 @@ internal sealed partial class NativeWorkerDispatcher
             CheckDirty(discardChanges);
             ulong handle = EnsureWorker();
             PageInfo firstPage = InitialPage(handle, Submit(handle, new { op = "new", replace = target }, token), token);
-            newDocumentBaseline = (firstPage.Target, TryReadLosslessHwpx(firstPage.Target, token));
             // Native considers a document without a saved revision dirty from its creation.
-            dirty = false;
+            newDocumentBaseline = (firstPage.Target.DocumentId, TryReadLosslessHwpx(firstPage.Target, token));
             return firstPage;
         }, cancellation);
 
@@ -115,10 +116,10 @@ internal sealed partial class NativeWorkerDispatcher
         ApplyEdit(expected, new { op = "replace", target = expected, text }, cancellation);
 
     public Task<EditResult> UndoAsync(DocumentTarget expected, CancellationToken cancellation) =>
-        ApplyEdit(expected, new { op = "undo", target = expected }, cancellation, checkBlankAfterUndo: true);
+        ApplyEdit(expected, new { op = "undo", target = expected }, cancellation, HistoryAction.Undo);
 
     public Task<EditResult> RedoAsync(DocumentTarget expected, CancellationToken cancellation) =>
-        ApplyEdit(expected, new { op = "redo", target = expected }, cancellation);
+        ApplyEdit(expected, new { op = "redo", target = expected }, cancellation, HistoryAction.Redo);
 
     public Task<ImeEditContext> ReadImeEditContextAsync(DocumentTarget expected, CancellationToken cancellation) =>
         Dispatch(token => Read<ImeEditContext>(Submit(EnsureWorker(),
@@ -154,21 +155,17 @@ internal sealed partial class NativeWorkerDispatcher
             cancellation);
 
     private Task<EditResult> ApplyEdit(DocumentTarget expected, object command, CancellationToken cancellation,
-        bool checkBlankAfterUndo = false) =>
+        HistoryAction action = HistoryAction.Edit) =>
         Dispatch(token =>
         {
             JsonElement reply = Submit(EnsureWorker(), command, token, interactive: true);
             if (reply.GetProperty("kind").GetString() != "edited")
                 throw new InvalidDataException("Native 편집 응답이 올바르지 않습니다.");
 
-            EditResult edited = AdoptEditOutcome(expected, reply);
-            if (checkBlankAfterUndo && edited.Outcome.Selection.Focus is
-                { Section: 0, Paragraph: 0, ScalarOffset: 0, CellPath.Length: 0 })
-                IsBlankNewDocument(edited.Target, token);
-            return edited;
+            return AdoptEditOutcome(expected, reply, action);
         }, cancellation);
 
-    private EditResult AdoptEditOutcome(DocumentTarget expected, JsonElement reply)
+    private EditResult AdoptEditOutcome(DocumentTarget expected, JsonElement reply, HistoryAction action = HistoryAction.Edit)
     {
         EditOutcome outcome = Read<EditOutcome>(reply.GetProperty("outcome"));
         if (outcome.Revision < expected.Revision)
@@ -179,10 +176,7 @@ internal sealed partial class NativeWorkerDispatcher
         // advances the dispatcher target even when a caller canceled its wait.
         target = current;
         if (outcome.HistoryChanged)
-        {
-            committedRevision = outcome.Revision;
-            dirty = true;
-        }
+            AdvanceSaveHistory(action);
 
         return new EditResult(current, outcome);
     }

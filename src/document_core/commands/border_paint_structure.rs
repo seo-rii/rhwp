@@ -20,6 +20,9 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod parent_frame;
+
 const UNSUPPORTED: &str = "PDF 경계의 행·열 편집에는 완전한 연속 불투명 실선의 동등성이 필요합니다";
 fn error() -> HwpError {
     HwpError::RenderError(UNSUPPORTED.into())
@@ -626,6 +629,8 @@ fn preserves_layer_order(
     true
 }
 
+/// Whether the table's borders are drawn by objects: (paint inside its cells, paint in the
+/// paragraph `parent` that holds it bound to the table). Either makes `prepare` return Some.
 fn retained_paint(parent: &Paragraph, table: &Table) -> (bool, bool) {
     let has_cell = table
         .cells
@@ -641,6 +646,17 @@ fn retained_paint(parent: &Paragraph, table: &Table) -> (bool, bool) {
         .filter_map(outside_binding)
         .any(|v| v.0 == table.common.instance_id);
     (has_cell, has_outside)
+}
+
+/// Whether the table `ti` of `parent` has borders drawn by objects (`prepare` would take it).
+pub(super) fn table_has_border_paint(parent: &Paragraph, ti: usize) -> bool {
+    match parent.controls.get(ti) {
+        Some(Control::Table(table)) => {
+            let (has_cell, has_outside) = retained_paint(parent, table);
+            has_cell || has_outside
+        }
+        _ => false,
+    }
 }
 
 fn prepare(
@@ -1078,8 +1094,7 @@ impl DocumentCore {
         path: &[(usize, usize, usize)],
         table: &Table,
     ) -> Result<(), HwpError> {
-        use crate::renderer::render_tree::RenderNodeType as Node;
-        let (&(ti, _, _), parents) = path.split_last().ok_or_else(error)?;
+        let (_, parents) = path.split_last().ok_or_else(error)?;
         for (depth, &(_, ci, _)) in parents.iter().enumerate() {
             let ancestor = self.resolve_table_by_path(si, pi, &parents[..=depth])?;
             let host = ancestor.cells.get(ci).ok_or_else(error)?;
@@ -1100,6 +1115,18 @@ impl DocumentCore {
                 return Err(error());
             }
         }
+        self.ensure_nested_grid_geometry(si, pi, path, table)
+    }
+
+    fn ensure_nested_grid_geometry(
+        &self,
+        si: usize,
+        pi: usize,
+        path: &[(usize, usize, usize)],
+        table: &Table,
+    ) -> Result<(), HwpError> {
+        use crate::renderer::render_tree::RenderNodeType as Node;
+        let (&(ti, _, _), parents) = path.split_last().ok_or_else(error)?;
         if self
             .document
             .sections
@@ -1196,27 +1223,42 @@ impl DocumentCore {
         })
     }
 
+    /// Merge/split moves cell paragraphs and changes the logical border owners.
+    /// Until those edits have a source-paint closure, reject before touching the
+    /// model, reflow, events or serializer. Ordinary drawings are not ownership.
+    pub(super) fn ensure_table_cell_topology_supported(
+        &self,
+        si: usize,
+        pi: usize,
+        ti: usize,
+    ) -> Result<(), HwpError> {
+        let Some(parent) = self
+            .document
+            .sections
+            .get(si)
+            .and_then(|s| s.paragraphs.get(pi))
+        else {
+            return Ok(()); // The existing table getter owns index/type errors.
+        };
+        let Some(Control::Table(table)) = parent.controls.get(ti) else {
+            return Ok(());
+        };
+        let (has_cell, has_outside) = retained_paint(parent, table);
+        if has_cell || has_outside {
+            return Err(HwpError::RenderError(
+                "이 표의 원본 테두리를 보존하는 셀 병합·나누기는 아직 지원하지 않습니다".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn ensure_no_direct_border_paint(
         &self,
         si: usize,
         pi: usize,
         ti: usize,
     ) -> Result<(), HwpError> {
-        if let Some(p) = self
-            .document
-            .sections
-            .get(si)
-            .and_then(|s| s.paragraphs.get(pi))
-        {
-            if let Some(Control::Table(t)) = p.controls.get(ti) {
-                if retained_paint(p, t) != (false, false) {
-                    return Err(HwpError::RenderError(
-                        "이 표의 원본 테두리를 보존하는 격자 변경은 아직 지원하지 않습니다".into(),
-                    ));
-                }
-            }
-        }
-        Ok(())
+        self.ensure_table_cell_topology_supported(si, pi, ti)
     }
 
     pub(super) fn edit_table_topology_at(

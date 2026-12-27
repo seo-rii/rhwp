@@ -63,6 +63,213 @@ pub(crate) fn measure<T: Serialize + ?Sized>(
     Ok(meter.bytes)
 }
 
+/// Logical retained payload of an owned document copy. This is deliberately
+/// conservative for shared image resources. It does not measure allocator/RSS
+/// overhead, layout caches or renderer state. No image resolver is evaluated.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn document_retained_bytes(
+    document: &crate::model::document::Document,
+    limit: usize,
+) -> Result<usize, BudgetError> {
+    use crate::model::bin_data::BinDataBytes;
+    use crate::model::document::{DocInfo, Document, Section};
+    let Document {
+        header,
+        doc_properties,
+        doc_info,
+        sections,
+        preview,
+        bin_data_content,
+        extra_streams,
+        hwpx_aux_entries,
+        is_hwp3_variant: _,
+        is_hwpx_variant: _,
+        provenance: _,
+        memo_parents,
+    } = document;
+    let mut meter = Meter {
+        bytes: 0,
+        limit,
+        depth: 0,
+    };
+    meter.add(std::mem::size_of::<Document>())?;
+    // Serde can pass each byte of Vec<u8> as a reference. Charging pointer
+    // width per byte would evict an 8 MiB source as if it were 64 MiB.
+    meter.add(header.raw_data.as_ref().map_or(0, Vec::capacity))?;
+    meter.value(&(doc_properties, memo_parents))?;
+    for stream in extra_streams.iter().chain(hwpx_aux_entries) {
+        meter.add(std::mem::size_of_val(stream))?;
+        meter.add(stream.0.capacity())?;
+        meter.add(stream.1.capacity())?;
+    }
+    let DocInfo {
+        bin_data_list,
+        font_faces,
+        border_fills,
+        char_shapes,
+        tab_defs,
+        numberings,
+        bullets,
+        para_shapes,
+        styles,
+        extra_records,
+        print_method: _,
+        raw_stream,
+        bullet_count: _,
+        memo_shape_count: _,
+        memo_properties_xml,
+        distribute_doc_data_removed: _,
+        raw_stream_dirty: _,
+        hwpx_head_tail,
+        hwpml_version,
+        raw_provenance,
+    } = doc_info;
+    meter.add(std::mem::size_of::<DocInfo>())?;
+    meter.value(&(
+        bin_data_list,
+        font_faces,
+        border_fills,
+        char_shapes,
+        tab_defs,
+        numberings,
+        bullets,
+        para_shapes,
+        styles,
+        memo_properties_xml,
+        hwpx_head_tail,
+        hwpml_version,
+    ))?;
+    meter.add(raw_stream.as_ref().map_or(0, Vec::capacity))?;
+    for record in extra_records {
+        meter.add(std::mem::size_of_val(record))?;
+        meter.add(record.data.capacity())?;
+    }
+    if let Some(seal) = raw_provenance {
+        let crate::model::raw_provenance::DocInfoRecordSeals {
+            props: _,
+            bin_data,
+            fonts,
+            border_fills,
+            char_shapes,
+            tab_defs,
+            numberings,
+            bullets,
+            para_shapes,
+            styles,
+        } = &seal.record_seals;
+        meter.add(std::mem::size_of_val(seal))?;
+        meter.value(&(
+            bin_data,
+            fonts,
+            border_fills,
+            char_shapes,
+            tab_defs,
+            numberings,
+            bullets,
+            para_shapes,
+            styles,
+        ))?;
+    }
+    for section in sections {
+        let Section {
+            section_def,
+            paragraphs,
+            trailing_lists,
+            raw_stream,
+            raw_provenance,
+        } = section;
+        meter.add(std::mem::size_of::<Section>())?;
+        meter.value(&(section_def, paragraphs, trailing_lists))?;
+        meter.add(raw_stream.as_ref().map_or(0, Vec::capacity))?;
+        if let Some(seal) = raw_provenance {
+            meter.add(std::mem::size_of_val(seal))?;
+        }
+        meter.add(paragraph_runtime_bytes(
+            paragraphs,
+            limit.saturating_sub(meter.bytes),
+        )?)?;
+        for master in &section_def.master_pages {
+            meter.add(paragraph_runtime_bytes(
+                &master.paragraphs,
+                limit.saturating_sub(meter.bytes),
+            )?)?;
+        }
+    }
+    if let Some(preview) = preview {
+        meter.add(std::mem::size_of_val(preview))?;
+        meter.value(&preview.text)?;
+        if let Some(image) = &preview.image {
+            meter.add(image.data.capacity())?;
+        }
+    }
+    for content in bin_data_content {
+        meter.add(std::mem::size_of_val(content))?;
+        meter.value(&content.extension)?;
+        match &content.data {
+            BinDataBytes::Loaded(bytes) => meter.add(bytes.len())?,
+            BinDataBytes::Lazy { key, .. } => meter.value(key)?,
+        }
+    }
+    Ok(meter.bytes)
+}
+
+/// Serde deliberately omits these current-layout/provenance payloads. Keep
+/// their accounting next to the shared record meter, not in each consumer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn paragraph_runtime_bytes(
+    paragraphs: &[crate::model::paragraph::Paragraph],
+    limit: usize,
+) -> Result<usize, BudgetError> {
+    use crate::model::identity::walk::{walk_ref, RefNode};
+    let mut meter = Meter {
+        bytes: 0,
+        limit,
+        depth: 0,
+    };
+    let mut failure = None;
+    let result = walk_ref(
+        RefNode::Paragraphs(paragraphs),
+        &crate::storage::Unbounded,
+        |node| {
+            if failure.is_some() {
+                return Ok(());
+            }
+            let charge = (|| {
+                if let RefNode::Paragraph(paragraph) = node {
+                    meter.value(&(
+                        &paragraph.literal_figure_spaces,
+                        &paragraph.nb_space_control_indices,
+                        &paragraph.hwp3_saved_space_corrections,
+                        &paragraph.layout_field_values,
+                        &paragraph.source_line_seg_vertical_pos,
+                    ))?;
+                    meter.add(paragraph.layout_space_metrics.len().saturating_mul(
+                        std::mem::size_of::<(u32, crate::model::paragraph::SpaceMetric)>(),
+                    ))?;
+                    if let crate::model::paragraph::NumberingMarker::Text(text, _) =
+                        &paragraph.numbering_marker
+                    {
+                        meter.value(text)?;
+                    }
+                }
+                Ok::<(), BudgetError>(())
+            })();
+            if let Err(error) = charge {
+                failure = Some(error);
+            }
+            Ok(())
+        },
+    );
+    match result {
+        Ok(()) => (),
+        Err(never) => match never {},
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(meter.bytes)
+}
+
 struct Compound<'a> {
     meter: &'a mut Meter,
 }
@@ -264,3 +471,235 @@ macro_rules! structure {
 }
 structure!(SerializeStruct);
 structure!(SerializeStructVariant);
+
+// Native history charges the payload copied by the editor. Shared resolvers and
+// their source archives stay outside the charge. Never materialize a lazy image
+// or serialize a complete document to count its bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn document_retained_bytes(
+    document: &crate::model::document::Document,
+) -> Result<usize, BudgetError> {
+    use crate::model::bin_data::BinDataBytes;
+    use crate::model::document::{DocInfo, Document, Section};
+    let Document {
+        header,
+        doc_properties,
+        doc_info,
+        sections,
+        preview,
+        bin_data_content,
+        extra_streams,
+        hwpx_aux_entries,
+        is_hwp3_variant: _,
+        is_hwpx_variant: _,
+        provenance: _,
+        memo_parents,
+    } = document;
+    let mut meter = Meter {
+        bytes: std::mem::size_of_val(document),
+        limit: usize::MAX,
+        depth: 0,
+    };
+    meter.value(&(doc_properties, memo_parents))?;
+    meter.add(header.raw_data.as_ref().map_or(0, Vec::len))?;
+    for entry in extra_streams.iter().chain(hwpx_aux_entries) {
+        meter.add(std::mem::size_of_val(entry))?;
+        meter.add(entry.0.len())?;
+        meter.add(entry.1.len())?;
+    }
+    let DocInfo {
+        bin_data_list,
+        font_faces,
+        border_fills,
+        char_shapes,
+        tab_defs,
+        numberings,
+        bullets,
+        para_shapes,
+        styles,
+        extra_records,
+        print_method: _,
+        raw_stream,
+        bullet_count: _,
+        memo_shape_count: _,
+        track_change_count: _,
+        track_change_author_count: _,
+        source_viewtext_sections,
+        memo_properties_xml,
+        distribute_doc_data_removed: _,
+        raw_stream_dirty: _,
+        hwpx_head_tail,
+        hwpml_version,
+        raw_provenance,
+    } = doc_info;
+    meter.value(&(
+        bin_data_list,
+        font_faces,
+        border_fills,
+        char_shapes,
+        tab_defs,
+        numberings,
+        bullets,
+        para_shapes,
+        styles,
+        extra_records,
+        source_viewtext_sections,
+        memo_properties_xml,
+        hwpx_head_tail,
+        hwpml_version,
+    ))?;
+    meter.add(raw_stream.as_ref().map_or(0, Vec::len))?;
+    if let Some(seal) = raw_provenance {
+        let crate::model::raw_provenance::DocInfoRecordSeals {
+            props: _,
+            bin_data,
+            fonts,
+            border_fills,
+            char_shapes,
+            tab_defs,
+            numberings,
+            bullets,
+            para_shapes,
+            styles,
+        } = &seal.record_seals;
+        meter.value(&(
+            bin_data,
+            fonts,
+            border_fills,
+            char_shapes,
+            tab_defs,
+            numberings,
+            bullets,
+            para_shapes,
+            styles,
+        ))?;
+    }
+    for Section {
+        section_def,
+        paragraphs,
+        trailing_lists,
+        raw_stream,
+        raw_provenance: _,
+    } in sections
+    {
+        meter.add(std::mem::size_of::<Section>())?;
+        meter.add(raw_stream.as_ref().map_or(0, Vec::len))?;
+        meter.value(&(section_def, paragraphs, trailing_lists))?;
+        meter.runtime_payloads(paragraphs)?;
+        for master in &section_def.master_pages {
+            meter.runtime_payloads(&master.paragraphs)?;
+        }
+    }
+    if let Some(preview) = preview {
+        meter.add(preview.text.as_ref().map_or(0, String::len))?;
+        if let Some(image) = &preview.image {
+            meter.add(image.data.len())?;
+        }
+    }
+    for content in bin_data_content {
+        meter.add(std::mem::size_of_val(content))?;
+        meter.add(content.extension.len())?;
+        match &content.data {
+            BinDataBytes::Loaded(bytes) => meter.add(bytes.len())?,
+            BinDataBytes::Lazy { key, .. } => meter.add(key.len())?,
+        }
+    }
+    Ok(meter.bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn paragraph_retained_bytes(
+    paragraph: &crate::model::paragraph::Paragraph,
+) -> Result<usize, BudgetError> {
+    let mut meter = Meter {
+        bytes: 0,
+        limit: usize::MAX,
+        depth: 0,
+    };
+    meter.value(paragraph)?;
+    if paragraph.controls.is_empty() {
+        meter.runtime_paragraph(paragraph)?;
+    } else {
+        meter.runtime_payloads(std::slice::from_ref(paragraph))?;
+    }
+    Ok(meter.bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Meter {
+    fn runtime_paragraph(
+        &mut self,
+        p: &crate::model::paragraph::Paragraph,
+    ) -> Result<(), BudgetError> {
+        self.add(std::mem::size_of_val(p.literal_figure_spaces.as_slice()))?;
+        self.add(std::mem::size_of_val(p.unpaired_surrogates.as_slice()))?;
+        if let Some(offsets) = &p.nb_space_control_indices {
+            self.add(std::mem::size_of_val(offsets.as_slice()))?;
+        }
+        self.add(std::mem::size_of_val(
+            p.hwp3_saved_space_corrections.as_slice(),
+        ))?;
+        self.add(std::mem::size_of_val(p.layout_space_metrics.as_slice()))?;
+        if let Some(line) = p.source_terminal_inline_shape_line.as_deref() {
+            self.add(std::mem::size_of_val(line))?;
+        }
+        self.value(&p.layout_field_values)?;
+        if let Some(positions) = &p.source_line_seg_vertical_pos {
+            self.add(std::mem::size_of_val(positions.as_slice()))?;
+        }
+        if let crate::model::paragraph::NumberingMarker::Text(text, _) = &p.numbering_marker {
+            self.add(text.len())?;
+        }
+        Ok(())
+    }
+
+    /// The regular serde walk intentionally skips the following layout and
+    /// source payloads. Use the identity traversal for nested tables and shapes.
+    fn runtime_payloads(
+        &mut self,
+        paragraphs: &[crate::model::paragraph::Paragraph],
+    ) -> Result<(), BudgetError> {
+        use crate::model::control::Control;
+        use crate::model::identity::walk::{walk_ref, RefNode};
+        let mut result = Ok(());
+        let Ok(()) = walk_ref(paragraphs, &crate::storage::Unbounded, |node| {
+            if result.is_ok() {
+                result = match node {
+                    RefNode::Paragraph(para) => self.runtime_paragraph(para),
+                    RefNode::Shape(shape) => {
+                        self.runtime_object(shape.common(), shape.shape_attr().ctrl_data.as_deref())
+                    }
+                    RefNode::Control(Control::Picture(pic)) => {
+                        self.runtime_object(&pic.common, pic.shape_attr.ctrl_data.as_deref())
+                    }
+                    RefNode::Control(Control::Table(table)) => {
+                        self.runtime_object(&table.common, None)
+                    }
+                    RefNode::Control(Control::Equation(eq)) => {
+                        self.runtime_object(&eq.common, None)
+                    }
+                    RefNode::Control(Control::Form(form)) => {
+                        self.runtime_object(&form.common, None)
+                    }
+                    _ => Ok(()),
+                };
+            }
+            Ok(())
+        });
+        result
+    }
+
+    fn runtime_object(
+        &mut self,
+        common: &crate::model::shape::CommonObjAttr,
+        component: Option<&[u8]>,
+    ) -> Result<(), BudgetError> {
+        self.add(
+            common
+                .hwp5_header_ctrl_data
+                .as_deref()
+                .map_or(0, <[u8]>::len),
+        )?;
+        self.add(component.map_or(0, <[u8]>::len))
+    }
+}

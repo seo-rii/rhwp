@@ -17,6 +17,40 @@ internal static class RecoverySmoke
                 var start = new TextPosition(0, 0, 0, []);
                 await source.BeginEditAsync(page.Target, new(start, start), token);
                 EditResult edit = await source.ReplaceAsync(page.Target, editedText, token);
+                NativeDocumentInfo beforeSnapshot = await source.GetDocumentInfoAsync(edit.Target, token);
+                PreparedDocumentSave pendingSave = await source.PrepareSaveAsync(edit.Target, DocumentFormat.Hwpx, token);
+                DocumentSnapshot snapshot;
+                try
+                {
+                    snapshot = await source.CaptureSnapshotAsync(edit.Target, token);
+                    DocumentRecoverySnapshot independent = await source.ExportRecoverySnapshotAsync(edit.Target, DocumentFormat.Hwpx, token);
+                    Assert(independent.Target == edit.Target && independent.Report.Count == 0,
+                        "a read-only recovery export preserves the source target");
+                }
+                finally
+                {
+                    DocumentSaveStatus preserved = await source.CancelSaveAsync(pendingSave);
+                    Assert(preserved.Dirty && preserved.Revision == edit.Target.Revision,
+                        "history and recovery leave the already pending user save token valid");
+                }
+                NativeDocumentInfo afterSnapshot = await source.GetDocumentInfoAsync(edit.Target, token);
+                Assert(beforeSnapshot.Target == afterSnapshot.Target && beforeSnapshot.IsDirty == afterSnapshot.IsDirty,
+                    "recording a version preserves the live revision and dirty state");
+                var history = new DocumentHistoryStore(Path.Combine(directory, "history"));
+                var entry = await history.SaveAsync("새 탭", "원본.hwpx", [], token, snapshot);
+                DocumentSnapshot historySnapshot = await history.LoadSnapshotAsync(entry.Id, token);
+                var historyWorker = new NativeWorkerDispatcher();
+                try
+                {
+                    RecoveredDocument version = await historyWorker.OpenRecoveryAsync(historySnapshot.Bytes, token);
+                    Assert(version.Info.IsDirty && version.Page.Target.DocumentId != edit.Target.DocumentId,
+                        "an independent history version opens as a separate unsaved document");
+                    var origin = new TextPosition(0, 0, 0, []);
+                    await historyWorker.BeginEditAsync(version.Page.Target, new(origin, origin), token);
+                    Assert((await historyWorker.ReadImeEditContextAsync(version.Page.Target, token)).Context.Text == editedText,
+                        "the independent restored document keeps the recorded Unicode contents");
+                }
+                finally { await historyWorker.CloseAsync(); }
                 PreparedDocumentSave prepared = await source.PrepareSaveAsync(edit.Target, DocumentFormat.Hwpx, token);
                 try
                 {

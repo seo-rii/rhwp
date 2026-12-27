@@ -8,7 +8,9 @@ public sealed partial class DocumentEditor
 {
     private bool characterMetricsAvailable;
 
-    private async void OnCharacterMetricsClicked(object sender, RoutedEventArgs args)
+    private async void OnCharacterMetricsClicked(object sender, RoutedEventArgs args) => await ShowCharacterMetricsAsync();
+
+    private async Task ShowCharacterMetricsAsync()
     {
         if (textShapeAvailable)
         {

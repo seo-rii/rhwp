@@ -6,6 +6,63 @@ use crate::renderer::hwpunit_to_px;
 use super::{LayoutEngine, ResolvedStyleSet, ROW_CUT_CAPACITY_FP_EPSILON_PX};
 
 impl LayoutEngine {
+    /// 원본 0 원점에서 시작해 마지막 빈 줄 하단까지 닫힌 셀의 내용 높이.
+    /// 호출자가 후속 문단의 저장 좌표와 실제 물리 상자를 함께 확인한다.
+    pub(crate) fn stored_terminal_blank_cell_content_hu(
+        &self,
+        table: &Table,
+        start: usize,
+        styles: &ResolvedStyleSet,
+    ) -> Option<i32> {
+        use crate::model::paragraph::LineSeg;
+        let [cell] = table.cells.as_slice() else {
+            return None;
+        };
+        if !self.profile.get().hwp5_stored_pagination_layout()
+            || self.profile.get().session_edited()
+            || table.common.treat_as_char
+            || table.layout_page_break() != crate::model::table::TablePageBreak::RowBreak
+            || cell.dirty_flag
+            || self
+                .render_normalization
+                .borrow()
+                .cell_frame_reflowed(table, cell)
+            || self.cell_unit_stored_page_frame_origin(cell, table, styles, start) != Some(0)
+        {
+            return None;
+        }
+        let units = self.cell_units(cell, table, styles);
+        let first = units.get(start)?;
+        let suffix = cell.paragraphs.get(first.para_idx..)?;
+        let last = suffix.last()?;
+        let [closing] = last.line_segs.as_slice() else {
+            return None;
+        };
+        if first.vis_start != 0
+            || !last.text.is_empty()
+            || !last.controls.is_empty()
+            || suffix.iter().any(|para| {
+                !para.controls.is_empty()
+                    || para.line_segs.is_empty()
+                    || para.stored_text_partition_is_dirty()
+                    || para.cell_format_vpos_dirty
+            })
+        {
+            return None;
+        }
+        let mut end = 0i32;
+        for line in suffix.iter().flat_map(|para| &para.line_segs) {
+            if line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+                || line.vertical_pos < end
+                || line.line_height <= 0
+            {
+                return None;
+            }
+            end = line.vertical_pos.checked_add(line.line_height)?;
+        }
+        (closing.vertical_pos > 0).then_some(end)
+    }
+
     /// 현재 조각에서 시작해 이 행에서 끝나는 병합 칸은 수용한 행 상자에서 완결한다.
     /// 다른 칸이 뒤 행으로 이어진다는 사실은 이 칸의 빈 꼬리를 다시 여는 근거가 아니다.
     /// 앞 쪽에서 시작한 칸과 개체·저장 재시작은 이 원본 전체 내용 검사로 추정하지 않는다.
@@ -160,6 +217,35 @@ impl LayoutEngine {
                 })
     }
 
+    /// 쪽에서 닫는 평칸은 마지막 줄에서 다음 줄로의 전진이 필요 없다.
+    /// 저장 글줄·패딩과 마지막 전진으로 설명되지 않는 선언 높이는 보존한다.
+    pub(crate) fn stored_plain_row_closing_height(
+        &self,
+        table: &Table,
+        row: usize,
+        styles: &ResolvedStyleSet,
+    ) -> Option<f64> {
+        let height = self
+            .cells_starting_on_row(table, row)
+            .try_fold(0_i32, |height, cell| {
+                let first = cell.paragraphs.first()?;
+                let before = styles
+                    .para_styles
+                    .get(first.para_shape_id as usize)?
+                    .spacing_before;
+                let origin = crate::renderer::px_to_hwpunit(before, self.dpi);
+                let end = crate::renderer::float_placement::stored_text_cell_ink_height_from(
+                    cell, origin,
+                )?
+                .checked_add(cell.effective_vertical_padding_hu(&table.padding))?;
+                let advance = cell.paragraphs.last()?.line_segs.last()?.line_spacing;
+                (cell.row_span == 1
+                    && i32::try_from(cell.height).ok()? <= end.checked_add(advance)?)
+                .then_some(height.max(end))
+            })?;
+        (height > 0).then(|| hwpunit_to_px(height, self.dpi))
+    }
+
     /// The last ordinary source row can fit while a spanning cell's cached
     /// blank minimum raises only that row. Complete every closing owner in
     /// its accepted physical box before using the ordinary source boundary.
@@ -198,8 +284,12 @@ impl LayoutEngine {
             .map(|cell| hwpunit_to_px(cell.height as i32, self.dpi))
             .fold(0.0_f64, f64::max);
         if source > available + ROW_CUT_CAPACITY_FP_EPSILON_PX
-            || self.row_complete_cut_content_height(table, row, styles) > available
+            && self.stored_plain_row_closing_height(table, row, styles)?
+                > available + ROW_CUT_CAPACITY_FP_EPSILON_PX
         {
+            return None;
+        }
+        if self.row_complete_cut_content_height(table, row, styles) > available {
             return None;
         }
         // 병합 칸이 키운 끝 행은 쪽에 남은 물리 높이까지 그린다. 남는 빈 띠는 다음 쪽으로 넘기지

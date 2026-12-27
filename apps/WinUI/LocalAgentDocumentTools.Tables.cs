@@ -200,7 +200,8 @@ internal static partial class LocalAgentDocumentTools
 
         private static bool SameRange(TextSelection a, TextSelection b) =>
             SameTextLeaf(a.Anchor, b.Anchor) && SameTextLeaf(a.Focus, b.Focus) &&
-            a.Anchor.ScalarOffset == b.Anchor.ScalarOffset && a.Focus.ScalarOffset == b.Focus.ScalarOffset;
+            a.Anchor.ScalarOffset == b.Anchor.ScalarOffset && a.Focus.ScalarOffset == b.Focus.ScalarOffset &&
+            a.Anchor.InlineAffinity == b.Anchor.InlineAffinity && a.Focus.InlineAffinity == b.Focus.InlineAffinity;
 
         private async Task<(TextSelection Range, string Text)> ReadCell(NativeWorkerDispatcher worker, PageInfo page, CancellationToken token)
         {

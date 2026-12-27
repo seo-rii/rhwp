@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.Versioning;
 using System.Text;
 
 namespace Rhwp.WinUI;
@@ -13,6 +14,41 @@ internal sealed record EditorLaunchRequest(Guid Id, string? Document)
     // queued callbacks and the launcher's fallback compete for this one permit.
     internal static bool Claim(Semaphore permit) => permit.WaitOne(0);
     internal string PermitName => $"Local\\rhwp.winui.launch.{Id:N}";
+
+    [SupportedOSPlatform("windows")]
+    internal bool TryClaimForWindow()
+    {
+        if (!Semaphore.TryOpenExisting(PermitName, out var permit)) return false;
+        using (permit) return Claim(permit);
+    }
+
+    internal static async Task WriteAcknowledgementAsync(Stream pipe, Task<bool> accepted, CancellationToken cancellation)
+    {
+        // Old launchers read just the first byte. Wait for the UI to claim the request
+        // before sending it, and let newer launchers distinguish this from a queue receipt.
+        bool claimed = await accepted.WaitAsync(cancellation).ConfigureAwait(false);
+        byte[] reply = claimed ? [1, 2] : [0];
+        await pipe.WriteAsync(reply, cancellation).ConfigureAwait(false);
+    }
+
+    // A false result means this launcher now owns the legacy request's permit.
+    internal static async Task<bool> AcceptedByOwnerAsync(Stream pipe, Semaphore permit, TimeSpan legacyGrace,
+        CancellationToken cancellation)
+    {
+        byte[] reply = new byte[1];
+        await pipe.ReadExactlyAsync(reply, cancellation).ConfigureAwait(false);
+        if (reply[0] != 1) throw new IOException("문서 창 요청을 전달하지 못했습니다.");
+        if (await pipe.ReadAsync(reply, cancellation).ConfigureAwait(false) != 0)
+        {
+            if (reply[0] != 2) throw new IOException("문서 창 응답을 확인할 수 없습니다.");
+            return true;
+        }
+
+        // A previous release sent [1] on enqueue and closed the pipe. Its UI still
+        // competes for the same permit. The winner opens the document exactly once.
+        await Task.Delay(legacyGrace).ConfigureAwait(false);
+        return !Claim(permit);
+    }
 
     internal async Task WriteAsync(Stream pipe, CancellationToken cancellation)
     {

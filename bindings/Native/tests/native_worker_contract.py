@@ -9,13 +9,15 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+import benchmark_cell_typing
+import native_long_document_probe
 from native_host import NativeCallError
 from native_worker import NativeWorker
 
 
-BASIC_TABLE = Path(__file__).resolve().parents[3] / "samples/hwpx/basic-table-01.hwpx"
-APPLICATION_FORM = (Path(__file__).resolve().parents[3]
-                    / "samples/issue5599_oracle/3191107_leave_request_form.hwpx")
+SAMPLES = Path(__file__).resolve().parents[3] / "samples"
+BASIC_TABLE = SAMPLES / "hwpx/basic-table-01.hwpx"
+APPLICATION_FORM = SAMPLES / "issue5599_oracle/3191107_leave_request_form.hwpx"
 
 
 def accepted(worker, command):
@@ -409,6 +411,8 @@ def nested_cell_contract(library):
         name_only = {name_label + 1: "홍길동"}
         expected = expected_contents({**name_only, applicant_birth_label + 1: birthdate})
         assert contents(worker, target) == expected
+        assert call("clearCaches")["target"] == target
+        assert contents(worker, target) == expected
         undone = edit("undo")
         assert undone["selection"] == selection_at(applicant_birth), undone
         assert contents(worker, target) == expected_contents(name_only)
@@ -457,6 +461,8 @@ def buffer_quota_contract(library):
             outcome = accepted(worker, {"op": "replace", "target": target,
                                         "text": "버퍼 한도"})["outcome"]
             target["revision"] = outcome["revision"]
+            pending = accepted(worker, {"op": "prepareSave", "target": target, "format": "hwpx"})
+            worker.copy_buffer(pending)
             retained = set()
             for _ in range(64):
                 frame = accepted(worker, {
@@ -469,6 +475,17 @@ def buffer_quota_contract(library):
                 assert (frame["width"], frame["height"], frame["byteLength"]) == (1, 1, 4), frame
                 assert frame["buffer"] not in retained, "retained buffer handles were reused"
                 retained.add(frame["buffer"])
+
+            # A recovery export cannot displace the user's token, even when
+            # the ABI cannot retain its result for the host.
+            recovery_id = worker.submit({"op": "exportRecoverySnapshot", "target": target, "format": "hwpx"})
+            recovery = worker.wait(recovery_id)
+            if "buffer" in recovery:
+                buffers.callback(worker.host.call, "buffer_release", recovery["buffer"])
+            assert recovery["requestId"] == recovery_id and not recovery["ok"], recovery
+            assert recovery["code"] == "limitExceeded", recovery
+            assert not {"token", "buffer", "saveCleanup"}.intersection(recovery), recovery
+            accepted(worker, {"op": "cancelSave", "documentId": target["documentId"], "token": pending["token"]})
 
             request = worker.submit({"op": "prepareSave", "target": target, "format": "hwpx"})
             failed = worker.wait(request)
@@ -578,13 +595,22 @@ def tiled_cancellation_contract(library):
 
 
 def viewport_budget_contract(library):
-    for operation in ("renderRegion", "renderTiledRegion"):
+    for operation in ("renderRegion", "renderPatch", "renderTiledRegion"):
         with NativeWorker(library, {"maxOutstanding": 4, "maxPendingBytes": 80}) as worker:
             info = accepted(worker, {"op": "new", "replace": None})["info"]
             target = {"documentId": info["documentId"], "revision": info["revision"]}
             command = {"op": operation, "target": target, "fontGeneration": 0, "page": 0,
                        "region": {"x": -0.3, "y": 0.2, "width": 3.4, "height": 2.9},
                        "scale": 1.25}
+            if operation == "renderPatch":
+                for width, height in ((4097, 1), (1025, 1024)):
+                    try:
+                        worker.submit(dict(command, scale=1,
+                                           region=dict(x=0, y=0, width=width, height=height)))
+                    except NativeCallError as error:
+                        assert error.code == "invalidArgument", error.response
+                    else:
+                        raise AssertionError("oversized patch admitted")
             request = worker.submit(command)
             try:
                 worker.submit(command)
@@ -619,6 +645,28 @@ def run(library):
         assert not stale["ok"] and stale["code"] == "staleRevision"
         size = accepted(worker, {"op": "pageSize", "target": target, "page": 0})
         assert size["size"]["width"] > 0
+        before_clear = accepted(worker, {"op": "info"})["info"]
+        clear = {"op": "clearCaches", "target": target}
+        rejected = worker.wait(worker.submit(dict(clear, target=original)))
+        assert not rejected["ok"] and rejected["code"] == "staleRevision", rejected
+        cleared = accepted(worker, clear)
+        assert cleared["kind"] == "cachesCleared" and cleared["target"] == target, cleared
+        assert accepted(worker, {"op": "info"})["info"] == before_clear
+        assert worker.max_page_sizes == 256
+        query = {"op": "pageSizes", "target": target, "firstPage": 0, "pageCount": 1}
+        sizes = accepted(worker, query)
+        assert sizes["kind"] == "pageSizes" and sizes["target"] == target, sizes
+        assert sizes["firstPage"] == 0 and sizes["sizes"] == [size["size"]], sizes
+        stale = worker.wait(worker.submit(dict(query, target=original)))
+        assert not stale["ok"] and stale["code"] == "staleRevision", stale
+        for invalid in (dict(query, pageCount=0), dict(query, pageCount=worker.max_page_sizes + 1),
+                        dict(query, firstPage=2**32 - 1), dict(query, extra=True)):
+            try:
+                worker.submit(invalid)
+            except NativeCallError as error:
+                assert error.code == "invalidArgument", error.response
+            else:
+                raise AssertionError("invalid page range admitted")
         caret = accepted(worker, {"op": "caretRect", "target": target, "position": position(1)})
         assert caret["caret"]["height"] > 0
 

@@ -23,7 +23,6 @@ public sealed partial class MainWindow : Window
     private readonly TabView tabs = new()
     {
         CanReorderTabs = true,
-        Height = 44,
         TabWidthMode = TabViewWidthMode.SizeToContent,
     };
     private readonly bool extendsTitleBar;
@@ -65,7 +64,7 @@ public sealed partial class MainWindow : Window
         if (extendsTitleBar)
         {
             ExtendsContentIntoTitleBar = true;
-            AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+            AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Standard;
             AppWindow.Changed += OnAppWindowChanged;
             header.ActualThemeChanged += OnHeaderThemeChanged;
             RefreshCaptionTheme();

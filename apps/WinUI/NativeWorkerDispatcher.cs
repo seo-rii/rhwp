@@ -34,13 +34,22 @@ internal sealed partial class NativeWorkerDispatcher
     // These fields are read and written by Run's owning OS thread.
     private ulong? worker;
     private DocumentTarget? target;
-    private ulong committedRevision;
-    private bool dirty;
     private bool workerWaitAvailable;
 
     public NativeWorkerDispatcher()
     {
         new Thread(Run) { IsBackground = true, Name = "RHWP ABI dispatcher" }.Start();
+    }
+
+    internal async Task LoadStartupCapabilitiesAsync(params Func<Task>[] readGroups)
+    {
+        // Leave the bounded ABI queue available for creating or opening the first document
+        // while the native DLL and the optional command groups are loading.
+        foreach (var read in readGroups)
+        {
+            if (closing) return;
+            await read();
+        }
     }
 
     public Task<PageInfo> OpenAsync(string path, CancellationToken cancellation, bool discardChanges = false) =>
@@ -57,6 +66,20 @@ internal sealed partial class NativeWorkerDispatcher
     public Task<PageFrame> RenderAsync(PageInfo info, PageViewport viewport, CancellationToken cancellation) =>
         Dispatch(token => Render(EnsureWorker(), info, viewport, token), cancellation);
 
+    internal Task<(PageInfo Page, PageFrame? Frame)> MeasureAndRenderTileAsync(PageInfo document,
+        PagePlacement placement, PageViewport viewport, CancellationToken cancellation) =>
+        Dispatch<(PageInfo, PageFrame?)>(token =>
+        {
+            ulong handle = EnsureWorker();
+            PageInfo measured = ReadPage(handle, document.Target, document.FontGeneration, placement.Index,
+                document.PageCount, token);
+            // The estimated placement can be wrong for mixed paper sizes.
+            // Let the UI reflow before using any pixels for that page.
+            if (measured.Width != placement.Width || measured.Height != placement.Height)
+                return (measured, null);
+            return (measured, Render(handle, measured, viewport, token));
+        }, cancellation);
+
     public Task CloseDocumentAsync(CancellationToken cancellation, bool discardChanges = false) =>
         Dispatch(token =>
         {
@@ -65,8 +88,7 @@ internal sealed partial class NativeWorkerDispatcher
             {
                 Submit(handle, new { op = "closeDocument", target = current }, token);
                 target = null;
-                dirty = false;
-                newDocumentBaseline = null;
+                ResetSaveHistory(initiallyDirty: false);
             }
             return true;
         }, cancellation);
@@ -195,7 +217,7 @@ internal sealed partial class NativeWorkerDispatcher
 
     private void CheckDirty(bool discardChanges)
     {
-        if (dirty && !discardChanges)
+        if (IsDirty && !discardChanges)
             throw new InvalidOperationException("문서를 닫기 전에 변경 사항을 저장할지 확인해야 합니다.");
     }
 
@@ -206,16 +228,10 @@ internal sealed partial class NativeWorkerDispatcher
             throw new InvalidOperationException("문서가 바뀌었습니다.");
 
         if (expected is null)
-        {
-            newDocumentBaseline = null;
-            committedRevision = info.Revision;
-            dirty = info.IsDirty;
-        }
+            ResetSaveHistory(info.IsDirty);
 
         target = info.Target;
-        // Native uses the render revision for its dirty flag. A canceled
-        // composition can advance that revision without keeping any change.
-        return info with { IsDirty = dirty };
+        return info with { IsDirty = IsDirty };
     }
 
     private PageInfo ReadPage(ulong handle, DocumentTarget current, ulong fontGeneration, uint page,
@@ -316,7 +332,7 @@ internal sealed partial class NativeWorkerDispatcher
         return bytes;
     }
 
-    private static byte[] ToBgra(byte[] rgba, int width, int height, int stride)
+    internal static byte[] ToBgra(byte[] rgba, int width, int height, int stride)
     {
         int rowBytes = width * 4;
         byte[] bgra = stride == rowBytes ? rgba : new byte[rowBytes * height];
@@ -335,6 +351,19 @@ internal sealed partial class NativeWorkerDispatcher
             }
         }
         for (; offset < bgra.Length; offset += 4)
+            (bgra[offset], bgra[offset + 2]) = (bgra[offset + 2], bgra[offset]);
+
+        int offset = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            ref byte first = ref MemoryMarshal.GetArrayDataReference(bgra);
+            for (; offset <= pixelBytes - Vector128<byte>.Count; offset += Vector128<byte>.Count)
+            {
+                Vector128<byte> pixels = Vector128.LoadUnsafe(ref first, (nuint)offset);
+                Vector128.Shuffle(pixels, BgraShuffle).StoreUnsafe(ref first, (nuint)offset);
+            }
+        }
+        for (; offset < pixelBytes; offset += 4)
             (bgra[offset], bgra[offset + 2]) = (bgra[offset + 2], bgra[offset]);
 
         return bgra;

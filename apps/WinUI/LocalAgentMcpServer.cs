@@ -215,6 +215,20 @@ internal static class LocalAgentMcpServer
                         var context = review.Context;
                         if (!extra.Available(context)) throw new InvalidOperationException("The captured document is no longer available.");
                         object result = await review.ReadDocument(review, extra, context, args, token).ConfigureAwait(false);
+                        if (result is LocalAgentPageImage image)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (!review.IsCurrent(context)) throw new InvalidOperationException("The captured document has changed.");
+                            return new
+                            {
+                                content = new object[]
+                                {
+                                    new { type = "text", text = $"Document page {image.Page} ({image.Width} × {image.Height} pixels)." },
+                                    new { type = "image", mimeType = "image/png", data = image.Png },
+                                },
+                                isError = false,
+                            };
+                        }
                         return TextResult(JsonSerializer.Serialize(result, LocalAgentCli.PromptJson));
                     }
                     if (extra.Propose is null || GetString(args, "expectedSha256") is not { } digest)

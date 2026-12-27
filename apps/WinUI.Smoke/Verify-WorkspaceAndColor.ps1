@@ -9,6 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . $Helpers
+. (Join-Path $PSScriptRoot 'PhysicalProbeForeground.ps1')
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $exe = (Resolve-Path $AppPath).Path
 $app = $null
@@ -17,6 +18,69 @@ $settings = Join-Path $env:LOCALAPPDATA 'rhwp/WinUI/settings.json'
 $previous = if (Test-Path -LiteralPath $settings) { [IO.File]::ReadAllBytes($settings) }
 $report = [ordered]@{status='failed'; executableSha256=(Get-FileHash $exe).Hash; stage='load fixture'; scenario=$Scenario}
 $sample = '안녕 Hello 123'
+
+function Read-ClipboardText {
+    try { return Get-Clipboard -Raw -ErrorAction Stop }
+    catch {
+        for ($cause=$_.Exception; $null -ne $cause; $cause=$cause.InnerException) {
+            # CLIPBRD_E_CANT_OPEN can occur while the editor is flushing its clipboard formats.
+            if ($cause.HResult -eq -2147221040) { return $null }
+        }
+        throw
+    }
+}
+
+function Test-PublishedDocumentFragment([string]$expected) {
+    # Read the real registered Win32 format from this separate process after Flush.
+    # Other applications can still consume the plain-text and HTML representations.
+    if (!('RhwpClipboardProbe' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class RhwpClipboardProbe {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern uint RegisterClipboardFormat(string name);
+    [DllImport("user32.dll")] private static extern bool OpenClipboard(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool CloseClipboard();
+    [DllImport("user32.dll")] private static extern IntPtr GetClipboardData(uint format);
+    [DllImport("kernel32.dll")] private static extern UIntPtr GlobalSize(IntPtr memory);
+    [DllImport("kernel32.dll")] private static extern IntPtr GlobalLock(IntPtr memory);
+    [DllImport("kernel32.dll")] private static extern bool GlobalUnlock(IntPtr memory);
+    public static byte[] Read() {
+        uint format = RegisterClipboardFormat("application/vnd.rhwp.fragment.v1+hwpx");
+        if (!OpenClipboard(IntPtr.Zero)) return null;
+        try {
+            IntPtr handle = GetClipboardData(format);
+            if (handle == IntPtr.Zero) return null;
+            ulong size = GlobalSize(handle).ToUInt64();
+            if (size == 0 || size > 16777216) return null;
+            IntPtr data = GlobalLock(handle);
+            if (data == IntPtr.Zero) return null;
+            try {
+                var bytes = new byte[(int)size];
+                Marshal.Copy(data, bytes, 0, bytes.Length);
+                return bytes;
+            } finally { GlobalUnlock(handle); }
+        } finally { CloseClipboard(); }
+    }
+}
+'@
+    }
+    $bytes=[RhwpClipboardProbe]::Read()
+    if (!$bytes) { return $false }
+    $stream=[IO.MemoryStream]::new($bytes,$false)
+    $zip=$null
+    $reader=$null
+    try {
+        $zip=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Read,$true)
+        $reader=[IO.StreamReader]::new($zip.GetEntry('Contents/section0.xml').Open())
+        $section=[xml]$reader.ReadToEnd()
+        return (@($section.SelectNodes("//*[local-name()='t']") | ForEach-Object InnerText) -join '') -ceq $expected
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        if ($zip) { $zip.Dispose() }
+        $stream.Dispose()
+    }
+}
 
 function Control($root, [string]$id) {
     $ae=[System.Windows.Automation.AutomationElement]
@@ -50,6 +114,19 @@ function Select-Menu([string]$menu, [string]$item) {
     $w=Wait-Control $item
     Invoke-Control $w $item
 }
+function Select-SettingsPage($dialog, [string]$id, [string]$caption, [string]$expected) {
+    $tab=Find-RhwpId $dialog $id
+    $selection=$null
+    if ($tab -and $tab.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$selection)) {
+        $selection.Select()
+    } else {
+        $name=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$caption)
+        $header=$dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants,$name) |
+            Where-Object { !$_.Current.IsOffscreen -and !$_.Current.BoundingRectangle.IsEmpty } | Select-Object -First 1
+        Click $header
+    }
+    $null=Wait-RhwpState $app $expected { Control $dialog $expected }
+}
 function Read-Runs {
     $stream=[IO.File]::Open($temp,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
     $zip=$null
@@ -66,14 +143,19 @@ function Read-Runs {
             foreach ($f in $group.SelectNodes("./*[local-name()='font']")) { $faces[$f.GetAttribute('id')]=$f.GetAttribute('face') }
         }
         $families=@{}
-        foreach ($pr in $xml[0].SelectNodes("//*[local-name()='charPr']")) {
-            $ref=$pr.SelectSingleNode("./*[local-name()='fontRef']")
-            if ($ref) { $families[$pr.GetAttribute('id')]=$faces[$ref.GetAttribute('latin')] }
-        }
         $colors=@{}
-        foreach ($pr in $xml[0].SelectNodes("//*[local-name()='charPr']")) { $colors[$pr.GetAttribute('id')]=$pr.GetAttribute('textColor') }
+        $italics=@{}
+        foreach ($pr in $xml[0].SelectNodes("//*[local-name()='charPr']")) {
+            $id=$pr.GetAttribute('id')
+            $colors[$id]=$pr.GetAttribute('textColor')
+            $italics[$id]=$null -ne $pr.SelectSingleNode("./*[local-name()='italic']")
+            $ref=$pr.SelectSingleNode("./*[local-name()='fontRef']")
+            if ($ref) { $families[$id]=$faces[$ref.GetAttribute('latin')] }
+        }
         foreach ($run in $xml[1].SelectNodes("//*[local-name()='run'][*[local-name()='t']]")) {
-            [pscustomobject]@{text=(@($run.SelectNodes("./*[local-name()='t']") | ForEach-Object InnerText) -join ''); color=$colors[$run.GetAttribute('charPrIDRef')]; family=$families[$run.GetAttribute('charPrIDRef')]}
+            $id=$run.GetAttribute('charPrIDRef')
+            [pscustomobject]@{text=(@($run.SelectNodes("./*[local-name()='t']") | ForEach-Object InnerText) -join '')
+                color=$colors[$id];family=$families[$id];italic=$italics[$id]}
         }
     } finally {
         try { if ($zip) { $zip.Dispose() } } finally { $stream.Dispose() }
@@ -86,6 +168,43 @@ function Save-And-Read([string]$text,[string]$color) {
         try { @((Read-Runs) | Where-Object { $_.text -ceq $text -and $_.color -ieq $color }).Count -eq 1 }
         catch [IO.IOException] { $false }
     } 20
+}
+
+function Get-CharacterFormatting($runs) {
+    # Saving can split or combine runs without changing their characters or formatting.
+    foreach ($run in $runs) {
+        foreach ($character in $run.text.ToCharArray()) {
+            [pscustomobject]@{text=[string]$character;color=$run.color;family=$run.family;italic=$run.italic}
+        }
+    }
+}
+
+function Confirm-SavedItalic([bool]$enabled, $original, $proof) {
+    $phase=if ($enabled) { 'applied' } else { 'restored' }
+    $status=if ($enabled) { '기울임꼴 적용됨' } else { '' }
+    $check=[ordered]@{expectedItalic=$enabled;expectedItemStatus=$status}
+    $proof[$phase]=$check
+    try {
+        $null=Wait-RhwpState $app "italic button status $phase" {param($window)
+            $button=Control $window 'ApplyItalic'
+            if (!$button) { return $false }
+            $check.itemStatus=$button.Current.ItemStatus
+            return $check.itemStatus -ceq $status
+        } 8
+    } catch { $check.itemStatusError=$_.Exception.Message }
+
+    $expected=@($original | Select-Object text,color,family,italic)
+    $expected[-1].italic=$enabled
+    Send-RhwpKeys $app @(0x11,0x53)
+    $null=Wait-RhwpState $app "saved HWPX with only the final digit's italic $phase" {
+        if ($app.MainWindowTitle.Contains(' * ')) { return $false }
+        try { $check.reopenedRuns=@(Read-Runs) } catch [IO.IOException] { return $false }
+        $actual=@(Get-CharacterFormatting $check.reopenedRuns)
+        $check.matches=$actual.Count -eq $expected.Count -and
+            @(Compare-Object $expected $actual -Property text,color,family,italic -CaseSensitive -SyncWindow 0).Count -eq 0
+        return $check.matches
+    } 20
+    if ($check.itemStatusError) { throw $check.itemStatusError }
 }
 try {
     Copy-Item -LiteralPath $Fixture -Destination $temp
@@ -121,8 +240,14 @@ try {
             }
             $w=Wait-Control 'ContextCopy'
             Invoke-Control $w 'ContextCopy'
-            $null=Wait-RhwpState $app 'original selection reached the Windows clipboard' {param($x) (Get-Clipboard -Raw) -ceq 'Hello' }
-            $report[($trigger+'ContextCopy')]=(Get-Clipboard -Raw)
+            $copied=@{text=$null}
+            $null=Wait-RhwpState $app 'original selection reached the Windows clipboard' { param($x)
+                $copied.text=Read-ClipboardText
+                $copied.text -ceq 'Hello'
+            }
+            $null=Wait-RhwpState $app 'selected HWPX fragment reached a separate Windows process' { param($x) Test-PublishedDocumentFragment 'Hello' }
+            $report[($trigger+'ContextCopy')]=$copied.text
+            $report[($trigger+'PortableFragment')]='Hello'
         }
         $w=Wait-Control 'FormattingTextColor'
         Invoke-Control $w 'FormattingTextColor'
@@ -191,7 +316,42 @@ try {
         $report.caret=(Read-Runs)
         if ($SmokePath) {
             . (Join-Path $PSScriptRoot 'ImageTileSeams.ps1')
-            $report.imageTileSeams=Test-ImageTileSeams $app $exe $SmokePath $Evidence
+            . (Join-Path $PSScriptRoot 'ChromeMotionProbe.ps1')
+            $errors=@()
+            $report.formattingToolbar=[ordered]@{}
+            $report.stage='formatting button pointer states'
+            try {
+                $w=Wait-Control 'DocumentCanvas'
+                $line=Find-RhwpClass (Control $w 'DocumentCanvas') 'DocumentParagraph' | Where-Object {
+                    $_.Current.Name -ceq ($sample+'7') } | Select-Object -First 1
+                Click $line
+                $null=Wait-RhwpState $app 'keyboard input for the italic selection' {Test-RhwpFocus $app 'DirectEditorInput'}
+                Send-RhwpKeys $app @(0x23)
+                Send-RhwpKeys $app @(0x10,0x25)
+                Set-Clipboard -Value ('rhwp-italic-'+[guid]::NewGuid().ToString('N'))
+                Send-RhwpKeys $app @(0x11,0x43)
+                $before=[ordered]@{}
+                $report.formattingToolbar.before=$before
+                $null=Wait-RhwpState $app 'selected final digit reached the clipboard' {
+                    $before.copied=Read-ClipboardText
+                    return $before.copied -ceq '7'
+                } 15
+                $before.reopenedRuns=@(Read-Runs)
+                $originalItalicCharacters=@(Get-CharacterFormatting $before.reopenedRuns)
+                if (($originalItalicCharacters.text -join '') -cne ($sample+'7') -or
+                    $originalItalicCharacters[-1].italic -isnot [bool] -or $originalItalicCharacters[-1].italic) {
+                    throw 'The saved fixture did not end in the expected non-italic digit.'
+                }
+                $verifyEdit={param([bool]$enabled) Confirm-SavedItalic $enabled $originalItalicCharacters $report.formattingToolbar}
+                Test-RhwpFormattingButtonPaint $app ([IO.Path]::ChangeExtension($Evidence,$null)) $report.formattingToolbar $verifyEdit
+            } catch {
+                $report.formattingToolbar.error=$_.Exception.Message
+                $errors+="Formatting toolbar: $($_.Exception.Message)"
+            }
+            $report.stage='picture tiles and editor chrome motion'
+            try { $report.imageTileSeams=Test-ImageTileSeams $app $exe $SmokePath $Evidence }
+            catch { $errors+="Picture and chrome: $($_.Exception.Message)" }
+            if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
         }
     }
     if ($Scenario -in @('All','Toolbar')) {
@@ -245,6 +405,33 @@ try {
             $false -eq $data.OpenDocumentsInTabs -and (Control $dialog 'PropertyClose')
         } 12
         $report.settingsImmediate=$true
+        Select-SettingsPage $dialog 'SettingsShortcutsTab' '단축키' 'ShortcutSearch'
+        (Control $dialog 'ShortcutSearch').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('문서 닫기')
+        $null=Wait-RhwpState $app 'editable close-document shortcut' { Control $dialog 'ShortcutBinding_file.close' }
+        $binding=Control $dialog 'ShortcutBinding_file.close'
+        if ($binding.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value -cne 'Ctrl+W') {
+            throw 'Close document did not expose its default keyboard binding.'
+        }
+        $binding.SetFocus()
+        $binding.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('Ctrl+Alt+W')
+        Send-RhwpKeys $app @(0x0D)
+        $null=Wait-RhwpState $app 'close shortcut persisted' {
+            $data=[IO.File]::ReadAllText($settings)|ConvertFrom-Json
+            $data.ShortcutOverrides.'file.close' -ceq 'Ctrl+Alt+W'
+        }
+        Invoke-Control $dialog 'ShortcutReset_file.close'
+        $null=Wait-RhwpState $app 'default close shortcut restored' {
+            $data=[IO.File]::ReadAllText($settings)|ConvertFrom-Json
+            !$data.ShortcutOverrides.'file.close'
+        }
+        $report.shortcutDefault='Ctrl+W'
+        $report.shortcutRebindAndReset=$true
+        Select-SettingsPage $dialog 'SettingsUpdatesTab' '업데이트' 'CheckForUpdates'
+        if (!(Control $dialog 'CheckForUpdates').Current.IsEnabled -or
+            (Control $dialog 'DownloadUpdate').Current.IsEnabled -or (Control $dialog 'RestartForUpdate').Current.IsEnabled) {
+            throw 'The standalone EXE should check releases and reserve installation for a signed MSIX.'
+        }
+        $report.portableUpdateControls=$true
         Invoke-Control $dialog 'PropertyClose'
     }
     if ($Scenario -in @('All','Panels')) {

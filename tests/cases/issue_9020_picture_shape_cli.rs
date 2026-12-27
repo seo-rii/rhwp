@@ -443,6 +443,8 @@ fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
         "\n    pub(crate) fn ",
         "\n    fn ",
         "\nfn ",
+        "\npub ",
+        "\npub(",
     ]
     .iter()
     .filter_map(|marker| rest.find(marker))
@@ -462,19 +464,30 @@ fn shape_prop_list_matches_the_setter() {
         env!("CARGO_MANIFEST_DIR"),
         "/src/document_core/commands/object_ops/common.rs"
     ));
+    let helpers = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/document_core/helpers.rs"
+    ));
+    let setter = fn_body(shape, "set_shape_properties_native");
+    let image_fill = fn_body(helpers, "image_fill_from_json");
+    assert!(setter.contains("image_fill_from_json(props_json)"));
     let mut read = std::collections::BTreeSet::new();
-    // 도형 변경 전에 별도로 검사하는 기울기와 회전·대칭 키도 CLI 계약에 속한다.
-    for (body, argument) in [
-        (fn_body(shape, "set_shape_properties_native"), "props_json"),
-        (fn_body(shape, "apply_shape_caption_props"), "props_json"),
-        (fn_body(shape, "validated_skew"), "props"),
+    // 그림 채우기와 밝기·대비 읽기를 포함해 실제 설정기가 위임한 입력도 대조한다.
+    for (body, prefix) in [
+        (setter, "props_json, \""),
+        (
+            fn_body(shape, "apply_shape_caption_props"),
+            "props_json, \"",
+        ),
+        (fn_body(shape, "validated_skew"), "props, \""),
         (
             fn_body(common, "apply_common_obj_attr_from_json"),
-            "props_json",
+            "props_json, \"",
         ),
+        (image_fill, "json, \""),
+        (image_fill, "byte(\""),
     ] {
-        let prefix = format!("{argument}, \"");
-        for rest in body.split(&prefix).skip(1) {
+        for rest in body.split(prefix).skip(1) {
             read.insert(rest[..rest.find('"').unwrap()].to_string());
         }
     }
@@ -566,4 +579,202 @@ fn shape_props_use_decoded_json_and_reject_duplicate_members() {
         assert!(!output.exists());
     }
     let _ = std::fs::remove_file(source);
+}
+
+#[test]
+fn picture_placement_options_and_cell_updates_survive_resave() {
+    for ext in ["hwp", "hwpx"] {
+        let inserted = temp("placement", ext);
+        let changed = temp("placement-changed", ext);
+        let address = [
+            "--table",
+            TABLE_NO,
+            "--row",
+            "0",
+            "--col",
+            "1",
+            "--cell-para",
+            "0",
+        ];
+        let input = sample();
+        let picture = image();
+        let mut args = vec![
+            "edit",
+            "insert-picture",
+            input.as_str(),
+            "--image",
+            picture.as_str(),
+        ];
+        args.extend(address);
+        args.extend([
+            "--width",
+            "3000",
+            "--wrap",
+            "front",
+            "--json",
+            "--verify",
+            "-o",
+            inserted.to_str().unwrap(),
+        ]);
+        let env = ok_envelope(&args);
+        let ctrl = index(&env, "cellCtrl");
+        let ctrl_arg = ctrl.to_string();
+        let mut update = vec![
+            "edit",
+            "set-picture",
+            inserted.to_str().unwrap(),
+            "--ctrl",
+            &ctrl_arg,
+            "--props",
+            r#"{"treatAsChar":true,"textWrap":"BehindText"}"#,
+        ];
+        update.extend(address);
+        update.extend(["--json", "--verify", "-o", changed.to_str().unwrap()]);
+        let env = ok_envelope(&update);
+        assert!(env["ctrl"].is_null());
+        assert_eq!(env["cellCtrl"], ctrl);
+        for (file, wrap, tac) in [
+            (&inserted, TextWrap::InFrontOfText, false),
+            (&changed, TextWrap::BehindText, true),
+        ] {
+            for doc in [open(file), reopen_twice(file)] {
+                let doc = doc.document();
+                let para = cell_paragraph(doc, table_ctrl(doc), 1);
+                let Control::Picture(pic) = &para.controls[ctrl] else {
+                    panic!("칸 그림 누락")
+                };
+                assert_eq!(pic.common.text_wrap, wrap);
+                assert_eq!(pic.common.treat_as_char, tac);
+            }
+        }
+        update.extend(["--section", "0", "--para", "2"]);
+        assert_eq!(run(&update).status.code(), Some(2));
+        std::fs::remove_file(inserted).unwrap();
+        std::fs::remove_file(changed).unwrap();
+    }
+}
+
+#[test]
+fn image_wrap_and_picture_tac_are_independent_options() {
+    let file = temp("image-wrap", "hwpx");
+    for (name, wrap) in [
+        ("front", TextWrap::InFrontOfText),
+        ("behind", TextWrap::BehindText),
+        ("square", TextWrap::Square),
+        ("top-bottom", TextWrap::TopAndBottom),
+        ("tight", TextWrap::Tight),
+        ("through", TextWrap::Through),
+    ] {
+        let env = ok_envelope(&[
+            "edit",
+            "insert-image",
+            &sample(),
+            "--image",
+            &image(),
+            "--width",
+            "3000",
+            "--wrap",
+            name,
+            "--json",
+            "-o",
+            file.to_str().unwrap(),
+        ]);
+        let doc = reopen_twice(&file);
+        let para =
+            &doc.document().sections[index(&env, "section")].paragraphs[index(&env, "paragraph")];
+        let Control::Picture(pic) = &para.controls[index(&env, "ctrl")] else {
+            panic!("본문 그림 누락")
+        };
+        assert_eq!(pic.common.text_wrap, wrap);
+        assert!(!pic.common.treat_as_char);
+        std::fs::remove_file(&file).unwrap();
+    }
+    let env = ok_envelope(&[
+        "edit",
+        "insert-picture",
+        &sample(),
+        "--image",
+        &image(),
+        "--para",
+        "1",
+        "--width",
+        "3000",
+        "--treat-as-char",
+        "--json",
+        "-o",
+        file.to_str().unwrap(),
+    ]);
+    let doc = reopen_twice(&file);
+    let Control::Picture(pic) =
+        &doc.document().sections[0].paragraphs[1].controls[index(&env, "ctrl")]
+    else {
+        panic!("본문 그림 누락")
+    };
+    assert!(pic.common.treat_as_char);
+    std::fs::remove_file(&file).unwrap();
+    for cmd in ["insert-image", "insert-picture"] {
+        let bad = run(&[
+            "edit",
+            cmd,
+            &sample(),
+            "--image",
+            &image(),
+            "--wrap",
+            "invalid",
+            "-o",
+            file.to_str().unwrap(),
+        ]);
+        assert_eq!(bad.status.code(), Some(2));
+        assert!(!file.exists());
+    }
+}
+
+#[test]
+fn mcp_picture_tools_expose_placement_and_cell_addresses() {
+    let manifest = ok_envelope(&["capabilities", "--mcp"]);
+    let tool = |name: &str| {
+        manifest["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == name)
+            .unwrap()
+    };
+    for name in ["hwp_insert_image", "hwp_insert_picture"] {
+        let definition = tool(name);
+        let props = &definition["inputSchema"]["properties"];
+        assert_eq!(
+            props["wrap"]["enum"],
+            serde_json::json!([
+                "front",
+                "behind",
+                "square",
+                "top-bottom",
+                "tight",
+                "through"
+            ])
+        );
+        assert_eq!(props["treatAsChar"]["type"], "boolean");
+        let args = definition["cli"]["optionalArgs"].as_array().unwrap();
+        assert!(args
+            .iter()
+            .any(|arg| arg["when"] == "wrap"
+                && arg["args"] == serde_json::json!(["--wrap", "{wrap}"])));
+        assert!(args.iter().any(|arg| arg["when"] == "treatAsChar"
+            && arg["args"] == serde_json::json!(["--treat-as-char"])));
+    }
+    let set = tool("hwp_set_picture");
+    let schema = &set["inputSchema"];
+    assert_eq!(
+        schema["oneOf"][0]["required"],
+        serde_json::json!(["section", "paragraph"])
+    );
+    assert_eq!(
+        schema["oneOf"][1]["required"],
+        serde_json::json!(["table", "row", "col"])
+    );
+    let args = set["cli"]["optionalArgs"].as_array().unwrap();
+    for key in ["section", "paragraph", "table", "row", "col", "cellPara"] {
+        assert!(args.iter().any(|arg| arg["when"] == key));
+    }
 }

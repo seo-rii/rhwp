@@ -19,9 +19,26 @@ internal static partial class LocalAgentDocumentTools
     internal static bool SameTextLeaf(TextPosition a, TextPosition b) => a.Section == b.Section &&
         a.Paragraph == b.Paragraph && a.CellPath.SequenceEqual(b.CellPath);
 
-    internal static bool ContainsCaret(TextSelection range, TextPosition p) => SameTextLeaf(range.Anchor, range.Focus) &&
-        SameTextLeaf(range.Anchor, p) && p.ScalarOffset >= Math.Min(range.Anchor.ScalarOffset, range.Focus.ScalarOffset) &&
-        p.ScalarOffset <= Math.Max(range.Anchor.ScalarOffset, range.Focus.ScalarOffset);
+    internal static TextPosition AtScalar(TextPosition position, uint scalar) =>
+        position.ScalarOffset == scalar ? position : position with { ScalarOffset = scalar, InlineAffinity = 0 };
+
+    internal static TextPosition AtRangeScalar(TextSelection range, uint scalar, bool trailing = false)
+    {
+        var (first, last) = (range.Anchor.ScalarOffset, range.Anchor.InlineAffinity)
+            .CompareTo((range.Focus.ScalarOffset, range.Focus.InlineAffinity)) <= 0
+            ? (range.Anchor, range.Focus) : (range.Focus, range.Anchor);
+        if (trailing && last.ScalarOffset == scalar) return last;
+        return first.ScalarOffset == scalar ? first : AtScalar(last, scalar);
+    }
+
+    internal static bool ContainsCaret(TextSelection range, TextPosition p)
+    {
+        if (!SameTextLeaf(range.Anchor, range.Focus) || !SameTextLeaf(range.Anchor, p)) return false;
+        var (start, end) = Compare(range.Anchor, range.Focus) <= 0 ? (range.Anchor, range.Focus) : (range.Focus, range.Anchor);
+        return Compare(p, start) >= 0 && Compare(p, end) <= 0;
+        static int Compare(TextPosition a, TextPosition b) => a.ScalarOffset != b.ScalarOffset
+            ? a.ScalarOffset.CompareTo(b.ScalarOffset) : a.InlineAffinity.CompareTo(b.InlineAffinity);
+    }
 
     internal static LocalAgentTextTarget ResolveTextTarget(LocalAgentContext context, JsonElement args,
         string? find = null, int? occurrence = null)
@@ -66,7 +83,7 @@ internal static partial class LocalAgentDocumentTools
                     uint from = origin;
                     foreach (var rune in candidate.Text.AsSpan(0, index).EnumerateRunes()) from = checked(from + 1);
                     uint to = checked(from + (uint)find.EnumerateRunes().Count());
-                    match = candidate with { Match = new(range.Anchor with { ScalarOffset = from }, range.Anchor with { ScalarOffset = to }) };
+                    match = candidate with { Match = new(AtRangeScalar(range, from), AtRangeScalar(range, to, trailing: true)) };
                     if (occurrence is not null) return match;
                 }
                 index += find.Length;

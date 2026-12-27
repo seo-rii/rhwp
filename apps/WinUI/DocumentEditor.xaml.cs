@@ -42,10 +42,15 @@ public sealed partial class DocumentEditor : UserControl
     public DocumentEditor()
     {
         InitializeComponent();
+        InitializeChromeMotion();
         ApplyEditorPreferences(EditorPreferences.Default);
         Root.AddHandler(UIElement.DragOverEvent, new DragEventHandler(OnFilesDragOver), handledEventsToo: true);
         Root.AddHandler(UIElement.DropEvent, new DragEventHandler(OnFilesDropped), handledEventsToo: true);
         InitializeViewportNavigation();
+        Root.AddHandler(UIElement.KeyDownEvent, new Microsoft.UI.Xaml.Input.KeyEventHandler((_, _) =>
+            lastWorkspaceInput = Environment.TickCount64), handledEventsToo: true);
+        Root.AddHandler(UIElement.PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) =>
+            lastWorkspaceInput = Environment.TickCount64), handledEventsToo: true);
         PageCanvas.AutomationStarted += () =>
         {
             if (!closing && suspendedView is null)
@@ -79,8 +84,9 @@ public sealed partial class DocumentEditor : UserControl
     }
 
     internal MainWindow? WindowOwner => owner;
-    internal bool HasDocument => fileName is not null;
-    internal string DocumentTitle => (fileName ?? UntitledDocumentName) + (editorInfo?.IsDirty == true ? " *" : "");
+    internal bool HasDocument => fileName is not null || HasPendingWorkspace;
+    internal string DocumentTitle => (fileName ?? pendingWorkspaceTab?.Title ?? UntitledDocumentName) +
+        (editorInfo?.IsDirty == true || PendingWorkspaceDirty ? " *" : "");
     internal bool CanSwitchAway => !closing && !confirmingClose && !picking &&
         documentRequest is null && (!editorBusy || directQueueRunning);
     internal bool CanTransferView => CanSwitchAway && DocumentActionsAvailable &&
@@ -126,6 +132,7 @@ public sealed partial class DocumentEditor : UserControl
                 requestedNativeZoom = null;
         }
         suspendedView = null;
+        viewportMoving = false;
         foreach (var accelerator in Root.KeyboardAccelerators)
             accelerator.IsEnabled = true;
         if (restoreFocus)
@@ -335,6 +342,7 @@ public sealed partial class DocumentEditor : UserControl
         RefreshButtons();
         try
         {
+            await PersistAgentConversationAsync();
             PageInfo? result = await action(request.Token, progress);
             if (closing || request.IsCancellationRequested)
                 return false;
@@ -349,6 +357,10 @@ public sealed partial class DocumentEditor : UserControl
                 InvalidateSearchResults();
             }
 
+            if (!restoringWorkspaceTab) WorkspaceId = Guid.NewGuid();
+            lastWorkspaceTab = null;
+            workspaceSnapshotTarget = null;
+            discardedOnClose = false;
             fileName = name;
             page = result;
             Task? bookkeeping = onCommitted?.Invoke(result);
@@ -368,6 +380,8 @@ public sealed partial class DocumentEditor : UserControl
             }
             if (bookkeeping is not null)
                 await bookkeeping;
+            SetAgentWorkspaceIdentity(WorkspaceId.ToString("N"));
+            await RestoreAgentConversationAsync();
             awaitingFirstPaint = progress is not null && ReferenceEquals(openingPaintProgress, progress);
             return true;
         }
@@ -451,11 +465,8 @@ public sealed partial class DocumentEditor : UserControl
             capabilitiesStarted = true;
             _ = RefreshRecentDocumentsAsync();
             _ = LoadTitleBarLogoAsync();
-            _ = LoadDocumentExportCapabilitiesAsync();
-            _ = LoadInsertCapabilitiesAsync();
-            _ = LoadTableToolbarAsync();
-            _ = LoadPageSetupCapabilityAsync();
-            _ = LoadHeaderFooterCapabilityAsync();
+            _ = worker.LoadStartupCapabilitiesAsync(LoadFormattingCapabilitiesAsync, LoadDocumentExportCapabilitiesAsync,
+                LoadInsertCapabilitiesAsync, LoadTableToolbarAsync, LoadPageSetupCapabilityAsync, LoadHeaderFooterCapabilityAsync);
         }
         ResumeView(restoreFocus: true);
         QueueRender();
@@ -468,6 +479,8 @@ public sealed partial class DocumentEditor : UserControl
         if (observedXamlRoot is { } root)
             root.Changed -= OnXamlRootChanged;
         observedXamlRoot = null;
+        if (panelSlide.Animation is not null) FinishChromeSlide(panelSlide);
+        if (toolbarSlide.Animation is not null) FinishChromeSlide(toolbarSlide);
         if (closing)
             ClearPage();
     }
@@ -499,6 +512,7 @@ public sealed partial class DocumentEditor : UserControl
         CloseButton.IsEnabled = available && fileName is not null;
         PreviousPageMenuItem.IsEnabled = available && page is { Page: > 0 };
         NextPageMenuItem.IsEnabled = available && page is PageInfo current && current.Page + 1 < current.PageCount;
+        ViewPageNavigationMenu.IsEnabled = PreviousPageMenuItem.IsEnabled || NextPageMenuItem.IsEnabled;
         ZoomOutButton.IsEnabled = available && page is not null && ViewZoom > MinZoom;
         ZoomInButton.IsEnabled = available && page is not null && ViewZoom < MaxZoom;
         RefreshFitZoomActions(available && page is not null);
@@ -544,9 +558,9 @@ public sealed partial class DocumentEditor : UserControl
             control.Visibility = visibility;
     }
 
-    internal bool NeedsVisibleClosePrompt => editorInfo?.IsDirty == true;
+    internal bool NeedsVisibleClosePrompt => editorInfo?.IsDirty == true || PendingWorkspaceDirty;
 
-    internal async Task<bool> CanCloseAsync()
+    internal async Task<bool> CanCloseAsync(bool keepUnopenedWorkspace = false)
     {
         if (confirmingClose || closing || picking || documentRequest is not null)
             return false;
@@ -561,15 +575,24 @@ public sealed partial class DocumentEditor : UserControl
             return false;
         }
 
+        await RestorePendingWorkspaceAsync();
+        discardedOnClose = false;
         confirmingClose = true;
         try
         {
             // Return the canceled native closing event before opening a modal
             // prompt or destroying the window in a new dispatcher turn.
             await Task.Yield();
+            if (HasPendingWorkspace)
+            {
+                if (keepUnopenedWorkspace || !PendingWorkspaceDirty) return true;
+                discardedOnClose = await ConfirmDiscardUnopenedWorkspaceAsync();
+                return discardedOnClose;
+            }
             UnsavedDecision decision = await ResolveUnsavedChangesAsync(closingWindow: true);
             if (decision == UnsavedDecision.Cancel)
                 return false;
+            discardedOnClose = decision == UnsavedDecision.Discard;
         }
         finally
         {
@@ -581,6 +604,9 @@ public sealed partial class DocumentEditor : UserControl
 
     internal async Task FinishCloseAsync()
     {
+        updateRequest?.Cancel();
+        ForgetDownloadedUpdate();
+        await PersistAgentConversationAsync();
         closing = true;
         FinishOpeningProgress();
         currentWork?.Dispose();

@@ -8,7 +8,7 @@ use super::composer::{
     expand_pua_render_text_in_style, pua_overlap_number_border, CharOverlapInfo,
 };
 pub(crate) use super::image_resolver::{
-    bmp_bytes_to_png_bytes, detect_image_mime_type, pcx_bytes_to_png_bytes,
+    bmp_bytes_to_png_bytes, convert_wmf_to_svg, detect_image_mime_type, pcx_bytes_to_png_bytes,
     real_picture_watermark_bytes_to_hancom_tone_png_bytes,
     real_picture_watermark_fill_bytes_to_hancom_tone_png_bytes, tiff_bytes_to_png_bytes,
     watermark_jpeg_bytes_to_hancom_baked_png_bytes,
@@ -28,8 +28,10 @@ use crate::paint::{PaintOp, TextDecorationKind};
 use std::fmt::Write as _;
 
 mod char_overlap;
+mod image_uri;
 #[cfg(not(target_arch = "wasm32"))]
 mod italic_fonts;
+mod pdf_spaces;
 mod pua_glyph;
 mod stroke_pattern;
 
@@ -46,6 +48,13 @@ fn implicit_symbol_svg(
         super::implicit_symbol::InkShape::Ellipse => format!(
             "<ellipse cx=\"{cx:.4}\" cy=\"{cy:.4}\" rx=\"{rx:.4}\" ry=\"{ry:.4}\" {attrs}/>\n"
         ),
+        super::implicit_symbol::InkShape::Diamond => {
+            let [(lx, ly), (tx, ty), (rx, ry), (bx, by)] =
+                super::implicit_symbol::diamond_vertices(cx, cy, rx, ry);
+            format!(
+                "<polygon points=\"{lx:.4},{ly:.4} {tx:.4},{ty:.4} {rx:.4},{ry:.4} {bx:.4},{by:.4}\" {attrs}/>\n"
+            )
+        }
         super::implicit_symbol::InkShape::Rectangle => format!(
             "<rect x=\"{:.4}\" y=\"{:.4}\" width=\"{:.4}\" height=\"{:.4}\" {attrs}/>\n",
             cx - rx,
@@ -68,7 +77,7 @@ fn implicit_symbol_svg(
                 ellipse(rx * inner, ry * inner),
             )
         }
-        super::implicit_symbol::InkShape::Frame { inner } => {
+        super::implicit_symbol::InkShape::Frame { inner, .. } => {
             let rect = |rx: f64, ry: f64| {
                 format!(
                     "M{:.4} {:.4}h{:.4}v{:.4}h{:.4}Z",
@@ -151,6 +160,7 @@ pub enum FontEmbedMode {
 pub struct SvgRenderer {
     /// SVG 출력 버퍼
     output: super::svg_buffer::SvgBuffer,
+    image_uris: image_uri::ImageUris,
     /// 그라데이션 정의 버퍼 (<defs> 내부)
     defs: Vec<String>,
     /// 그라데이션 ID 카운터
@@ -245,6 +255,10 @@ pub struct SvgRenderer {
     /// 직교 장치 선에만 raster 힌트를 전달한다. 그룹 변환을 벗어나면 이전 상태로 복원한다.
     axis_stroke_hint_allowed: bool,
     axis_stroke_hint_stack: Vec<bool>,
+    /// 이 SVG를 PDF로 바꾼다. 낱말 사이 공백을 글자층에 남긴다.
+    pub(crate) pdf_text_layer: bool,
+    /// 공백을 앞 글자에 붙일 때 확인하는 현재 글줄.
+    pdf_text_line: Option<pdf_spaces::Line>,
 }
 
 /// 디버그 오버레이용 문단 경계 정보
@@ -398,6 +412,7 @@ impl SvgRenderer {
     pub fn new() -> Self {
         Self {
             output: Default::default(),
+            image_uris: Default::default(),
             defs: Vec::new(),
             gradient_counter: 0,
             clip_counter: 0,
@@ -433,6 +448,8 @@ impl SvgRenderer {
             active_decoration_width: None,
             axis_stroke_hint_allowed: true,
             axis_stroke_hint_stack: Vec::new(),
+            pdf_text_layer: false,
+            pdf_text_line: None,
         }
     }
 
@@ -446,6 +463,7 @@ impl SvgRenderer {
         maximum: usize,
         reservation: std::sync::Arc<dyn crate::storage::Reservation>,
     ) {
+        self.image_uris.disable();
         self.output.bounded(maximum, reservation);
     }
 
@@ -1261,12 +1279,20 @@ impl SvgRenderer {
                         node.bbox.x, node.bbox.y,
                     ));
                 }
-                self.output.push_str(&eq.svg_content);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.prepare_embedded_equation_font_coverage(&eq.svg_content);
+                let equation_svg = super::equation::svg_render::render_equation_svg_with_fallback(
+                    &eq.layout_box,
+                    &eq.color_str,
+                    eq.font_size,
+                    &|family, glyph| self.source_font_coverage.covers(family, glyph),
+                );
+                self.output.push_str(&equation_svg);
                 self.output.push_str("</g>\n");
                 // 폰트 임베딩: 수식에서 사용된 글자 수집
                 if self.font_embed_mode != FontEmbedMode::None {
                     // SVG <text> 요소마다 실제 사용하는 글꼴의 글자를 수집한다.
-                    for segment in eq.svg_content.split("</text>") {
+                    for segment in equation_svg.split("</text>") {
                         if let Some(start) = segment.rfind('>') {
                             let text = &segment[start + 1..];
                             let header = &segment[..start];
@@ -1554,6 +1580,16 @@ impl SvgRenderer {
             }
         }
 
+        let group_transform = match &node.node_type {
+            RenderNodeType::Group(group) => group.paint_transform,
+            _ => None,
+        };
+        if let Some([a, b, c, d, e, f]) = group_transform {
+            self.output.push_str(&format!(
+                "<g transform=\"matrix({a} {b} {c} {d} {e} {f})\">\n"
+            ));
+        }
+
         // [Issue #1167] 자식을 z-order plane 순서로 순회한다.
         // SVG 는 후순위가 위로 합성되므로, BehindText 그림(워터마크)은 본문(Flow)
         // 보다 먼저, InFrontOfText 그림(직인 등)은 본문보다 나중에 그려야 한다.
@@ -1576,6 +1612,10 @@ impl SvgRenderer {
             for child in &node.children {
                 self.render_node(child);
             }
+        }
+
+        if group_transform.is_some() {
+            self.output.push_str("</g>\n");
         }
 
         // 디버그 오버레이: skip 깊이 복원
@@ -1694,8 +1734,44 @@ impl SvgRenderer {
             ..grad.clone()
         });
 
-        let def = match grad.gradient_type {
-            4 if bbox.2 > 0.0 && bbox.3 > 0.0 => {
+        let def = match (
+            grad.gradient_type,
+            super::gradient_geometry::conical_center(grad, bbox),
+        ) {
+            (3, Some((cx, cy))) => {
+                let (x, y, w, h) = bbox;
+                // Nested circular sectors cover the whole box without white
+                // seams between adjacent antialiased edges.
+                let radius = (cx - x).max(x + w - cx).hypot((cy - y).max(y + h - cy)) + 1.0;
+                let first = color_to_svg(grad.colors[0]);
+                let mut pattern = format!(
+                    r#"<pattern id="{id}" patternUnits="userSpaceOnUse" x="{x}" y="{y}" width="{w}" height="{h}" viewBox="{x} {y} {w} {h}"><rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{first}"/>"#
+                );
+                for (colors, stops) in grad
+                    .colors
+                    .chunks_exact(2)
+                    .zip(grad.positions.chunks_exact(2))
+                    .skip(1)
+                {
+                    let (sin, cos) = (std::f64::consts::PI * stops[0]).sin_cos();
+                    let (dx, dy) = (radius * cos, radius * sin);
+                    let (x1, y1, x2, y2) = if grad.angle == 90 {
+                        // Rotate the two sector rays about the physical center.
+                        (cx + dy, cy - dx, cx - dy, cy - dx)
+                    } else {
+                        (cx + dx, cy + dy, cx + dx, cy - dy)
+                    };
+                    let large = u8::from(stops[0] < 0.5);
+                    let color = color_to_svg(colors[0]);
+                    let _ = write!(
+                        pattern,
+                        r#"<path d="M{cx} {cy}L{x1} {y1}A{radius} {radius} 0 {large} 1 {x2} {y2}Z" fill="{color}"/>"#
+                    );
+                }
+                pattern.push_str("</pattern>");
+                pattern
+            }
+            (4, _) if bbox.2 > 0.0 && bbox.3 > 0.0 => {
                 let (bx, by, bw, bh) = bbox;
                 let (cx, cy, radius, cos, sin) =
                     super::square_gradient_geometry(grad, bx, by, bw, bh);
@@ -1720,7 +1796,7 @@ impl SvgRenderer {
                 pattern.push_str("</pattern>\n");
                 pattern
             }
-            2 => {
+            (2, _) => {
                 // 원형 (Radial)
                 if let Some((cx, cy, radius)) =
                     super::gradient_geometry::radial_circle(bbox, grad.center_x, grad.center_y)
@@ -2142,9 +2218,9 @@ impl SvgRenderer {
         };
         // 브라우저가 JPEG EXIF 방향으로 돌려 그리지 않게 한/글처럼 바이트 그대로의 방향을 둔다.
         let upright = crate::renderer::image_resolver::upright_jpeg(render_bytes);
-        let base64_data = base64::engine::general_purpose::STANDARD
-            .encode(upright.as_deref().unwrap_or(render_bytes));
-        let data_uri = format!("data:{};base64,{}", render_mime, base64_data);
+        let data_uri = self
+            .image_uris
+            .encode(render_mime, upright.as_deref().unwrap_or(render_bytes));
 
         let effect_filter_id = if preserve_color_watermark || adjustments_baked {
             None
@@ -2473,9 +2549,9 @@ impl SvgRenderer {
 
         // 브라우저가 JPEG EXIF 방향으로 돌려 그리지 않게 한/글처럼 바이트 그대로의 방향을 둔다.
         let upright = crate::renderer::image_resolver::upright_jpeg(&render_data);
-        let base64_data = base64::engine::general_purpose::STANDARD
-            .encode(upright.as_deref().unwrap_or(&render_data));
-        let data_uri = format!("data:{};base64,{}", render_mime, base64_data);
+        let data_uri = self
+            .image_uris
+            .encode(render_mime, upright.as_deref().unwrap_or(&render_data));
 
         let fill_mode = img.fill_mode.unwrap_or(ImageFillMode::FitToSize);
         let image_size = parse_image_dimensions(&render_data)
@@ -3569,6 +3645,8 @@ impl Renderer for SvgRenderer {
         self.width = width;
         self.height = height;
         self.output.clear();
+        self.pdf_text_line = None;
+        self.image_uris.clear();
         self.defs.clear();
         self.defs_ids.clear();
         self.gradient_counter = 0;
@@ -3591,6 +3669,7 @@ impl Renderer for SvgRenderer {
     }
 
     fn end_page(&mut self) {
+        self.image_uris.clear();
         // 디버그 오버레이 출력
         if self.debug_overlay {
             self.render_debug_overlay();
@@ -3666,6 +3745,7 @@ impl Renderer for SvgRenderer {
 
         let color = color_to_svg(style.color);
         let base_font_size = style.effective_font_size();
+        self.begin_pdf_text_run(y);
         // 위첨자/아래첨자는 레이아웃 advance 는 원래 run 기준으로 유지하고,
         // 실제 SVG glyph 크기와 baseline 만 Canvas/HTML 출력과 동일하게 조정한다.
         let (font_size, y) = style.script_draw_metrics(base_font_size, y);
@@ -3873,10 +3953,16 @@ impl Renderer for SvgRenderer {
         // 원 글꼴의 획이 저장 간격보다 넓어 실선으로 겹치는 경우에만 아래에서
         // 낱글자별 짧은 획으로 그린다. 한 줄 전체를 밑줄로 대체하지 않는다.
 
-        // 그림자 렌더링 (원본 아래에 오프셋된 그림자색 텍스트)
-        if !self.suppress_text_glyphs && style.shadow_type > 0 {
-            let shadow_color = color_to_svg(style.shadow_color);
-            for [dx, dy] in crate::paint::text_shadow::offsets(style) {
+        // 그림자와 양각·음각 (원본 아래에 옮겨 그린 같은 글자)
+        if !self.suppress_text_glyphs {
+            let shadows = crate::paint::text_shadow::offsets(style)
+                .map(|offset| (offset, style.shadow_color));
+            let relief = crate::paint::text_relief::passes(style.emboss, style.engrave, font_size)
+                .into_iter()
+                .flatten()
+                .map(|(offset, color)| ([offset; 2], color));
+            for ([dx, dy], color) in shadows.chain(relief) {
+                let shadow_color = color_to_svg(color);
                 for (char_idx, cluster_str) in clusters.iter() {
                     let painted = visual_positions
                         .as_ref()
@@ -3974,6 +4060,7 @@ impl Renderer for SvgRenderer {
                 let cluster_str = painted.as_ref();
                 // 공백의 저장 전진폭·장식은 유지하되 글꼴의 잘못된 NBSP 윤곽선은 그리지 않는다.
                 if super::text_glyph_visibility::is_nonprinting_cluster(cluster_str) {
+                    self.keep_pdf_space(cluster_str);
                     continue;
                 }
                 if cluster_str == "-" {
@@ -4020,30 +4107,22 @@ impl Renderer for SvgRenderer {
                     super::implicit_symbol::ink(symbol_sources.as_deref(), *char_idx, style)
                 {
                     let char_x = x + cluster_x(*char_idx, cluster_str);
-                    if style.emboss || style.engrave {
-                        let offset = (font_size / 20.0).max(1.0);
-                        let (upper, lower) = if style.emboss {
-                            ("#ffffff", "#808080")
-                        } else {
-                            ("#808080", "#ffffff")
-                        };
-                        for (delta, fill) in [(-offset, upper), (offset, lower)] {
-                            self.output.push_str(&implicit_symbol_svg(
-                                shape,
-                                char_x + cx + delta,
-                                y + cy + delta,
-                                rx,
-                                ry,
-                                &format!("fill=\"{fill}\""),
-                            ));
-                        }
-                    }
                     let fill = if outline_attrs.is_some() {
                         "none"
                     } else {
                         &color
                     };
-                    let attrs = attrs_for_cluster(cluster_str, fill);
+                    let attrs = if matches!(
+                        shape,
+                        super::implicit_symbol::InkShape::Frame {
+                            emboldened: true,
+                            ..
+                        }
+                    ) {
+                        format!("fill=\"{fill}\"")
+                    } else {
+                        attrs_for_cluster(cluster_str, fill)
+                    };
                     let outline = outline_attrs.as_deref().unwrap_or("");
                     self.output.push_str(&implicit_symbol_svg(
                         shape,
@@ -4213,7 +4292,11 @@ impl Renderer for SvgRenderer {
                     self.draw_top_underline(x, y, x + text_width, &ul_color, &top, left);
                 } else if let Some(lines) = multi {
                     for (dy_em, width_em) in lines {
-                        let ly = y + font_size * dy_em;
+                        let ly = y
+                            + font_size * dy_em
+                            + crate::renderer::text_decoration::bottom_underline_shift(
+                                style, font_size,
+                            );
                         self.output.push_str(&format!(
                         "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{}\" stroke-width=\"{:.2}\"/>\n",
                         x,
@@ -4228,8 +4311,9 @@ impl Renderer for SvgRenderer {
                     let ul_y = match style.underline {
                         UnderlineType::Top => y - font_size + 1.0,
                         _ => {
-                            y + font_size
-                                * crate::renderer::text_decoration::UNDERLINE_BASELINE_RATIO
+                            y + crate::renderer::text_decoration::bottom_underline_offset(
+                                style, font_size,
+                            )
                         }
                     };
                     self.draw_line_shape(
@@ -4477,9 +4561,9 @@ impl Renderer for SvgRenderer {
             };
         // 브라우저가 JPEG EXIF 방향으로 돌려 그리지 않게 한/글처럼 바이트 그대로의 방향을 둔다.
         let upright = crate::renderer::image_resolver::upright_jpeg(&render_data);
-        let base64_data = base64::engine::general_purpose::STANDARD
-            .encode(upright.as_deref().unwrap_or(&render_data));
-        let data_uri = format!("data:{};base64,{}", render_mime, base64_data);
+        let data_uri = self
+            .image_uris
+            .encode(render_mime, upright.as_deref().unwrap_or(&render_data));
         self.output.push_str(&format!(
             "<image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"{}\"/>\n",
             x, y, w, h, data_uri,
@@ -4640,23 +4724,6 @@ fn escape_xml(s: &str) -> String {
     result
 }
 
-/// WMF 바이트를 SVG로 변환한다. 실패 시 None 반환.
-pub(crate) fn convert_wmf_to_svg(data: &[u8]) -> Option<Vec<u8>> {
-    use crate::wmf::converter::{SVGPlayer, WMFConverter};
-    let player = SVGPlayer::new();
-    let converter = WMFConverter::new(data, player);
-    let fallback = converter.run().ok()?;
-    // 표준 WMFC만 복원한다. 알 수 없는 escape나 불완전한 EMF+를 부분 표시하지 않는다.
-    if let Some(emf) = crate::parser::ole_container::emf_from_wmf_comment_chunks(data) {
-        if let Some(viewport) = super::metafile_geometry::svg_viewport(&fallback) {
-            if let Some(svg) = crate::emf::emfplus::convert_supported(&emf, viewport) {
-                return Some(svg);
-            }
-        }
-    }
-    Some(fallback)
-}
-
 /// A source-pixel difference is real content, even when it is only one pixel.
 /// In a two-pixel pattern tile it can select half the image. Compare the source
 /// window itself; display scale and pixel rounding do not erase that selection.
@@ -4718,14 +4785,18 @@ pub(crate) fn compute_image_crop_src(
                     .then(|| crop_end as f64 / img_px)
                     .filter(|scale| scale.is_finite() && *scale > 0.0)
             };
-            match (axis_scale(cl, cr, img_w_px), axis_scale(ct, cb, img_h_px)) {
-                (Some(sx), Some(sy)) => {
-                    let scale = sx.max(sy);
-                    Some((scale, scale))
-                }
-                (Some(scale), None) | (None, Some(scale)) => Some((scale, scale)),
-                (None, None) => None,
-            }
+            let scale = match (axis_scale(cl, cr, img_w_px), axis_scale(ct, cb, img_h_px)) {
+                (Some(sx), Some(sy)) => sx.max(sy),
+                (Some(scale), None) | (None, Some(scale)) => scale,
+                (None, None) => return None,
+            };
+            // 한 축의 0 시작 끝점을 전체 범위로 본 가정은 다른 축의 자르기 끝점이
+            // 디코딩 그림 밖으로 나가면 성립하지 않는다(그 축도 잘린 경계였다).
+            // 자르기 창은 그림 안에 있어야 하므로 이 후보를 버리고 표준 단위로 간다.
+            // 운문산 5장 17쪽 그림: 아래 끝 116537/1632px = 71.4 이면 오른쪽 끝
+            // 115155 가 1612px 로 1550px 그림을 넘는다. 75 HU/px 면 1535·1554px.
+            let within = |end: i32, img_px: f64| f64::from(end) / scale <= img_px + 1.0;
+            (within(cr, img_w_px) && within(cb, img_h_px)).then_some((scale, scale))
         })
         .unwrap_or((HU_PER_PX, HU_PER_PX));
     let src_x = cl as f64 / scale_x;
@@ -5397,10 +5468,10 @@ pub(crate) fn svg_font_style_element(css: &str) -> String {
 /// 임베디드 폰트는 서브셋하지 않고 원본 전체를 data-URI 로 임베딩한다.
 fn embedded_font_face_css(
     font_name: &str,
-    embedded_fonts: &std::collections::HashMap<String, Vec<u8>>,
+    embedded_fonts: &std::collections::HashMap<String, impl AsRef<[u8]>>,
     chars: &std::collections::HashSet<char>,
 ) -> Option<String> {
-    let bytes = embedded_fonts.get(font_name)?;
+    let bytes = embedded_fonts.get(font_name)?.as_ref();
     if bytes.is_empty() {
         return None;
     }
@@ -5481,6 +5552,13 @@ pub fn generate_embedded_font_style(
     renderer: &SvgRenderer,
     embedded_fonts: &std::collections::HashMap<String, Vec<u8>>,
 ) -> String {
+    embedded_font_style_from_sources(renderer, embedded_fonts)
+}
+
+pub(crate) fn embedded_font_style_from_sources(
+    renderer: &SvgRenderer,
+    embedded_fonts: &std::collections::HashMap<String, impl AsRef<[u8]>>,
+) -> String {
     let mut css = String::new();
     for (font_name, request) in font_style_requests(renderer) {
         if let Some(line) = embedded_font_face_css(&font_name, embedded_fonts, &request.chars) {
@@ -5536,6 +5614,15 @@ pub fn generate_font_style(
     renderer: &SvgRenderer,
     font_paths: &[std::path::PathBuf],
     embedded_fonts: &std::collections::HashMap<String, Vec<u8>>,
+) -> String {
+    font_style_from_sources(renderer, font_paths, embedded_fonts)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn font_style_from_sources(
+    renderer: &SvgRenderer,
+    font_paths: &[std::path::PathBuf],
+    embedded_fonts: &std::collections::HashMap<String, impl AsRef<[u8]>>,
 ) -> String {
     let codepoints = font_style_requests(renderer);
     if codepoints.is_empty() {

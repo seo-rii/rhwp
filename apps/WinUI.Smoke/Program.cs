@@ -25,6 +25,24 @@ if (args is ["--local-agent-objects-contract-only"] or ["--local-agent-objects-c
     return;
 }
 
+if (args is ["--local-agent-review-worker"] or ["--local-agent-review-worker", _])
+{
+    await LocalAgentBatchSmoke.RunWorkerAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-batch-contract-only"])
+{
+    await LocalAgentBatchSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--local-agent-conversation-contract-only"])
+{
+    await LocalAgentConversationSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--explorer-preview-registration-contract-only"])
 {
     ExplorerPreviewRegistrationSmoke.Run();
@@ -68,6 +86,36 @@ if (args is ["--document-backup-contract-only"])
 if (args is ["--status-navigation-contract-only"])
 {
     await StatusNavigationSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--document-recovery-contract-only"])
+{
+    await RecoverySmoke.RunAsync();
+    return;
+}
+
+if (args is ["--app-update-contract-only"])
+{
+    await AppUpdateSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--shortcut-settings-contract-only"])
+{
+    EditorShortcutSmoke.Run();
+    return;
+}
+
+if (args is ["--workspace-contract-only"])
+{
+    await WorkspaceSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--startup-capability-contract-only"])
+{
+    await StartupCapabilitySmoke.RunAsync();
     return;
 }
 
@@ -164,6 +212,7 @@ if (args.Length != 2 && !testLivePdf)
 PinchZoomSmoke.Run();
 DrawingInteractionSmoke.Run();
 await StatusNavigationSmoke.RunAsync();
+await StartupCapabilitySmoke.RunAsync();
 
 var dispatcher = new NativeWorkerDispatcher();
 try

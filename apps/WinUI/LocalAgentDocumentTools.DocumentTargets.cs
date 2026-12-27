@@ -72,7 +72,7 @@ internal static partial class LocalAgentDocumentTools
             if (caret is null || caret.Page >= active.PageCount) throw new InvalidDataException("Could not locate the page of the observed paragraph.");
             var page = caret.Page == active.Page ? active : await worker.GetPageAsync(active, caret.Page, token);
             uint length = leaf.GetProperty("length").GetUInt32();
-            var range = new TextSelection(anchor with { ScalarOffset = 0 }, anchor with { ScalarOffset = length });
+            var range = new TextSelection(anchor with { ScalarOffset = 0, InlineAffinity = 0 }, anchor with { ScalarOffset = length, InlineAffinity = 0 });
             string id = AddressId(anchor);
             string where = Location(page, anchor);
             var scoped = source with { Text = value, Truncated = false, PageNumber = page.Page + 1,

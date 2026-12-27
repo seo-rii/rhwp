@@ -289,7 +289,8 @@ public sealed partial class DocumentEditor
                     TextPosition focus = current.Selection.Focus;
                     editorInfo = await worker.BeginEditAsync(active.Target, new TextSelection(focus, focus), token);
                 }
-                var edit = await worker.EditTableGridAsync(active.Target, current.Selection, current.All, action, token);
+                var edit = await worker.EditTableGridAsync(active.Target, current.Selection, current.All, action, token,
+                    ExplicitCells(current.Block));
                 await RefreshEditedPageAsync(active, edit);
                 directEditing = true;
                 preferredX = null;

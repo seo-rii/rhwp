@@ -51,6 +51,8 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
     public bool ToolbarCollapsed { get; init; }
     public string[] QuickActions { get; init; } = DefaultQuickActions;
     public bool OpenDocumentsInTabs { get; init; } = true;
+    public bool RestoreWorkspaceOnStartup { get; init; } = true;
+    public Dictionary<string, string> ShortcutOverrides { get; init; } = new(StringComparer.Ordinal);
     public DocumentTabPlacement TabPlacement { get; init; } = DocumentTabPlacement.BesideMenu;
     public bool ShowRecentFonts { get; init; } = true;
     public int RecentFontCount { get; init; } = 3;
@@ -80,6 +82,7 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
                 StringComparer.OrdinalIgnoreCase);
             return saved with
             {
+                ShortcutOverrides = EditorShortcutRegistry.Normalize(saved.ShortcutOverrides),
                 Theme = Enum.IsDefined(saved.Theme) ? saved.Theme : Default.Theme,
                 DefaultAgent = Enum.IsDefined(saved.DefaultAgent) ? saved.DefaultAgent : Default.DefaultAgent,
                 ObjectProperties = Enum.IsDefined(saved.ObjectProperties) ? saved.ObjectProperties : Default.ObjectProperties,

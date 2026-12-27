@@ -12,6 +12,7 @@ mod bitmap_fill_frame;
 pub mod builder;
 mod cell_clip;
 mod implicit_page_number;
+pub(crate) mod input_cost;
 use crate::renderer::render_tree;
 pub mod color_glyph;
 pub(crate) mod device_clip;
@@ -32,6 +33,10 @@ pub(crate) mod metafile_picture;
 pub(crate) mod metafile_print;
 mod metafile_print_coverage;
 mod metafile_surface;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub(crate) use metafile_surface::synthetic_bold::{
+    prepare_svg_with_device_bold, prepare_svg_with_synthetic_bold,
+};
 mod paint_bounds;
 pub mod paint_op;
 pub(crate) mod paper_viewport;
@@ -49,6 +54,7 @@ pub(crate) mod shaping_glyph;
 pub(crate) mod shaping_glyph_vertical;
 mod syloti_marks;
 mod table_fill_origin;
+pub(crate) mod text_relief;
 pub mod text_shadow;
 pub mod text_shape;
 pub mod text_v2;

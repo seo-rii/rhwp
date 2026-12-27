@@ -1,5 +1,8 @@
 //! 내부 클립보드 + HTML 내보내기 관련 native 메서드
 
+#[cfg(not(target_arch = "wasm32"))]
+mod native_fragment;
+
 use super::super::helpers::{
     clipboard_color_to_css, clipboard_escape_html, detect_clipboard_image_mime,
     logical_paragraph_length, logical_to_text_offset, utf16_pos_to_char_idx,
@@ -141,6 +144,19 @@ fn recompute_clipboard_control_mask(para: &Paragraph) -> u32 {
     }
     if para.text.contains('\n') {
         mask |= 1u32 << 0x000A;
+    }
+    if para.has_fixed_width_space_control() && para.control_mask & (1u32 << 0x001F) != 0 {
+        mask |= 1u32 << 0x001F;
+    }
+    let has_nb_control = match &para.nb_space_control_indices {
+        Some(indices) => !indices.is_empty(),
+        None => para.control_mask & (1u32 << 0x001E) != 0 && para.text.contains('\u{00A0}'),
+    };
+    if has_nb_control {
+        mask |= 1u32 << 0x001E;
+    }
+    if para.control_mask & (1u32 << 0x0018) != 0 && para.text.contains('\u{00AD}') {
+        mask |= 1u32 << 0x0018;
     }
     mask
 }
@@ -426,6 +442,30 @@ impl DocumentCore {
             .as_ref()
             .map(|c| c.plain_text.clone())
             .unwrap_or_default()
+    }
+
+    /// Export the exact fragment copied by the caret-aware selection API.
+    pub fn get_clipboard_html_native(&self) -> String {
+        let mut html = String::from("<html><body>\n<!--StartFragment-->\n");
+        if let Some(clipboard) = &self.clipboard {
+            for para in &clipboard.paragraphs {
+                let length = para.text.chars().count();
+                let mut start = 0;
+                for (control, offset) in para.controls.iter().zip(para.control_text_positions()) {
+                    let end = offset.min(length);
+                    if start < end {
+                        html.push_str(&self.paragraph_to_html(para, Some(start), Some(end)));
+                    }
+                    html.push_str(&self.control_to_html(control, 0));
+                    start = end;
+                }
+                if start < length || para.controls.is_empty() {
+                    html.push_str(&self.paragraph_to_html(para, Some(start), Some(length)));
+                }
+            }
+        }
+        html.push_str("<!--EndFragment-->\n</body></html>");
+        html
     }
 
     /// 내부 클립보드를 초기화한다.
@@ -859,7 +899,7 @@ impl DocumentCore {
         Ok(result)
     }
 
-    fn copy_control_data(
+    pub(crate) fn copy_control_data(
         &self,
         section_idx: usize,
         para_idx: usize,
@@ -875,10 +915,72 @@ impl DocumentCore {
             .get(control_idx)
             .ok_or_else(|| HwpError::RenderError(format!("컨트롤 {} 범위 초과", control_idx)))?;
 
+        let clip_para = Self::control_clip_paragraph(para, control_idx, control.clone());
+        let plain_text = match control {
+            Control::Table(_) => "[표]".to_string(),
+            Control::Picture(_) => "[그림]".to_string(),
+            Control::Shape(_) => "[도형]".to_string(),
+            _ => "[컨트롤]".to_string(),
+        };
+        self.set_control_clipboard(clip_para, plain_text.clone(), copied_table_text_reflowed);
+        Ok(super::super::helpers::json_ok_with(&format!(
+            "\"text\":\"{}\"",
+            plain_text
+        )))
+    }
+
+    /// Copy selected cells from a top-level or nested table into the normal clipboard.
+    pub fn copy_table_cell_range_native(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        cell_path: &[(usize, usize, usize)],
+        range: [u16; 4],
+    ) -> Result<String, HwpError> {
+        let [start_row, start_col, end_row, end_col] = range;
+        let (&(control_idx, _, _), owner_path) = cell_path
+            .split_last()
+            .ok_or_else(|| HwpError::RenderError("표 경로가 비어 있습니다".to_string()))?;
+        let source = self.resolve_table_by_path(section_idx, para_idx, cell_path)?;
+        let table = source
+            .copy_cell_range(start_row, start_col, end_row, end_col)
+            .map_err(HwpError::RenderError)?;
+        let mut rows = Vec::with_capacity(table.row_count as usize);
+        for row in 0..table.row_count {
+            let mut columns = Vec::with_capacity(table.col_count as usize);
+            for col in 0..table.col_count {
+                let cell = table
+                    .cell_index_at(row, col)
+                    .and_then(|index| table.cells.get(index));
+                columns.push(
+                    cell.filter(|cell| cell.row == row && cell.col == col)
+                        .map(|cell| {
+                            cell.paragraphs
+                                .iter()
+                                .map(|p| p.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default(),
+                );
+            }
+            rows.push(columns.join("\t"));
+        }
+        let plain_text = rows.join("\n");
+        let para = self.resolve_control_para(section_idx, para_idx, owner_path)?;
+        let clip_para =
+            Self::control_clip_paragraph(para, control_idx, Control::Table(Box::new(table)));
+        let copied_table_text_reflowed = owner_path.is_empty()
+            && self.table_text_reflowed_path_exists(section_idx, para_idx, control_idx);
+        self.set_control_clipboard(clip_para, plain_text, copied_table_text_reflowed);
+        Ok("{\"ok\":true}".to_string())
+    }
+
+    fn control_clip_paragraph(para: &Paragraph, control_idx: usize, control: Control) -> Paragraph {
         // 컨트롤을 포함하는 단일 문단 생성
         // text는 비워둠 (serialize_para_text가 controls에서 확장 제어문자를 생성)
         // control_mask: 1 << ctrl_char_code (Table/Shape=0x000B→bit11=0x800 등)
-        let ctrl_char_code = match control {
+        let ctrl_char_code = match &control {
             Control::Table(_) | Control::Shape(_) | Control::Picture(_) => 0x000Bu16,
             Control::SectionDef(_) | Control::ColumnDef(_) => 0x0002u16,
             Control::Footnote(_) | Control::Endnote(_) => 0x0011u16,
@@ -888,7 +990,7 @@ impl DocumentCore {
         };
         // 컨트롤 치수에 맞는 line_segs 생성 (insert_picture_native 패턴)
         let ctrl_line_seg = {
-            let ctrl_height = match control {
+            let ctrl_height = match &control {
                 Control::Picture(pic) => pic.common.height as i32,
                 Control::Shape(shape) => shape.common().height as i32,
                 _ => 0,
@@ -915,7 +1017,7 @@ impl DocumentCore {
             }
         };
 
-        let clip_para = Paragraph {
+        Paragraph {
             text: String::new(),
             char_count: 9, // 확장 제어문자(8 code units) + 문단끝(1)
             control_mask: 1u32 << ctrl_char_code,
@@ -935,24 +1037,26 @@ impl DocumentCore {
             line_segs: vec![ctrl_line_seg],
             para_shape_id: para.para_shape_id,
             style_id: para.style_id,
-            controls: vec![control.clone()],
+            controls: vec![control],
             ctrl_data_records: vec![para.ctrl_data_records.get(control_idx).cloned().flatten()],
             has_para_text: true,
             ..Default::default()
-        };
+        }
+    }
 
-        let plain_text = match control {
-            Control::Table(_) => "[표]".to_string(),
-            Control::Picture(_) => "[그림]".to_string(),
-            Control::Shape(_) => "[도형]".to_string(),
-            _ => "[컨트롤]".to_string(),
-        };
-
-        Ok(ClipboardData {
+    fn set_control_clipboard(
+        &mut self,
+        clip_para: Paragraph,
+        plain_text: String,
+        copied_table_text_reflowed: bool,
+    ) {
+        self.clipboard = Some(ClipboardData {
             paragraphs: vec![clip_para],
             plain_text,
             copied_table_text_reflowed,
-        })
+        });
+        // [Task #1161] 새 컨트롤 복사 → cascade 리셋(다음 첫 붙여넣기부터 누적 시작).
+        self.paste_cascade_count = 0;
     }
 
     /// 내부 클립보드의 내용을 캐럿 위치에 붙여넣는다 (본문 문단).
@@ -1067,6 +1171,9 @@ impl DocumentCore {
             let new_chars = clip_text.chars().count();
 
             // 텍스트 삽입
+            let target = &self.document.sections[section_idx].paragraphs[para_idx];
+            let caret_base = super::text_editing::insertion_caret_base(target, char_offset);
+            let inserted_at = char_offset.min(target.text.chars().count());
             super::text_editing::insert_body_text_with_field_affinity(
                 &mut self.document.sections[section_idx].paragraphs[para_idx],
                 self.active_field.as_ref(),
@@ -1081,7 +1188,7 @@ impl DocumentCore {
             self.apply_clipboard_char_shapes(
                 section_idx,
                 para_idx,
-                char_offset,
+                inserted_at,
                 &clip_char_shapes,
                 &clip_char_offsets,
                 new_chars,
@@ -1108,7 +1215,7 @@ impl DocumentCore {
             self.recompose_paragraph(section_idx, para_idx);
             self.paginate_if_needed();
 
-            let new_offset = char_offset + new_chars;
+            let new_offset = caret_base + new_chars;
             self.event_log.push(DocumentEvent::ContentPasted {
                 section: section_idx,
                 para: para_idx,
@@ -1194,6 +1301,8 @@ impl DocumentCore {
         if clip_count == 1 && clip_paras[0].controls.is_empty() {
             let clip_text = clip_paras[0].text.clone();
             let new_chars = clip_text.chars().count();
+            let old_len = cell_paras[cell_para_idx].text.chars().count();
+            let end = super::super::helpers::navigable_text_len(&cell_paras[cell_para_idx]);
             let char_offset = match caret {
                 CellCaret::Text(offset) => {
                     cell_paras[cell_para_idx].insert_text_from_paragraph(offset, &clip_paras[0]);
@@ -1219,13 +1328,13 @@ impl DocumentCore {
             let clip_char_offsets = clip_paras[0].char_offsets.clone();
             Self::apply_clipboard_char_shapes_to_para(
                 &mut cell_paras[cell_para_idx],
-                char_offset,
+                char_offset.min(old_len),
                 &clip_char_shapes,
                 &clip_char_offsets,
                 new_chars,
             );
 
-            return Ok((cell_para_idx, char_offset + new_chars));
+            return Ok((cell_para_idx, char_offset.min(end) + new_chars));
         }
 
         let split_offset = caret.split_offset(&cell_paras[cell_para_idx])?;
@@ -1853,7 +1962,7 @@ impl DocumentCore {
             } else {
                 None
             };
-            html.push_str(&self.paragraph_to_html(para, start, end));
+            html.push_str(&self.body_paragraph_to_html(para, start, end));
         }
 
         html.push_str("<!--EndFragment-->\n</body></html>");
@@ -2017,6 +2126,40 @@ impl DocumentCore {
         }
 
         html.push_str("</p>\n");
+        html
+    }
+
+    /// 본문 문단의 선택 범위를 글과 표·그림이 놓인 순서대로 HTML 로 변환한다.
+    ///
+    /// 범위 끝에 놓인 개체는 복사(`copy_selection_native`)와 같이 문단 끝까지 선택했을 때만
+    /// 담는다. HTML 로 옮기지 않는 컨트롤에서는 문단을 나누지 않는다.
+    fn body_paragraph_to_html(
+        &self,
+        para: &Paragraph,
+        start_offset: Option<usize>,
+        end_offset: Option<usize>,
+    ) -> String {
+        let length = para.text.chars().count();
+        let start = start_offset.unwrap_or(0).min(length);
+        let end = end_offset.unwrap_or(length).min(length);
+        let mut html = String::new();
+        let mut from = start;
+        for (control, position) in para.controls.iter().zip(para.control_text_positions()) {
+            let position = position.min(length);
+            let selected =
+                position >= start && (position < end || (position == end && end == length));
+            if !selected || !matches!(control, Control::Table(_) | Control::Picture(_)) {
+                continue;
+            }
+            let object = self.control_to_html(control, 0);
+            if object.is_empty() {
+                continue;
+            }
+            html.push_str(&self.paragraph_to_html(para, Some(from), Some(position)));
+            html.push_str(&object);
+            from = from.max(position);
+        }
+        html.push_str(&self.paragraph_to_html(para, Some(from), Some(end)));
         html
     }
 

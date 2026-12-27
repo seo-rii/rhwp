@@ -37,6 +37,7 @@ internal static partial class LocalAgentDocumentTools
         AddBodyTools(tools);
         AddPageAuthoringTools(tools);
         AddReadTools(tools);
+        AddHeaderFooterTools(tools);
         AddFormattingTools(tools);
         AddTableTools(tools);
         AddObjectTools(tools);

@@ -206,9 +206,17 @@ internal static partial class LocalAgentSmoke
                 var cell = original.Targets!.First(t => t.Range?.Anchor.CellPath.Length > 0 && t.Length == 0);
                 await Write("insert_paragraphs", new { position = "after", targetId = cell.Id, paragraphs = new[] { "첫 줄", "또 🌱" } });
                 var current = await worker.GetDocumentInfoAsync(page.Target, token);
-                await worker.SetSelectionAsync(page.Target, new(cell.Range!.Anchor, current.Selection!.Focus), token);
-                Assert((await worker.CopySelectionAsync(page.Target, token)).PlainText == "\n첫 줄\n또 🌱",
-                    "the actual addressed cell contains two inserted paragraphs");
+                var selectedParagraphs = new TextSelection(cell.Range!.Anchor, current.Selection!.Focus);
+                await worker.SetSelectionAsync(page.Target, selectedParagraphs, token);
+                Assert(await worker.ReadAgentSelectionTextAsync(page.Target, selectedParagraphs, token) == "\n첫 줄\n또 🌱",
+                    "the agent reads only the two inserted paragraphs and their original empty host, even alongside a nested table");
+                await worker.SetSelectionAsync(page.Target, new(selectedParagraphs.Focus, selectedParagraphs.Focus), token);
+                try
+                {
+                    await worker.ReadAgentSelectionTextAsync(page.Target, selectedParagraphs, token);
+                    throw new Exception("An agent read the wrong selection at an unchanged revision.");
+                }
+                catch (InvalidOperationException) { }
                 var undo = await worker.UndoAsync(page.Target, token);
                 page = page with { Target = undo.Target };
                 Assert((await Capture()).Text == original.Text, "one undo restores the whole form and cell paragraphs");
@@ -357,7 +365,7 @@ internal static partial class LocalAgentSmoke
                 var start = inserted.Range!.Anchor with { ScalarOffset = 2 };
                 var selection = new TextSelection(start, start with { ScalarOffset = 3 });
                 await worker.SetSelectionAsync(page.Target, selection, token);
-                string selectedText = (await worker.CopySelectionAsync(page.Target, token)).PlainText;
+                string selectedText = await worker.ReadAgentSelectionTextAsync(page.Target, selection, token);
                 var selected = await worker.ReadAgentSelectionFeaturesAsync(LocalAgentContext.FromSelection(selectedText) with
                     { Source = page.Target, FontGeneration = page.FontGeneration, SelectedRange = selection }, token);
                 var (selectedReader, readError, _) = await Call(selected, "get_paragraph_styles", new { });

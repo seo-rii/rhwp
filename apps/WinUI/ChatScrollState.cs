@@ -7,6 +7,8 @@ internal sealed class ChatScrollState
     public bool FollowsEnd { get; private set; } = true;
     public double LastOffset { get; private set; }
 
+    internal void PauseFollowing() => FollowsEnd = false;
+
     public void Observe(double offset, double extent)
     {
         if (extent - offset <= Tolerance)

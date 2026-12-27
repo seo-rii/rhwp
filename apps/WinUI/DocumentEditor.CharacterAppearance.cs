@@ -217,7 +217,7 @@ public sealed partial class DocumentEditor
             if (sets.SelectedIndex >= 0) Choose(new FontChoice(Set: fontSets[sets.SelectedIndex]));
         };
         flyout.Closed += (_, _) => result.TrySetResult(choice);
-        flyout.ShowAt(ToolbarRows.Visibility == Visibility.Visible && FormattingFontButton.Visibility == Visibility.Visible
+        flyout.ShowAt(toolbarSlide.Open && FormattingFontButton.Visibility == Visibility.Visible
             ? FormattingFontButton : ToolbarFoldButton);
         return await result.Task;
     }
@@ -344,7 +344,7 @@ public sealed partial class DocumentEditor
                 selected = FormatCharacterColor(color);
             result.TrySetResult(selected);
         };
-        flyout.ShowAt(ToolbarRows.Visibility == Visibility.Visible
+        flyout.ShowAt(toolbarSlide.Open
             ? highlight ? FormattingHighlightButton : FormattingTextColorButton : ToolbarFoldButton);
         return await result.Task;
     }

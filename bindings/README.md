@@ -5,6 +5,7 @@ This directory separates the shared native ABI from language-specific bindings.
 - `Native/`: Rust `cdylib` crate that exposes the C ABI used by bindings.
 - `csharp/`: C# P/Invoke wrapper over the shared native library.
 - `swift/`: Swift Package wrapper over the shared native library.
+- [Flutter](Flutter/GETTING_STARTED.md) — Create a table, edit two cells and reopen HWP/HWPX with the Native worker.
 
 [맞춤법 검사 API](proofreading.md)는 공용 .NET 라이브러리, 로컬 프로세스, HTTP 및 웹 SDK의
 엔진 연결 규약을 설명합니다.
@@ -252,8 +253,8 @@ core/renderer를 스레드 사이로 이동하지 않는다. 요청과 읽지 �
 
 호스트 JSON 요청은 workerCreate{config}, workerSubmit{worker,command},
 workerOpen{worker,replace,password}, workerPoll{worker}, workerCancel{worker,requestId},
-workerClose{worker}, workerStatus{worker}, workerRelease{worker}다. workerOpen만 별도 binary data
-span으로 문서 바이트를 받는다. worker handle은 생성한 OS 스레드의 소유다.
+workerClose{worker}, workerStatus{worker}, workerRelease{worker}다. 문서 열기, 그림 삽입,
+문서 조각 붙여넣기는 별도 바이너리 입력을 받는다. worker handle은 생성한 OS 스레드의 소유다.
 command는 `{op:"new",replace:null}`, `{op:"info"}`, target을 받는 renderRegion/pageSize/caretRect/
 hitTest/selectionRects/beginEdit/setSelection/replace/IME/undo/redo/prepareSave와 documentId/token을
 받는 acknowledgeSave/cancelSave다. target은 `{documentId,revision}`으로 재열기의 revision0을
@@ -365,6 +366,34 @@ worker 조회는 `target`, 동기 세션 조회는 `expectedRevision`을 받으�
 성공 응답의 `kind`는 `agentInspection`이며 `data`에 `currentStyleId`와 `styles`가 있다.
 동기 session에서는 `target` 자리에 `expectedRevision`을 사용한다.
 
+### 문서 스냅샷과 수정안 승인
+
+`documentSnapshots` capability가 있으면 `exportDocumentSnapshot` worker 명령에 현재
+`target`을 보내 편집 모델, 레이아웃 입력 및 글꼴 세대를 고정한다. 반환된 `snapshot`을
+별도 worker의 호스트 요청 `workerOpenSnapshot {worker,snapshot,replace}`에 전달하면
+해당 worker에서 일반 편집 및 Skia 렌더링 명령을 사용할 수 있다. 수정된 사본에서 다시
+스냅샷을 얻어 원본 worker에 `workerCommitSnapshot {worker,target,snapshot,selection}`을
+보내면 여러 편집이 원본의 실행 취소 한 건으로 기록된다. 원본 문서, revision 또는
+글꼴 세대가 관찰 당시 값에서 바뀌면 승인 요청이 실패한다. 각 스냅샷 handle은
+`releaseDocumentSnapshot {snapshot}`으로 해제한다. `exportRecoverySnapshot`은
+`target`과 `format`에 맞는 저장 결과를 버퍼로 반환하면서 진행 중인 사용자 저장 토큰을 보존한다.
+
+### 문서 사이의 클립보드
+
+`richClipboardFragments`가 있는 worker에서 다음 순서로 본문, 표 셀, 그림을 옮긴다.
+
+1. `copyFragment {target,source}`를 제출한다. 본문이나 한 셀 안의 범위는
+   `{"kind":"text","selection":...}`, 표 전체는 `{"kind":"table","position":...}`,
+   그림은 `{"kind":"picture","address":...}`로 지정한다. 표의 position은 내부 셀을 가리킨다.
+2. `kind:"clipboardFragment"` 완료의 `buffer`에서 `byteLength`만큼 복사하고
+   버퍼를 해제한다. 이 HWPX 조각에는 선택한 문단·표·그림과 참조하는 서식·이미지가
+   들어 있다. Windows 등록 형식은 `application/vnd.rhwp.fragment.v1+hwpx`다.
+   `payload.plainText`와 선택적인 `payload.html`도 표준 클립보드 형식으로 제공할 수 있다.
+3. 잘라내기는 OS 클립보드 게시가 성공한 후 원래의 `target`과 `source`로
+   `removeFragment`를 제출한다. 붙여넣기는 호스트 요청
+   `workerPasteFragment {worker,target}`에 별도 바이너리 입력으로 조각을 전달한다.
+   한 번의 붙여넣기가 실행 취소 한 건이며, 입력 크기 상한은 `maxClipboardFragmentBytes`다.
+
 ### Native clipboard (P61)
 
 동기 session의 `copySelection`/`cutSelection`/`pasteText`/`pasteHtml`은 `expectedRevision`을 필수로 받습니다. worker에서는 같은 이름에 `target`을 전달합니다. 복사/잘라내기 응답의 `payload`는 `{plainText, html}`이며 `outcome`은 복사 시 null, 잘라내기 시 편집 결과입니다. 붙여넣기는 기존 편집 결과를 반환합니다. OS clipboard 소유권은 host가 관리합니다.
@@ -391,7 +420,11 @@ session의 `accessibility` 요청은 `request:{}`를 기본으로 본문·표 �
 
 요청은 최대 1000 nodes/UTF-8 text 1 MiB/깊이 32/방문 10000개로 제한합니다. `geometry:true`는 기존 core caret/selection query를 사용하며 최대 128 query/256 selection rect와 개별 문단 64 KiB 등 추가 상한을 적용합니다. `complete`, `truncated`, `limitations`를 확인해야 합니다. 노드 key는 revision+주소로 구성되며 revision 사이 identity를 보장하지 않습니다. worker는 완료를 읽을 때까지 snapshot에 8 MiB byte credit을 예약하며 이는 layout/Skia 전체 RSS 상한이 아닙니다.
 
-`native_scalar_to_utf16`/`native_utf16_to_scalar`는 OS adapter offset 변환을 지원하고 surrogate 내부 주소는 거절합니다. 이 API는 OS 접근성 등록이나 screen reader 지원의 증거가 아닙니다. header/footer·notes·shape text·읽기 순서 추론과 OS adapter 연결은 후속입니다.
+`native_scalar_to_utf16`/`native_utf16_to_scalar`는 OS adapter offset 변환을 지원하고 surrogate 내부 주소는 거절합니다. 이 API는 OS 접근성 등록이나 screen reader 지원의 증거가 아닙니다. header/footer·notes·shape text·읽기 순서 추론과 OS adapter 연결은 후속입니다. 글자가 없는 머리말·꼬리말·바탕쪽은 누락으로 보고하지 않습니다.
+
+`accessibilityPageTextRanges:true`인 호스트는 `request.page`에 그 쪽에 배치된 글만 반환합니다. 여러 쪽에 걸친 문단은 쪽마다 겹치지 않는 조각으로 나뉘며, 모든 쪽의 조각을 순서대로 이으면 원문이 됩니다. 노드의 `start`·`end`는 문단 전체를 기준으로 한 scalar 주소이고 `text`는 그 사이의 글입니다. `pageFragment`는 문단 전체 길이 `paragraphLength`, 앞뒤 쪽으로 이어지는지 나타내는 `continuedFromPreviousPage`·`continuesOnNextPage`, 이어지는 표에서 다시 그려진 제목 행인지 나타내는 `repeatedHeader`, 글 사이에 놓인 인라인 개체의 위치 `inlineOffsets`를 담습니다. 노드 순서는 표와 셀의 구조 순서입니다.
+
+한도에 걸려 노드가 남으면 `nextNodeOffset`이 반환됩니다. 같은 `page`와 `nodeOffset`으로 다시 요청하면 이어서 읽습니다. 한 조각이 텍스트 한도보다 길면 `textComplete:false`로 잘린 노드를 반환하므로 한도를 늘려 그 노드를 다시 읽어야 합니다. `nodeOffset`은 `page`와 함께만 쓸 수 있고 revision이 바뀌면 처음부터 다시 읽어야 합니다. `page`가 없는 문서·`range` 조회는 기존 문단 범위와 C ABI를 유지합니다. 글자가 없는 머리말·꼬리말·바탕쪽은 누락 경고에서 제외합니다.
 
 
 ### Native Qt 창 예제 (P63)

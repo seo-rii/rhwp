@@ -94,6 +94,7 @@ fn selected_pdf_uses_unsaved_revision_and_does_not_mutate_the_document() {
             replace: None,
             bytes: source.export_hwpx_native().unwrap(),
             password: None,
+            pdf_layout: None,
         },
     );
     assert_eq!(opened.page_count, 2);
@@ -103,6 +104,7 @@ fn selected_pdf_uses_unsaved_revision_and_does_not_mutate_the_document() {
         paragraph: 1,
         scalar_offset: 0,
         cell_path: Vec::new(),
+        inline_affinity: 0,
     };
     info(
         &mut runtime,

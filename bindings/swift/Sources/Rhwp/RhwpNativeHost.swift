@@ -7,6 +7,16 @@ public enum RhwpNativeHostError: Error {
     case invalidBufferLength
 }
 
+extension RhwpNativeHostError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case let .failed(_, message): return message
+        case .invalidResponse: return "문서 엔진의 응답이 올바르지 않습니다."
+        case .invalidBufferLength: return "문서 그림의 픽셀 버퍼 크기가 올바르지 않습니다."
+        }
+    }
+}
+
 /// Handle은 생성한 OS 스레드에서 사용하고 명시적으로 닫는다.
 /// 반환된 픽셀 버퍼는 문서와 독립적으로 sessionBufferRelease로 해제한다.
 public extension Rhwp {

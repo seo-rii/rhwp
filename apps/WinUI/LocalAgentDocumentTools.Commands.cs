@@ -17,7 +17,8 @@ internal static partial class LocalAgentDocumentTools
     static partial void AddInsertionCommands(List<LocalAgentEditorCommand> commands);
 
     internal static bool CommandBodyCaret(TextSelection range) => SameTextLeaf(range.Anchor, range.Focus) &&
-        range.Anchor.CellPath.Length == 0 && range.Anchor.ScalarOffset == range.Focus.ScalarOffset;
+        range.Anchor.CellPath.Length == 0 && range.Anchor.ScalarOffset == range.Focus.ScalarOffset &&
+        range.Anchor.InlineAffinity == range.Focus.InlineAffinity;
 
     private static LocalAgentEditorCommand[] SupportedEditorCommands()
     {
@@ -91,7 +92,8 @@ internal static partial class LocalAgentDocumentTools
                 if (place is "before" or "after")
                 {
                     if (!SameTextLeaf(match.Anchor, match.Focus)) throw new InvalidDataException("Place a cursor within one body paragraph.");
-                    bool forward = match.Anchor.ScalarOffset <= match.Focus.ScalarOffset;
+                    bool forward = match.Anchor.ScalarOffset < match.Focus.ScalarOffset ||
+                        match.Anchor.ScalarOffset == match.Focus.ScalarOffset && match.Anchor.InlineAffinity <= match.Focus.InlineAffinity;
                     var position = (place == "before") == forward ? match.Anchor : match.Focus;
                     match = new(position, position);
                 }

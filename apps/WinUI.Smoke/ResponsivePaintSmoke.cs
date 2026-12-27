@@ -53,6 +53,15 @@ internal static class ResponsivePaintSmoke
         try
         {
             PageInfo page = await worker.NewAsync(token);
+            var placement = new PagePlacement(0, 0, 0, page.Width, page.Height);
+            PageViewport measuredViewport = new PageTile(0, 0).Viewport(page.Width, page.Height, 0.375, 0.25);
+            var (sameSize, firstTile) = await worker.MeasureAndRenderTileAsync(page, placement, measuredViewport, token);
+            PageFrame separate = await worker.RenderAsync(page, measuredViewport, token);
+            Check(sameSize == page && firstTile is not null && firstTile.Bgra.AsSpan().SequenceEqual(separate.Bgra),
+                "the first tile of a newly measured page matches separate Native measure and render");
+            var (differentSize, noTile) = await worker.MeasureAndRenderTileAsync(page,
+                placement with { Width = page.Width + 100 }, measuredViewport, token);
+            Check(differentSize == page && noTile is null, "a different paper size returns measurements before drawing");
             int frames = 0;
             foreach (double scale in new[] { 1.1, 1.25 * 1.33, 2.1 })
             foreach (PageTile tile in PageTile.Intersecting(new(0, 0, page.Width, page.Height), scale))

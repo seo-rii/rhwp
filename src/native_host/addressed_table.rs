@@ -194,7 +194,7 @@ impl NativeEditor {
         if !(1..=20).contains(&columns)
             || cells.is_empty()
             || cells.len() > 400
-            || cells.len() % usize::from(columns) != 0
+            || !cells.len().is_multiple_of(usize::from(columns))
         {
             return Err(invalid(
                 "the table must contain 1..400 cells in complete rows, with 1..20 columns",
@@ -290,6 +290,7 @@ impl NativeEditor {
                 paragraph: paragraph as u32,
                 scalar_offset: 0,
                 cell_path: vec![],
+                inline_affinity: 0,
             };
             let first = Self::create_table_at(core, at, rows, columns)?;
             populate_table(core, first, &cells)
@@ -377,6 +378,7 @@ impl NativeEditor {
                     },
                     false,
                     NativeTableGridAction::Merge {},
+                    &[],
                 )
             }
             A::SetSize {

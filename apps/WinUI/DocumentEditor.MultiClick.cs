@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.UI.Input;
 using Windows.Foundation;
 using Windows.System;
 
@@ -11,18 +12,27 @@ public sealed partial class DocumentEditor
     private const int DragWidthMetric = 68;
     private const int DragHeightMetric = 69;
 
-    private sealed record PageClick(DocumentTarget Target, uint Page, ulong Timestamp, Point Origin, PageClick? Previous)
+    private sealed record PageClick(DocumentTarget Target, uint Page, PointerDeviceType Device, ulong Timestamp,
+        Point Origin, PageClick? Previous)
     {
         public int Count { get; } = (Previous?.Count ?? 0) + 1;
         public TableContext? Table { get; set; }
         public PictureContext? Picture { get; set; }
         public ShapeContext? Shape { get; set; }
-        public NativeTextUnit? TextUnit => Previous switch
+        public TextPosition? TextHit { get; set; }
+
+        public NativeTextUnit? TextUnit
         {
-            null or { Table: not null } or { Picture: not null } or { Shape: not null } => null,
-            { Previous: { Table: null, Picture: null, Shape: null } } => NativeTextUnit.Sentence,
-            _ => NativeTextUnit.Word,
-        };
+            get
+            {
+                if (TextHit is not { } hit || Previous?.TextHit is not { } previous ||
+                    !SharesTextLeaf(hit, previous))
+                    return null;
+
+                return Previous.Previous?.TextHit is { } first && SharesTextLeaf(hit, first)
+                    ? NativeTextUnit.Sentence : NativeTextUnit.Word;
+            }
+        }
     }
 
     private PageClick? lastPageClick;
@@ -37,6 +47,11 @@ public sealed partial class DocumentEditor
         mouseDownPosition = position;
         mouseDragTolerance = GetMouseTolerance(DragWidthMetric, DragHeightMetric, dpi, scale);
         textDragStarted = false;
+        return RegisterPageClick(page, PointerDeviceType.Mouse, position, timestamp);
+    }
+
+    private PageClick? RegisterPageClick(PageInfo page, PointerDeviceType device, Point position, ulong timestamp)
+    {
 
         if (IsKeyPressed(VirtualKey.Control) || IsKeyPressed(VirtualKey.Shift) || IsKeyPressed(VirtualKey.Menu))
         {
@@ -45,13 +60,18 @@ public sealed partial class DocumentEditor
         }
 
         PageClick? previous = null;
+        double scale = Root.XamlRoot?.RasterizationScale ?? 1;
+        uint dpi = (uint)Math.Round(96 * scale);
         Size tolerance = GetMouseTolerance(DoubleClickWidthMetric, DoubleClickHeightMetric, dpi, scale);
-        if (lastPageClick is { Count: < 3 } last && last.Target == page.Target && last.Page == page.Page &&
+        if (device == PointerDeviceType.Touch)
+            tolerance = new Size(Math.Max(tolerance.Width, 12), Math.Max(tolerance.Height, 12));
+        if (lastPageClick is { Count: < 3 } last && last.Device == device &&
+            last.Target == page.Target && last.Page == page.Page &&
             timestamp >= last.Timestamp && timestamp - last.Timestamp <= 1000UL * GetDoubleClickTime() &&
             WithinMouseTolerance(last.Origin, position, tolerance))
             previous = last;
 
-        return lastPageClick = new PageClick(page.Target, page.Page, timestamp, previous?.Origin ?? position, previous);
+        return lastPageClick = new PageClick(page.Target, page.Page, device, timestamp, previous?.Origin ?? position, previous);
     }
 
     private async Task ShowDoubleClickedObjectPropertiesAsync(PageClick click)
@@ -105,8 +125,10 @@ public sealed partial class DocumentEditor
     {
         uint leftParagraph = left.CellPath.Length > 0 ? left.CellPath[^1].Paragraph : left.Paragraph;
         uint rightParagraph = right.CellPath.Length > 0 ? right.CellPath[^1].Paragraph : right.Paragraph;
-        return leftParagraph == rightParagraph ? left.ScalarOffset.CompareTo(right.ScalarOffset) :
-            leftParagraph.CompareTo(rightParagraph);
+        int order = leftParagraph.CompareTo(rightParagraph);
+        if (order != 0) return order;
+        order = left.ScalarOffset.CompareTo(right.ScalarOffset);
+        return order != 0 ? order : left.InlineAffinity.CompareTo(right.InlineAffinity);
     }
 
     [DllImport("user32.dll", ExactSpelling = true)]

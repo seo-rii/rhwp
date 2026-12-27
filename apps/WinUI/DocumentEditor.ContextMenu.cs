@@ -153,10 +153,15 @@ public sealed partial class DocumentEditor
             return;
 
         var menu = new MenuFlyout();
-        if (textContext)
+        bool objectContext = pictureContext is not null ||
+            tableContext is { } selectedTableContext && IsSelectedTable(selectedTableContext);
+        if (textContext || objectContext)
         {
             menu.Items.Add(ContextAction("잘라내기", "ContextCut", OnCutClicked, CutMenuItem.IsEnabled, "Ctrl+X"));
             menu.Items.Add(ContextAction("복사", "ContextCopy", OnCopyClicked, CopyMenuItem.IsEnabled, "Ctrl+C"));
+        }
+        if (textContext)
+        {
             menu.Items.Add(ContextAction("붙여넣기", "ContextPaste", OnPasteClicked, PasteMenuItem.IsEnabled, "Ctrl+V"));
             menu.Items.Add(new MenuFlyoutSeparator());
             menu.Items.Add(ContextAction("전체 선택", "ContextSelectAll", OnContextSelectAll, true, "Ctrl+A"));

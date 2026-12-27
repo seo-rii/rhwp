@@ -12,7 +12,7 @@ public sealed partial class DocumentEditor
 
     private void UpdateChatPanelVisibility()
     {
-        bool visible = LocalAgentChatPane.Visibility == Visibility.Visible;
+        bool visible = activeSidePanel == EditorSidePanel.Chat;
         if (visible && !chatScrollAttached)
         {
             chatScrollAttached = true;

@@ -3,13 +3,34 @@ using System.Text.Json;
 namespace Rhwp.WinUI;
 
 internal sealed record NativeTableCellSelection(TextPosition Anchor, TextPosition Focus, CaretBounds[] Bounds,
-    ushort RowCount, ushort ColumnCount, int SelectedCellCount, bool GridEditable, bool FocusMerged);
+    ushort RowCount, ushort ColumnCount, int SelectedCellCount, bool GridEditable, bool FocusMerged,
+    uint[]? CellIndices = null, bool Rectangular = true);
 internal sealed record NativeTableCellPoint(double X, double Y);
 
 internal sealed partial class NativeWorkerDispatcher
 {
     private bool? tableCellSelectionAvailable;
     private bool? tableBorderHitTestAvailable;
+    private bool? explicitCellSelectionAvailable;
+
+    // Keep the established wire format for ordinary clicks and rectangular blocks.
+    private static object WithCellIndices(object request, uint[]? indices)
+    {
+        if (indices is not { Length: > 0 }) return request;
+        var payload = JsonSerializer.SerializeToNode(request, WireJson)!.AsObject();
+        payload["cells"] = JsonSerializer.SerializeToNode(indices, WireJson);
+        return payload;
+    }
+
+    public Task<bool> SupportsExplicitCellSelectionAsync(CancellationToken cancellation) => Dispatch(_ =>
+    {
+        if (explicitCellSelectionAvailable is null)
+        {
+            using var report = ReadSuccess(RhwpNative.SessionCapabilities());
+            explicitCellSelectionAvailable = HasCapability(report.RootElement, "nonContiguousTableCells");
+        }
+        return explicitCellSelectionAvailable == true;
+    }, cancellation);
 
     public Task<bool> SupportsTableGridEditsAsync(CancellationToken cancellation) => Dispatch(_ =>
     {
@@ -18,11 +39,11 @@ internal sealed partial class NativeWorkerDispatcher
     }, cancellation);
 
     public Task<EditResult> EditTableGridAsync(DocumentTarget expected, TextSelection selection, bool all,
-        object action, CancellationToken cancellation) => Dispatch(token =>
-        AdoptEditOutcome(expected, SubmitEditCommand(expected, new
+        object action, CancellationToken cancellation, uint[]? cells = null) => Dispatch(token =>
+        AdoptEditOutcome(expected, SubmitEditCommand(expected, WithCellIndices(new
         {
             command = "editTableGrid", selection, all, action,
-        }, token)), cancellation);
+        }, cells), token)), cancellation);
 
     public Task<NativeTableCellSelection?> HitTestTableBorderAsync(PageInfo page, NativeTableCellPoint point,
         double tolerance, CancellationToken cancellation) => Dispatch(token =>
@@ -45,7 +66,7 @@ internal sealed partial class NativeWorkerDispatcher
 
     public Task<NativeTableCellSelection?> SelectTableCellsAsync(PageInfo page, CancellationToken cancellation,
         TextPosition? anchor = null, TextPosition? focus = null, NativeTableCellPoint? point = null,
-        string? movement = null, bool extend = false, bool all = false) => Dispatch(token =>
+        string? movement = null, bool extend = false, bool all = false, uint[]? cells = null) => Dispatch(token =>
     {
         if (tableCellSelectionAvailable is null)
         {
@@ -55,11 +76,11 @@ internal sealed partial class NativeWorkerDispatcher
         if (tableCellSelectionAvailable != true)
             return null;
 
-        JsonElement reply = Submit(EnsureWorker(), new
+        JsonElement reply = Submit(EnsureWorker(), WithCellIndices(new
         {
             op = "tableCellSelection", target = page.Target, page.FontGeneration, page.Page,
             anchor, focus, point, movement, extend, all,
-        }, token, interactive: true);
+        }, cells), token, interactive: true);
         return ReadTableCellSelection(page, reply);
     }, cancellation);
 

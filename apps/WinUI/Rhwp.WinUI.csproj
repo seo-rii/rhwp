@@ -9,6 +9,10 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <UseWinUI>true</UseWinUI>
     <WindowsPackageType>None</WindowsPackageType>
+    <!-- Include the compiled XAML resource index in unpackaged publish output. -->
+    <EnableMsixTooling Condition="'$(_IsPublishing)' == 'true' Or '$(PublishSingleFile)' == 'true'">true</EnableMsixTooling>
+    <!-- Build and publish generate different PRI files. Keep their incremental inputs apart. -->
+    <IntermediateOutputPath Condition="'$(EnableMsixTooling)' == 'true' And '$(IntermediateOutputPath)' == ''">$(BaseIntermediateOutputPath)$(Platform)\$(Configuration)\publish\$(WindowsAppSDKSelfContained)\</IntermediateOutputPath>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>../../rhwp-desk/icons/icon.ico</ApplicationIcon>
     <Nullable>enable</Nullable>
@@ -20,6 +24,7 @@
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.2957" />
     <ProjectReference Include="../../bindings/csharp/Proofreading/Rhwp.Proofreading.csproj" />
     <Compile Include="../../bindings/csharp/RhwpNative.cs" Link="RhwpNative.cs" />
+    <EmbeddedResource Include="Packaging/Apply-Update.ps1" LogicalName="Rhwp.WinUI.ApplyUpdate.ps1" />
     <EmbeddedResource Include="../../rhwp-desk/icons/32x32.png" LogicalName="Rhwp.WinUI.TitleLogo.png" />
   </ItemGroup>
   <ItemGroup Condition="'$(RhwpNativeDll)' != ''">

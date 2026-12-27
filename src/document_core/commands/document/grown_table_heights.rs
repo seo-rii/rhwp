@@ -2,11 +2,15 @@
 //!
 //! 한컴은 칸 높이(cellSz)는 선언값 그대로 두고 표 높이만 키워 저장한다. 다시 열 때 행 높이는
 //! 내용으로 다시 재므로, 넘친 행만 커지고 다른 행은 선언 높이를 지킨다.
+//!
+//! 새로 만든 표의 높이는 만들 때 글자 크기로 어림한 값이다. 글자가 작아지면 실제 행보다 커지므로
+//! 이 표만 줄어든 높이도 적는다.
 use crate::document_core::DocumentCore;
 use crate::model::control::Control;
 use crate::model::document::Document;
 use crate::model::paragraph::Paragraph;
 use crate::model::table::Table;
+use crate::renderer::float_placement::is_new_table_laid_out_by_rows;
 use crate::renderer::height_measurer::{HeightMeasurer, MeasuredTable};
 use crate::renderer::px_to_hwpunit;
 
@@ -19,32 +23,43 @@ fn grown(declared: u32, content: u32) -> Option<u32> {
     (content > declared).then_some(content)
 }
 
-/// rhwp가 이번 세션에 다시 짠 칸 문단이 있는 표인가. 한컴이 저장한 줄을 그대로 가진 표는 그
-/// 높이(sz)가 한컴 조판값이므로 rhwp 측정으로 덮어쓰지 않는다. 본문 표는 이번 편집의 재조판
-/// 표시도 본다.
+/// 저장할 표 높이. 고칠 것이 없으면 `None`.
 ///
-/// 파일에서 읽은 상태만으로는 다시 짠 증거가 되지 않는다 — 저장 줄이 없거나 옛 rhwp 줄
-/// 표지(bit 31)를 지닌 칸 문단이라도 편집하지 않았으면 원본 높이를 쓴다. 한컴 2020은 이런
-/// HWP 를 편집 없이 HWPX 로 저장해도 칸 줄을 새로 쓰지 않고 표 높이를 원본 그대로 둔다
-/// (#8996, `samples/80168_regulatory_analysis.hwp` 표 184개 전부). rhwp 측정 높이로 키우면
-/// 다시 열 때 그 선언 높이로 표를 통째로 다음 쪽에 넘겨 쪽 수가 157→159 로 갈렸다.
-fn has_reflowed_cell_text(table: &Table) -> bool {
-    table
-        .cells
-        .iter()
-        .flat_map(|cell| &cell.paragraphs)
-        .any(|paragraph| {
-            // 재조판은 저장 태그를 보존하면서 새 줄·공백 규칙을 함께 발행할 수도 있다.
-            // 그 발행 출처를 소비해야 중첩 셀의 정상 저장 태그를 미편집으로 오인하지 않는다.
-            paragraph
-                .layout_space_metrics
-                .iter()
-                .zip(&paragraph.line_segs)
-                .any(|((start, _), line)| *start == line.text_start)
-        })
+/// 화면이 표 높이를 행의 최소값으로 쓰지 않는 새 표는 행 합을 그대로 적는다. 채운 칸의 줄이
+/// HWPX에 실려(#10348) 다시 열 때는 표 높이를 행에 나눠 주므로, 어림값이 남으면 행이 늘어나
+/// 쪽 밖으로 나간다. 파일에서 읽은 표의 높이는 한컴 조판값이므로 줄이지 않는다.
+fn saved_height(table: &Table, content: u32) -> Option<u32> {
+    let declared = table.common.height;
+    if is_new_table_laid_out_by_rows(table) {
+        // 누적 행 높이는 행 사이의 간격까지만 담는다. 표 외곽에는 첫 행 위와
+        // 마지막 행 아래의 간격도 포함한다(측정의 declared_table_body_height).
+        let height = content.saturating_add_signed(table.outer_cell_spacing_hu());
+        // 화소에서 HWPUNIT으로 되돌리며 1이 모자란 경우는 그대로 둔다.
+        return (height > declared || height.saturating_add(1) < declared).then_some(height);
+    }
+    grown(declared, content)
 }
 
 impl DocumentCore {
+    /// 지금 문서의 조판 정책으로 표 하나의 행 높이를 재는 측정기.
+    pub(crate) fn table_content_measurer(&self) -> HeightMeasurer {
+        let profile = self.effective_layout_profile();
+        HeightMeasurer::new(self.dpi)
+            .with_hwp3_variant(profile.hwp3_layout())
+            .with_stored_geometry_policy(profile.stored_geometry_policy())
+            .with_native_hwp5(profile.hwp5_stored_pagination_layout())
+            .with_hwpx_stored_layout(profile.hwpx_stored_layout())
+            .with_hwp5_origin_hwpx(profile.hwp5_origin_hwpx())
+            .with_session_edited(profile.session_edited())
+            .with_render_normalization(std::sync::Arc::clone(&self.render_normalization.overlay))
+    }
+
+    /// `measurer`로 잰 `table`의 행 높이 합(HWPUNIT).
+    pub(crate) fn table_content_height(&self, measurer: &HeightMeasurer, table: &Table) -> i64 {
+        let measured = measurer.measure_table(table, 0, 0, &self.styles);
+        i64::from(content_height(&measured, self.dpi))
+    }
+
     pub(super) fn grown_table_heights(&self) -> Vec<Option<u32>> {
         match self.grown_table_heights_with_storage(&crate::storage::Unbounded) {
             Ok(value) => value,
@@ -60,14 +75,7 @@ impl DocumentCore {
     ) -> Result<Vec<Option<u32>>, S::Error> {
         let mut out = storage.vec(0)?;
         let profile = self.effective_layout_profile();
-        let measurer = HeightMeasurer::new(self.dpi)
-            .with_hwp3_variant(profile.hwp3_layout())
-            .with_stored_geometry_policy(profile.stored_geometry_policy())
-            .with_native_hwp5(profile.hwp5_stored_pagination_layout())
-            .with_hwpx_stored_layout(profile.hwpx_stored_layout())
-            .with_hwp5_origin_hwpx(profile.hwp5_origin_hwpx())
-            .with_session_edited(profile.session_edited())
-            .with_render_normalization(std::sync::Arc::clone(&self.render_normalization.overlay));
+        let measurer = self.table_content_measurer();
         for (section_idx, section) in self.document.sections.iter().enumerate() {
             for (para_idx, paragraph) in section.paragraphs.iter().enumerate() {
                 for (control_idx, control) in paragraph.controls.iter().enumerate() {
@@ -83,7 +91,7 @@ impl DocumentCore {
                             })
                         })
                         .filter(|_| {
-                            has_reflowed_cell_text(table)
+                            table.has_edited_cell_text()
                                 || self.table_text_reflowed_path_exists(
                                     section_idx,
                                     para_idx,
@@ -110,7 +118,7 @@ impl DocumentCore {
                         .transpose()?;
                     storage.push(
                         &mut out,
-                        content.and_then(|value| grown(table.common.height, value)),
+                        content.and_then(|value| saved_height(table, value)),
                     )?;
                     self.push_nested_grown_heights_with_storage(
                         &table.cells,
@@ -139,7 +147,7 @@ impl DocumentCore {
                         continue;
                     };
                     storage.bytes(0)?;
-                    let height = if has_reflowed_cell_text(table) {
+                    let height = if table.has_edited_cell_text() {
                         let measured = measurer.measure_table_with_storage(
                             table,
                             0,
@@ -147,7 +155,7 @@ impl DocumentCore {
                             &self.styles,
                             storage,
                         )?;
-                        grown(table.common.height, content_height(&measured, self.dpi))
+                        saved_height(table, content_height(&measured, self.dpi))
                     } else {
                         None
                     };
@@ -165,7 +173,32 @@ impl DocumentCore {
     }
 }
 
-/// `grown_table_heights`와 같은 순서로 저장 사본의 표 높이를 키운다.
+/// 문서를 열면서 다시 나눈 칸 줄에 그 출처를 남긴다. 이후 편집이 줄을 교체하면 지워진다.
+///
+/// `grown_table_heights`가 보는 표(본문 표와 그 칸 안의 표)만 표시한다.
+pub(super) fn mark_loaded_cell_lines(document: &mut Document) {
+    fn walk(paragraphs: &mut [Paragraph]) {
+        for paragraph in paragraphs {
+            for control in &mut paragraph.controls {
+                let Control::Table(table) = control else {
+                    continue;
+                };
+                for cell in &mut table.cells {
+                    for paragraph in &mut cell.paragraphs {
+                        paragraph.layout_lines_from_load =
+                            !paragraph.layout_space_metrics.is_empty();
+                    }
+                    walk(&mut cell.paragraphs);
+                }
+            }
+        }
+    }
+    for section in &mut document.sections {
+        walk(&mut section.paragraphs);
+    }
+}
+
+/// `grown_table_heights`와 같은 순서로 저장 사본의 표 높이를 적는다.
 pub(super) fn apply_grown_table_heights(document: &mut Document, heights: &[Option<u32>]) {
     fn walk(paragraphs: &mut [Paragraph], heights: &mut std::slice::Iter<'_, Option<u32>>) {
         for paragraph in paragraphs {

@@ -74,6 +74,92 @@ function Text-Cell($window,[int]$index) {
         $_.Current.AutomationId -match ":t[0-9]+:c${index}:p0$" -and -not $_.Current.IsOffscreen -and $_.Current.Name
     } | Select-Object -First 1 }
 }
+function Cell-Point($window,[int]$index) {
+    $peer=Text-Cell $window $index
+    if (!$peer) { throw "The paragraph for cell $index is not on screen." }
+    $b=$peer.Current.BoundingRectangle
+    @{x=[int]($b.Left+$b.Width/2);y=[int]($b.Top+$b.Height/2)}
+}
+function Count-ChangedCellPixels($before,$after) {
+    $changed=0
+    for ($y=0;$y -lt $before.Height;$y++) {
+        for ($x=0;$x -lt $before.Width;$x++) {
+            $a=$before.GetPixel($x,$y);$b=$after.GetPixel($x,$y)
+            if ([Math]::Abs([int]$a.R-$b.R) -ge 20 -or [Math]::Abs([int]$a.G-$b.G) -ge 20 -or
+                [Math]::Abs([int]$a.B-$b.B) -ge 20) { $changed++ }
+        }
+    }
+    $changed
+}
+function Assert-DiagonalCellSelection($owner) {
+    $receipt.stage='physical Ctrl+click diagonal cell selection'
+    # The top-left 2x2 of the original 3x4 table. Compare each paper patch
+    # with its own unselected state, including the two intervening neighbours.
+    $indices=@(0,1,4,5)
+    $baseline=@{}
+    $paperOffset=@{}
+    $steps=@(
+        @{click=0;selected=@(0)}, @{click=5;selected=@(0,5)},
+        @{click=0;selected=@(5)}, @{click=5;selected=@()}
+    )
+    $receipt.diagonalCellSelection=@()
+    $receipt.diagonalPaperPoints=[ordered]@{}
+    try {
+        $win=Wait-RhwpState $app 'visible two-by-two cell block in the active table' {param($w)
+            (Text-Cell $w 0) -and (Text-Cell $w 1) -and (Text-Cell $w 4) -and (Text-Cell $w 5)
+        }
+        $before=Editor-Snapshot $win
+        foreach ($index in $indices) {
+            $p=Cell-Point $win $index
+            if (![RhwpPhysicalProbeWindow]::CanHit($owner,$p.x,$p.y)) { throw "Cell $index is covered." }
+            # Click the glyph, but inspect the paper between its right side and
+            # the cell's painted border. The caret moves when the last cell is
+            # released and can change the glyph patch even after deselection.
+            $glyph=(Text-Cell $win $index).Current.BoundingRectangle
+            $right=(Text-Cell $win ($index+1)).Current.BoundingRectangle
+            $below=(Text-Cell $win ($index+4)).Current.BoundingRectangle
+            $edge=Find-PaintedEdge $glyph $right $below $true $owner @{}
+            if ($edge.x-$glyph.Right -lt 14) { throw "No clear paper to the right of cell $index text." }
+            $paperOffset[$index]=[int](($glyph.Right+$edge.x)/2)-$p.x
+            $receipt.diagonalPaperPoints[[string]$index]=@{x=$p.x+$paperOffset[$index];y=$p.y;border=$edge.x}
+            $baseline[$index]=Read-DesktopPatch ($p.x+$paperOffset[$index]-4) ($p.y-3) 9 7
+        }
+        foreach ($step in $steps) {
+            $p=Cell-Point $win $step.click
+            $e=[ordered]@{clicked=$step.click;point=$p;selected=$step.selected}
+            $receipt.diagonalCellSelection+=$e
+            Assert-RhwpForeground $app
+            if (![RhwpPhysicalProbeWindow]::CanHit($owner,$p.x,$p.y)) { throw "Cell $($step.click) is covered." }
+            [TableEdgePointer]::Control($true)
+            try {
+                [RhwpAcceptanceInput]::Click($p.x,$p.y,$app.Id)
+                # Keep Ctrl held until the editor actually handles PointerPressed.
+                $win=Wait-RhwpState $app 'Ctrl+click updated the native cell selection' {param($w)
+                    $status=(Find-RhwpId $w 'DocumentStatus').Current.Name
+                    if ($step.selected.Count) { return $status -ceq "셀 $($step.selected.Count)개 선택됨" }
+                    (Test-RhwpFocus $app 'DirectEditorInput') -and $status -notmatch '^셀 [0-9]+개 선택됨$'
+                }
+            } finally { [TableEdgePointer]::Control($false) }
+            $e.notice=(Find-RhwpId $win 'DocumentStatus').Current.Name
+            $win=Wait-RhwpState $app 'only the expected cells have a painted selection' {param($w)
+                $paintMatches=$true
+                $e.changedPixels=[ordered]@{}
+                foreach ($index in $indices) {
+                    $p=Cell-Point $w $index
+                    $patch=Read-DesktopPatch ($p.x+$paperOffset[$index]-4) ($p.y-3) 9 7
+                    try { $count=Count-ChangedCellPixels $baseline[$index] $patch }
+                    finally { $patch.Dispose() }
+                    $e.changedPixels[[string]$index]=$count
+                    if ($index -in $step.selected) { if ($count -lt 40) { $paintMatches=$false } }
+                    elseif ($count -ne 0) { $paintMatches=$false }
+                }
+                $paintMatches
+            }
+        }
+        $after=Editor-Snapshot $win
+        if ($after.dirty -or $after.undoEnabled -ne $before.undoEnabled) { throw 'Ctrl+click changed document history.' }
+    } finally { foreach ($bitmap in $baseline.Values) { $bitmap.Dispose() } }
+}
 function Assert-NeutralEdge($edge,[bool]$undoBefore,[string]$name,$moves) {
     $receipt.stage=$name
     $before=(Get-FileHash -LiteralPath $temp).Hash
@@ -126,6 +212,7 @@ try {
         $bar=Find-RhwpId $w 'TableContextToolbar'
         $bar -and -not $bar.Current.IsOffscreen -and $bar.Current.BoundingRectangle.Height -gt 0
     }
+    Assert-DiagonalCellSelection $hwnd
     $receipt.neutralGestures=@()
     foreach ($column in @($true,$false)) {
         $win=Wait-RhwpState $app 'painted adjacent cell text' {param($w) (Text-Cell $w 0) -and (Text-Cell $w 1) -and (Text-Cell $w 4)}
@@ -231,13 +318,22 @@ try {
     $win=Wait-RhwpState $app 'select whole table menu' {param($w) Find-RhwpId $w 'ContextSelectTableObject'}
     (Find-RhwpId $win 'ContextSelectTableObject').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     $win=Wait-RhwpState $app 'whole table selected' {param($w) (Find-RhwpId $w 'DocumentStatus').Current.Name -like '표 전체 선택됨*' }
+    $selection=(Find-RhwpId $win 'DocumentStatus').Current.Name
     [RhwpAcceptanceInput]::RightClick($inside.x,$inside.y,$app.Id)
     $win=Wait-RhwpState $app 'retained whole table menu' {param($w)
-        (Find-RhwpId $w 'ContextTableObjectProperties') -and
-        (Find-RhwpId $w 'DocumentStatus').Current.Name -like '표 전체 선택됨*' -and !(Find-RhwpId $w 'ContextCopy') }
+        (Find-RhwpId $w 'DocumentStatus').Current.Name -ceq $selection -and
+        (Find-RhwpId $w 'ContextTableObjectProperties').Current.IsEnabled -and
+        (Find-RhwpId $w 'ContextCut').Current.IsEnabled -and (Find-RhwpId $w 'ContextCopy').Current.IsEnabled -and
+        !(Find-RhwpId $w 'ContextSelectAll') }
     $receipt.rightClickWholeTable=(Find-RhwpId $win 'DocumentStatus').Current.Name
-    Send-RhwpKeys $app @(0x1b)
-    $null=Wait-RhwpState $app 'object menu closed' {param($w) !(Find-RhwpId $w 'ContextTableObjectProperties')}
+    $receipt.stage='open whole-table properties from the context menu'
+    Invoke-ProbeCommand $win 'ContextTableObjectProperties'
+    $win=Wait-RhwpState $app 'table properties opened from the selection' {param($w)
+        (Find-RhwpId $w 'TableObjectRepeatHeader') -and (Find-RhwpId $w 'PropertyClose').Current.IsEnabled }
+    $receipt.wholeTablePropertiesField=(Find-RhwpId $win 'TableObjectRepeatHeader').Current.AutomationId
+    Invoke-ProbeCommand $win 'PropertyClose'
+    $win=Wait-RhwpState $app 'table properties closed without editing' {param($w)
+        !(Find-RhwpId $w 'TableObjectRepeatHeader') -and !(Is-Dirty $w) }
     $status=Find-RhwpId $win 'DocumentStatus'
     $r=$status.Current.BoundingRectangle
     $outside=@{x=[int]($r.Left+$r.Width/2);y=[int]($r.Top+$r.Height/2)}

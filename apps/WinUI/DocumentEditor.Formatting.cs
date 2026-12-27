@@ -10,7 +10,6 @@ namespace Rhwp.WinUI;
 
 public sealed partial class DocumentEditor
 {
-    private bool formattingCapabilityChecked;
     private bool basicFormattingAvailable;
     private bool appearanceFormattingAvailable;
     private bool systemFontChooserAvailable;
@@ -23,12 +22,8 @@ public sealed partial class DocumentEditor
 
     private sealed record FontSizeDraft(FormattingContext Context, string OriginalText);
 
-    private async void OnFormattingToolbarLoaded(object sender, RoutedEventArgs args)
+    private async Task LoadFormattingCapabilitiesAsync()
     {
-        if (formattingCapabilityChecked || closing)
-            return;
-
-        formattingCapabilityChecked = true;
         try
         {
             NativeFormattingCapabilities capabilities = await worker.GetFormattingCapabilitiesAsync(CancellationToken.None);
