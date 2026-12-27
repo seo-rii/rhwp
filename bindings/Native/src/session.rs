@@ -34,7 +34,7 @@ use rhwp_core::native_host::save::{
 };
 use rhwp_core::native_host::search::{NativeSearchRequest, MAX_REPLACE_ALL_MATCHES};
 use rhwp_core::native_host::table_cell_selection::{
-    NativeTableCellMove, NativeTableCellPoint, NativeTableCellQuery,
+    NativeCellGridRange, NativeTableCellMove, NativeTableCellPoint, NativeTableCellQuery,
 };
 use rhwp_core::native_host::view::{
     NativePagePoint, NativeView, NativeViewConfig, NativeViewPoint, NativeViewRect, NativeViewState,
@@ -278,6 +278,9 @@ enum Request {
         anchor: Option<NativeTextPosition>,
         focus: Option<NativeTextPosition>,
         point: Option<NativeTableCellPoint>,
+        grid_range: Option<NativeCellGridRange>,
+        #[serde(default)]
+        summary_only: bool,
         outer_border_tolerance: Option<f64>,
         movement: Option<NativeTableCellMove>,
         #[serde(default)]
@@ -1603,9 +1606,9 @@ pub unsafe extern "C" fn rhwp_session_request(
                     let appearance = session.table_cell_appearance_for_cells(expected_revision, &selection, all, &cells)?;
                     Ok(json!({"ok":true,"kind":"tableCellAppearance","revision":expected_revision,"appearance":appearance}))
                 },
-                Request::TableCellSelection { expected_revision, font_generation, page, anchor, focus, point, outer_border_tolerance, movement, extend, all, cells } => {
+                Request::TableCellSelection { expected_revision, font_generation, page, anchor, focus, point, grid_range, summary_only, outer_border_tolerance, movement, extend, all, cells } => {
                     let selection = session.table_cell_selection(expected_revision, NativeTableCellQuery {
-                        font_generation, page, anchor, focus, point, outer_border_tolerance, movement, extend, all, cells,
+                        font_generation, page, anchor, focus, point, grid_range, summary_only, outer_border_tolerance, movement, extend, all, cells,
                     })?;
                     Ok(json!({"ok":true,"kind":"tableCellSelection","revision":expected_revision,
                         "fontGeneration":font_generation,"page":page,"selection":selection}))
