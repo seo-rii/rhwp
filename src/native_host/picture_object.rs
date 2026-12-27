@@ -319,10 +319,17 @@ pub struct NativePictureOriginal {
     pub extension: &'static str,
 }
 
-pub(super) enum DrawingObjectHit {
+pub(super) enum DrawingObjectHit<'a> {
     Equation(super::equation_object::NativeEquationObject),
-    Picture(Box<NativePictureObject>),
+    Picture(PictureHit<'a>),
     Shape(NativeDrawingObject),
+}
+
+pub(super) struct PictureHit<'a> {
+    address: NativePictureObjectAddress,
+    bounds: BoundingBox,
+    picture: &'a Picture,
+    owner_editable: bool,
 }
 
 impl NativeDocumentSession {
@@ -397,7 +404,7 @@ impl NativeDocumentSession {
         y: f64,
         include_shapes: bool,
         include_equations: bool,
-    ) -> Result<Option<DrawingObjectHit>, NativeHostError> {
+    ) -> Result<Option<DrawingObjectHit<'_>>, NativeHostError> {
         self.check_revision(revision)?;
         self.check_page(page)?;
         if !x.is_finite() || !y.is_finite() {
@@ -425,8 +432,8 @@ impl NativeDocumentSession {
                             return Some(DrawingObjectHit::Shape(shape));
                         }
                     }
-                    picture_from_node(core, node, &|_, bounds| bounds.contains(&point))
-                        .map(|picture| DrawingObjectHit::Picture(Box::new(picture)))
+                    picture_hit_from_node(core, node, &|_, bounds| bounds.contains(&point))
+                        .map(DrawingObjectHit::Picture)
                 },
             ))
         })?)
@@ -548,8 +555,9 @@ fn find_picture(
     matches: &impl Fn(&NativePictureObjectAddress, BoundingBox) -> bool,
 ) -> Option<NativePictureObject> {
     find_drawn_object(node, None, false, &|node, _| {
-        picture_from_node(core, node, matches)
+        picture_hit_from_node(core, node, matches)
     })
+    .map(PictureHit::into_object)
 }
 
 fn find_drawn_object<'a, T>(
@@ -575,11 +583,11 @@ fn find_drawn_object<'a, T>(
         .or_else(|| hit(node, table).filter(|_| !(in_group && group)))
 }
 
-fn picture_from_node(
-    core: &DocumentCore,
+fn picture_hit_from_node<'a>(
+    core: &'a DocumentCore,
     node: &RenderNode,
     matches: &impl Fn(&NativePictureObjectAddress, BoundingBox) -> bool,
-) -> Option<NativePictureObject> {
+) -> Option<PictureHit<'a>> {
     let address = picture_address(node)?;
     let bounds = node.bbox;
     if ![bounds.x, bounds.y, bounds.width, bounds.height]
@@ -592,58 +600,75 @@ fn picture_from_node(
         return None;
     }
     let (picture, owner_editable) = address.resolve(core)?;
-    let placement = Some(NativePicturePlacement::from_common(&picture.common));
-    let caption = read_picture_caption(picture);
-    let caption_paragraphs = picture_caption_paragraphs(picture).map(|paragraphs| {
-        paragraphs
-            .iter()
-            .map(
-                |paragraph| match editable_caption_paragraph_text(paragraph) {
-                    Some(text) => NativePictureCaptionParagraph {
-                        text: text.to_owned(),
-                        editable: true,
-                    },
-                    None => NativePictureCaptionParagraph {
-                        text: paragraph
-                            .text
-                            .chars()
-                            .filter(|ch| !ch.is_control())
-                            .take(200)
-                            .collect(),
-                        editable: false,
-                    },
-                },
-            )
-            .collect()
-    });
-    let (crop_extent_width, crop_extent_height) = DocumentCore::picture_crop_extent_hu(picture);
-    Some(NativePictureObject {
+    Some(PictureHit {
         address,
-        bounds: NativeInteractionBounds {
-            x: bounds.x,
-            y: bounds.y,
-            width: bounds.width,
-            height: bounds.height,
-        },
-        properties: NativePictureObjectProperties {
-            width: picture.common.width,
-            height: picture.common.height,
-            original_width: picture.shape_attr.original_width,
-            original_height: picture.shape_attr.original_height,
-            treat_as_char: picture.common.treat_as_char,
-            size_protect: picture.common.size_protect,
-            locked: picture.common.locked || picture.lock || !owner_editable,
-            placement,
-            caption,
-            caption_paragraphs,
-            transform: NativePictureTransform::read(picture),
-            // Keep the signed 32-bit desktop wire fields while validating
-            // edits against the full image extent in the core.
-            crop_extent_width: i32::try_from(crop_extent_width).unwrap_or(i32::MAX),
-            crop_extent_height: i32::try_from(crop_extent_height).unwrap_or(i32::MAX),
-        },
-        can_resize: owner_editable && can_resize(picture),
+        bounds,
+        picture,
+        owner_editable,
     })
+}
+
+impl PictureHit<'_> {
+    pub(super) fn into_object(self) -> NativePictureObject {
+        let Self {
+            address,
+            bounds,
+            picture,
+            owner_editable,
+        } = self;
+        let placement = Some(NativePicturePlacement::from_common(&picture.common));
+        let caption = read_picture_caption(picture);
+        let caption_paragraphs = picture_caption_paragraphs(picture).map(|paragraphs| {
+            paragraphs
+                .iter()
+                .map(
+                    |paragraph| match editable_caption_paragraph_text(paragraph) {
+                        Some(text) => NativePictureCaptionParagraph {
+                            text: text.to_owned(),
+                            editable: true,
+                        },
+                        None => NativePictureCaptionParagraph {
+                            text: paragraph
+                                .text
+                                .chars()
+                                .filter(|ch| !ch.is_control())
+                                .take(200)
+                                .collect(),
+                            editable: false,
+                        },
+                    },
+                )
+                .collect()
+        });
+        let (crop_extent_width, crop_extent_height) = DocumentCore::picture_crop_extent_hu(picture);
+        NativePictureObject {
+            address,
+            bounds: NativeInteractionBounds {
+                x: bounds.x,
+                y: bounds.y,
+                width: bounds.width,
+                height: bounds.height,
+            },
+            properties: NativePictureObjectProperties {
+                width: picture.common.width,
+                height: picture.common.height,
+                original_width: picture.shape_attr.original_width,
+                original_height: picture.shape_attr.original_height,
+                treat_as_char: picture.common.treat_as_char,
+                size_protect: picture.common.size_protect,
+                locked: picture.common.locked || picture.lock || !owner_editable,
+                placement,
+                caption,
+                caption_paragraphs,
+                transform: NativePictureTransform::read(picture),
+                // Keep the signed 32-bit desktop wire fields while validating
+                // edits against the full image extent in the core.
+                crop_extent_width: i32::try_from(crop_extent_width).unwrap_or(i32::MAX),
+                crop_extent_height: i32::try_from(crop_extent_height).unwrap_or(i32::MAX),
+            },
+            can_resize: owner_editable && can_resize(picture),
+        }
+    }
 }
 
 /// 묶은 개체는 자식이 아니라 묶음 상자 전체를 한 개체로 고른다.
