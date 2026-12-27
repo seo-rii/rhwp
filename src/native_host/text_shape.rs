@@ -576,12 +576,11 @@ impl NativeEditor {
                 );
             }
             let ids = if span.range.is_empty() {
-                let offset = if caret {
-                    span.range.start.saturating_sub(1)
+                vec![if caret {
+                    super::caret_char_shape_id(para, &selection.focus)
                 } else {
-                    span.range.start
-                };
-                vec![para.char_shape_id_at(offset).unwrap_or(0)]
+                    para.char_shape_id_at(span.range.start).unwrap_or(0)
+                }]
             } else {
                 para.char_shape_ids_in_range(span.range.start, span.range.end)
             };

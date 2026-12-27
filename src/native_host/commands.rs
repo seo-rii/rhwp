@@ -1045,8 +1045,7 @@ impl NativeEditor {
         let doc_info = &core.document().doc_info;
         if selection.anchor == selection.focus {
             let paragraph = self.formatting_paragraph()?;
-            let preceding_offset = (selection.focus.scalar_offset as usize).saturating_sub(1);
-            let id = paragraph.char_shape_id_at(preceding_offset).unwrap_or(0);
+            let id = caret_char_shape_id(paragraph, &selection.focus);
             let mut result = shape_formatting(doc_info, paragraph, [id])?;
             self.typing_format.basic.overlay(&mut result);
             return Ok(result);
@@ -1710,6 +1709,76 @@ fn validate_character_formatting(
         }
     }
     Ok(())
+}
+
+/// At a normal run boundary typing inherits the preceding character. At a
+/// hyperlink end it uses the restored shape after FIELD_END, including when
+/// there is no following scalar. At an adjacent FIELD_BEGIN the run at the
+/// insertion point moves with the next link (Paragraph::insert_text_at_caret).
+fn caret_char_shape_id(para: &Paragraph, position: &NativeTextPosition) -> u32 {
+    use crate::model::control::{Control, FieldType, CTRL_CHAR_CODE_UNITS};
+
+    let offset = position.scalar_offset as usize;
+    let preceding = || para.char_shape_id_at(offset.saturating_sub(1)).unwrap_or(0);
+    if offset == 0 || position.inline_affinity != 0 {
+        return preceding();
+    }
+
+    // Only interpret a single closing link and an optional opening link.
+    // Other fields and inline slots can have their own boundary rules.
+    let mut closes = false;
+    let mut opens = false;
+    for range in &para.field_ranges {
+        let start = range.start_char_idx == offset;
+        let end = range.end_char_idx == offset;
+        if !start && !end {
+            continue;
+        }
+        if range.start_char_idx >= range.end_char_idx
+            || (start && opens)
+            || (end && closes)
+            || !matches!(para.controls.get(range.control_idx),
+                Some(Control::Field(field)) if field.field_type == FieldType::Hyperlink)
+        {
+            return preceding();
+        }
+        opens |= start;
+        closes |= end;
+    }
+    if !closes
+        || para
+            .orphan_field_ends
+            .iter()
+            .any(|end| end.char_idx == offset)
+    {
+        return preceding();
+    }
+
+    let Some((&previous, ch)) = para
+        .char_offsets
+        .get(offset - 1)
+        .zip(para.text.chars().nth(offset - 1))
+    else {
+        return preceding();
+    };
+    let Some(after_end) =
+        previous.checked_add(Paragraph::char_stream_len(ch) + CTRL_CHAR_CODE_UNITS)
+    else {
+        return preceding();
+    };
+    let next = para.char_offsets.get(offset).copied();
+    if opens {
+        if next.is_none() || next != after_end.checked_add(CTRL_CHAR_CODE_UNITS) {
+            return preceding();
+        }
+    } else if next.is_some_and(|pos| pos != after_end) {
+        return preceding();
+    }
+    para.char_shapes
+        .iter()
+        .rev()
+        .find(|shape| shape.start_pos < after_end || (!opens && shape.start_pos == after_end))
+        .map_or_else(preceding, |shape| shape.char_shape_id)
 }
 
 fn shape_formatting(
