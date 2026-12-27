@@ -47,7 +47,7 @@ last_verified: 2026-10-15
 
 같은 편집본·PDF·Print·compat 2022·96dpi·글꼴의 전쪽 1쪽 비교: Native 64.91873→77.01188, Canvas2D 65.33564→75.78392(두 캡처 모두 glyph 실패), SVG 진단 67.33301→77.20043. Decimal 하락≥0.01%p 0쪽. 자동 90% gate는 통과하지 않았으며 수용 예외로 구분했다. 관련 입력·대표 이미지·원본 hash는 저장소에 포함했다. `.env.local` 및 private font/glue/log/generated suite는 제외했다.
 
-자세한 자료는 [단계 3의 호출 경로·전후 실행](../../working/task_m100_7899_stage3.md), [최종 검증](../../working/task_m100_7899_stage4.md)과 [보존한 입력·독립 Print](../../../samples/issue7899/README.md)에 연결한다.
+자세한 자료는 [단계 3의 호출 경로·전후 실행](../../working/archives/task_m100_7899_stage3.md), [최종 검증](../../working/archives/task_m100_7899_stage4.md)과 [보존한 입력·독립 Print](../../../samples/issue7899/README.md)에 연결한다.
 
 ## 정확한 제출 head의 GitHub CI
 
@@ -60,6 +60,6 @@ last_verified: 2026-10-15
 
 ## 남은 병합 조건
 
-사용자가 승인한 PR 등록·self-review에 따라 이 기록과 [오늘할일](../../orders/20261015.md)만 single-parent trailing commit으로 반영한다. 검증된 source·test·fixture·workflow를 바꾸지 않으므로 완료한 Rust/WASM/시각 검증을 반복하지 않는다. 최신 base의 실제 merge tree에서 공백·링크·기존 오늘 기록 보존을 확인한 뒤 push한다.
+사용자가 승인한 PR 등록·self-review에 따라 이 기록과 [오늘할일](../../orders/archives/20261015.md)만 single-parent trailing commit으로 반영한다. 검증된 source·test·fixture·workflow를 바꾸지 않으므로 완료한 Rust/WASM/시각 검증을 반복하지 않는다. 최신 base의 실제 merge tree에서 공백·링크·기존 오늘 기록 보존을 확인한 뒤 push한다.
 
 trailing head의 실제 fast-pass·required checks를 다시 확인하고 별도 merge 승인을 받아야 한다. 현재 merge·#7899 close는 수행 전이다. 이슈 종료 범위는 원래의 구역 끝 바탕쪽·메모 목록 저장 손실 계약이며, 남은 수식 shape/vpos와 Canvas2D 문제를 해결 완료로 확대하지 않는다.

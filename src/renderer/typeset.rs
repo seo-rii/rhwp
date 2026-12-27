@@ -309,6 +309,8 @@ struct VisibleFloatExclusion {
     /// 이 밴드를 만든 host 문단. 같은 문단의 co-anchored float 은 밴드를 서로
     /// 넘겨 짚으면 안 되므로(`#1510`) 소유자를 함께 싣는다.
     para_index: usize,
+    /// 이 밴드를 만든 자리차지 표의 컨트롤 번호. 그림·도형 밴드와 쪽·종이 기준 밴드는 None.
+    table_index: Option<usize>,
     /// visible host 문단의 자리차지 float 표가 후속 본문을 피하게 만드는 y 구간.
     top: f64,
     bottom: f64,
@@ -6473,6 +6475,7 @@ impl TypesetEngine {
                 if table_bottom > table_top + 0.5 {
                     st.add_visible_float_exclusion(VisibleFloatExclusion {
                         para_index: para_idx,
+                        table_index: Some(ctrl_idx),
                         top: resolved.map_or(table_top, |p| p.exclusion_top(table, self.dpi)),
                         bottom: table_bottom,
                     });
@@ -6520,6 +6523,7 @@ impl TypesetEngine {
             {
                 st.add_visible_float_exclusion(VisibleFloatExclusion {
                     para_index: para_idx,
+                    table_index: Some(ctrl_idx),
                     top: outer_box_top,
                     bottom: placement.occupied_bottom,
                 });
@@ -7410,7 +7414,9 @@ impl TypesetEngine {
                 let origin = st.current_height - fmt.line_advance(owner) - fmt.spacing_after;
                 let existing = st.inline_placements.get(&(para_idx, ctrl_idx)).copied();
                 let first_zero = line.vertical_pos == 0
-                    && origin == 0.0
+                    // 흐름 누적(줄 높이 + 줄 간격)과 줄 전진을 따로 더해 빼면 0 이 아니라
+                    // 반올림 잔차(-7e-15)가 남는다. 아래 저장 pen 비교와 같은 1HU 안에서 본다(#10853).
+                    && origin.abs() <= self.dpi / 7200.0
                     && st.vpos_col_anchor == 0.0
                     && matches!(st.current_items.first(), Some(PageItem::Table { para_index, control_index })
                         if *para_index == para_idx && *control_index == ctrl_idx);
@@ -7718,6 +7724,31 @@ impl TypesetEngine {
         if start_line >= end_line {
             return false;
         }
+        // #10522 29쪽: 끝 조각 아래 첫 저장 줄은 개체와 줄바꿈만 소유하고,
+        // 다음 줄이 첫 실제 본문이다. 표 바깥 여백과 그 줄 원점이 일치하고
+        // 저장된 두 줄의 전진도 닫힐 때에만 본문 앞 빈 줄을 복원한다.
+        let stored_blank_gap = (start_line == 1
+            && st.profile.hwp5_stored_pagination_layout()
+            && !st.profile.session_edited()
+            && !para.stored_text_partition_is_dirty()
+            && !para.cell_format_vpos_dirty
+            && para.text.starts_with('\n')
+            && para.controls.len() == 1
+            && matches!(st.current_items.first(), Some(PageItem::PartialTable { para_index, .. }) if *para_index == para_idx)
+            && crate::renderer::layout::control_line_seg_index(para, ctrl_idx) == Some(0))
+            .then(|| {
+                let [first, next, ..] = para.line_segs.as_slice() else { return None; };
+                if is_synthetic_line_seg(first) || is_synthetic_line_seg(next)
+                    || first.line_height <= 0 || first.line_spacing < 0
+                    || first.vertical_pos.checked_add(first.line_height)?.checked_add(first.line_spacing)? != next.vertical_pos
+                { return None; }
+                let margin = hwpunit_to_px(table.outer_margin_bottom as i32, self.dpi);
+                let first_top = hwpunit_to_px(first.vertical_pos, self.dpi);
+                let next_top = hwpunit_to_px(next.vertical_pos, self.dpi);
+                let gap = next_top - st.current_height;
+                ((first_top + host_fmt.spacing_after - st.current_height).abs() <= 0.5 && gap > 0.0)
+                    .then_some((gap, next_top - first_top + margin))
+            }).flatten();
         let host_h = host_fmt.line_advances_sum(start_line..end_line);
         // 쪽 마지막 줄 뒤 줄간격은 쪽을 채우지 않는다(#6184 와 같은 fit 규약).
         let trailing_spacing = host_fmt
@@ -7726,7 +7757,11 @@ impl TypesetEngine {
             .copied()
             .unwrap_or(0.0)
             .max(0.0);
-        if st.current_height + (host_h - trailing_spacing).max(0.0) > st.available_height() {
+        if st.current_height
+            + stored_blank_gap.map_or(0.0, |(gap, _)| gap)
+            + (host_h - trailing_spacing).max(0.0)
+            > st.available_height()
+        {
             return false;
         }
         st.append_item(PageItem::PartialParagraph {
@@ -7734,7 +7769,10 @@ impl TypesetEngine {
             start_line,
             end_line,
         });
-        if start_line == 0 || stored_tail.is_some() {
+        if let Some((gap, spacing)) = stored_blank_gap {
+            st.record_float_pushed_line_spacing(para_idx, spacing);
+            st.advance_flow_by(gap);
+        } else if start_line == 0 || stored_tail.is_some() {
             let spacing = stored_tail.map_or(host_push, |_| {
                 // 되감김 줄은 저장된 끝 조각의 아래 여백 다음에 시작한다.
                 hwpunit_to_px(table.outer_margin_bottom as i32, self.dpi)
@@ -7919,11 +7957,18 @@ impl TypesetEngine {
 
     /// 문단에 블록 표 컨트롤이 있는지 감지
     fn paragraph_has_table(&self, para: &Paragraph, styles: &ResolvedStyleSet) -> bool {
-        use crate::renderer::height_measurer::is_tac_table_inline_in_styled_para;
+        use crate::renderer::height_measurer::{
+            is_tac_table_inline_in_styled_para, stored_line_shares_visible_text,
+        };
         let seg_width = para.line_segs.first().map(|s| s.segment_width).unwrap_or(0);
         // 인라인 TAC 표 줄 옆의 글 앞·뒤 장식 표는 블록 표 문단의 근거가 아니다.
+        // 글자처럼 취급 표가 보이는 글과 저장 줄 하나를 나눠 쓰면 `flowWithText` 가 거짓이라
+        // attr 비트가 비어 있어도 글줄 안의 표다. 배치·그리기는 이미 이 증거로 한 줄에 놓으므로
+        // 여기서 블록으로 세면 표와 글이 줄을 두 번 전진한다 (문서 #1264).
         para.controls.iter().any(|c| {
             matches!(c, Control::Table(t) if (t.attr & 0x01 == 0
+                    && !(t.common.treat_as_char
+                        && stored_line_shares_visible_text(t, para, Some(styles)))
                     && !crate::renderer::height_measurer::decoration_table_beside_inline_row(
                         t, seg_width, para, styles,
                     ))
@@ -9287,6 +9332,7 @@ mod tests {
             page_index: 0,
             page_number: 0,
             page_number_restarted: false,
+            page_number_parity: None,
             section_index: 0,
             layout: PageLayoutInfo::from_page_def(
                 &a4_page_def(),

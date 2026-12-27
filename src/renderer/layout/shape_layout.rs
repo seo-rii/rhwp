@@ -43,6 +43,74 @@ pub(crate) struct PageSpanningFloatFrames {
     pub(crate) square_exclusions: Vec<crate::renderer::layout_frame::FrameExclusion>,
 }
 
+/// HWPX의 현재 크기가 0인 묶음에서 자식 변환의 시작점이 모두 묶음 원점에
+/// 겹치면, 한컴은 자식을 다시 배치하지 않고 그 외곽을 묶음 크기에 맞춰 그린다.
+/// 저장 offset과 원래 폭·높이가 끝점을 입증하는 축만 한 번 늘린다.
+/// 글·그림·이미 배치된 자식과 중첩 묶음의 변환은 보존한다.
+fn collapsed_group_frame(
+    group: &crate::model::shape::GroupShape,
+    node: &RenderNode,
+) -> Option<[f64; 6]> {
+    fn vector_only(node: &RenderNode) -> bool {
+        matches!(
+            &node.node_type,
+            RenderNodeType::Group(_)
+                | RenderNodeType::Rectangle(_)
+                | RenderNodeType::Ellipse(_)
+                | RenderNodeType::Path(_)
+        ) && node.children.iter().all(vector_only)
+    }
+    let sa = &group.shape_attr;
+    if sa.group_level != 0
+        || !sa.current_width_was_zero
+        || !sa.current_height_was_zero
+        || group.children.len() < 2
+        || group.children.len() != node.children.len()
+        || !vector_only(node)
+    {
+        return None;
+    }
+    let origin = &node.bbox;
+    let mut width = 0.0_f64;
+    let mut height = 0.0_f64;
+    let mut right = 0_i64;
+    let mut bottom = 0_i64;
+    for (child, rendered) in group.children.iter().zip(&node.children) {
+        let attr = child.shape_attr();
+        let b = &rendered.bbox;
+        if !attr.current_width_was_zero
+            || !attr.current_height_was_zero
+            || attr.offset_x < 0
+            || attr.offset_y < 0
+            || (b.x - origin.x).abs() > 1e-6
+            || (b.y - origin.y).abs() > 1e-6
+        {
+            return None;
+        }
+        width = width.max(b.width);
+        height = height.max(b.height);
+        right = right.max(i64::from(attr.offset_x) + i64::from(attr.original_width));
+        bottom = bottom.max(i64::from(attr.offset_y) + i64::from(attr.original_height));
+    }
+    let scale = |measured: f64, target: f64, end: i64, stored: u32| {
+        if end == i64::from(stored) && measured > 0.0 && measured < target {
+            target / measured
+        } else {
+            1.0
+        }
+    };
+    let sx = scale(width, origin.width, right, sa.original_width);
+    let sy = scale(height, origin.height, bottom, sa.original_height);
+    (sx > 1.0 || sy > 1.0).then_some([
+        sx,
+        0.0,
+        0.0,
+        sy,
+        origin.x * (1.0 - sx),
+        origin.y * (1.0 - sy),
+    ])
+}
+
 /// 묶음의 자식별 글상자 번호를 모든 편집 소비 지점에 같은 원문 순서로 전달한다.
 /// 좌표·clip·paint는 변경하지 않는다. 중첩 묶음에서 이미 구분한 자식 번호에는 바깥 오프셋만 더한다.
 fn offset_group_textbox_sources(node: &mut RenderNode, depth: usize, offset: usize) {
@@ -898,6 +966,160 @@ pub(crate) fn normalized_single_line_inline_textbox_host_with_storage<
         }
         Some(projected)
     })
+}
+
+/// The fresh lines of an unprotected inline textbox own its flow height as
+/// well as its paint bounds. Project the grown frame without changing the
+/// source document's size or its absent stored lines.
+pub(crate) fn normalized_multiline_inline_textbox_host_with_storage<S: crate::storage::Storage>(
+    host: &Paragraph,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+    geometry: crate::model::provenance::StoredGeometryPolicy,
+    storage: &S,
+) -> Result<Option<Paragraph>, S::Error> {
+    use crate::model::paragraph::LineSeg;
+    use crate::model::shape::SizeCriterion;
+
+    let [host_line] = host.line_segs.as_slice() else {
+        return Ok(None);
+    };
+    if host_line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0 || host_line.segment_width <= 0 {
+        return Ok(None);
+    }
+    let mut grown = storage.vec(0)?;
+    for (index, control) in host.controls.iter().enumerate() {
+        let Control::Shape(shape) = control else {
+            continue;
+        };
+        let ShapeObject::Rectangle(rect) = shape.as_ref() else {
+            continue;
+        };
+        let common = &rect.common;
+        let attr = &rect.drawing.shape_attr;
+        let Some(text_box) = rect.drawing.text_box.as_ref() else {
+            continue;
+        };
+        let [paragraph] = text_box.paragraphs.as_slice() else {
+            continue;
+        };
+        if !common.treat_as_char
+            || common.size_protect
+            || common.width_criterion != SizeCriterion::Absolute
+            || common.height_criterion != SizeCriterion::Absolute
+            || common.width == 0
+            || common.height == 0
+            || common.width > i32::MAX as u32
+            || common.height > i32::MAX as u32
+            || attr.group_level != 0
+            || attr.rotation_angle != 0
+            || attr.horz_flip
+            || attr.vert_flip
+            || attr.render_b != 0.0
+            || attr.render_c != 0.0
+            || attr.render_sx != 1.0
+            || attr.render_sy != 1.0
+            || attr.original_width != common.width
+            || attr.current_width != common.width
+            || attr.original_height != common.height
+            || attr.current_height != common.height
+            || attr.current_height_was_zero
+            || rect.drawing.caption.is_some()
+            || text_box.list_attr & 0x07 != 0
+            || text_box.paint_clip.is_some()
+            || paragraph.text.is_empty()
+            || !paragraph.line_segs.is_empty()
+            || !paragraph.controls.is_empty()
+            || [
+                text_box.margin_left,
+                text_box.margin_right,
+                text_box.margin_top,
+                text_box.margin_bottom,
+            ]
+            .iter()
+            .any(|&margin| margin < 0)
+        {
+            continue;
+        }
+        let width = crate::renderer::composer::cell_inner_text_width(
+            hwpunit_to_px(common.width as i32, dpi),
+            hwpunit_to_px(i32::from(text_box.margin_left), dpi),
+            hwpunit_to_px(i32::from(text_box.margin_right), dpi),
+            dpi,
+        );
+        let composed = crate::renderer::composer::compose_paragraph_in_context_with_storage(
+            paragraph, styles, storage,
+        )?;
+        let style = styles.para_styles.get(composed.para_style_id as usize);
+        let inner_width = style.map_or(width, |style| {
+            width - style.margin_left - style.margin_right
+        });
+        if inner_width <= 0.0 {
+            continue;
+        }
+        let Some(composed) =
+            crate::renderer::composer::recompose_stored_lines_in_frame_with_storage(
+                &composed,
+                paragraph,
+                ParagraphBox::body_for_style(width, style, dpi),
+                inner_width,
+                styles,
+                dpi,
+                geometry,
+                crate::renderer::composer::StoredRowMissPolicy::Reflow,
+                &[],
+                storage,
+            )?
+        else {
+            continue;
+        };
+        let Some((last, preceding)) = composed.lines.split_last() else {
+            continue;
+        };
+        if preceding.is_empty() {
+            continue;
+        }
+        let height = preceding
+            .iter()
+            .fold(last.line_height, |height, line| {
+                height
+                    .saturating_add(line.line_height)
+                    .saturating_add(line.line_spacing)
+            })
+            .saturating_add(i32::from(text_box.margin_top))
+            .saturating_add(i32::from(text_box.margin_bottom));
+        if height > common.height as i32 {
+            storage.push(&mut grown, (index, height as u32))?;
+        }
+    }
+    if grown.is_empty() {
+        return Ok(None);
+    }
+    let mut projected = storage.clone_paragraph(host)?;
+    for (index, height) in grown {
+        let Control::Shape(shape) = &mut projected.controls[index] else {
+            continue;
+        };
+        shape.common_mut().height = height;
+        let attr = shape.shape_attr_mut();
+        attr.current_height = height;
+        attr.render_sy = f64::from(height) / f64::from(attr.original_height);
+        attr.rotation_center.y = height as i32 / 2;
+    }
+    crate::renderer::composer::try_reflow_line_segs(
+        &mut projected,
+        ParagraphBox::content_width_px(hwpunit_to_px(host_line.segment_width, dpi), dpi),
+        styles,
+        dpi,
+        storage,
+    )?;
+    // The common frame projection moves following paragraphs by the change
+    // of the one source row; a changed partition must keep its existing path.
+    if projected.line_segs.len() != 1 {
+        return Ok(None);
+    }
+    projected.line_segs[0].tag |= LineSeg::TAG_IMPLEMENTATION_PROPERTY;
+    Ok(Some(projected))
 }
 
 fn matrix_textbox_lines_overflow_height(para: &Paragraph, available_height: f64, dpi: f64) -> bool {
@@ -2944,6 +3166,11 @@ impl LayoutEngine {
                     }
                     textbox_offset += child.textbox_shape_count();
                 }
+                if let Some(frame) = collapsed_group_frame(group, &group_node) {
+                    if let RenderNodeType::Group(rendered) = &mut group_node.node_type {
+                        rendered.paint_transform = Some(frame);
+                    }
+                }
                 parent.children.push(group_node);
             }
             ShapeObject::Picture(pic) => {
@@ -3243,6 +3470,18 @@ impl LayoutEngine {
                                         if let Some(node) = parent.children.last_mut() {
                                             if let RenderNodeType::RawSvg(raw) = &mut node.node_type
                                             {
+                                                // Excel.Chart.8의 WMF 내장 프레젠테이션은
+                                                // 한컴 PDF에서 원본 장치 폭 그대로 벡터로 출력한다.
+                                                const EXCEL_CHART_8: [u8; 16] = [
+                                                    0x21, 0x08, 0x02, 0x00, 0, 0, 0, 0, 0xc0, 0, 0,
+                                                    0, 0, 0, 0, 0x46,
+                                                ];
+                                                raw.print_reference_emf = container
+                                                    .preview_wmf
+                                                    .is_some()
+                                                    && crate::parser::ole_container::ole_root_clsid(
+                                                        &ole_bytes,
+                                                    ) == Some(EXCEL_CHART_8);
                                                 raw.emf_source =
                                                     Some(crate::emf::EmfReplaySource {
                                                         data: std::sync::Arc::from(
@@ -3265,6 +3504,8 @@ impl LayoutEngine {
                                     if let Some(svg_bytes) =
                                         crate::renderer::image_resolver::convert_ole_wmf_to_svg(
                                             wmf_bytes,
+                                            f64::from(render_w),
+                                            f64::from(render_h),
                                         )
                                     {
                                         use base64::Engine;
@@ -3432,6 +3673,8 @@ impl LayoutEngine {
                                         if let Some(svg_bytes) =
                                             crate::renderer::image_resolver::convert_ole_wmf_to_svg(
                                                 raw,
+                                                f64::from(render_w),
+                                                f64::from(render_h),
                                             )
                                         {
                                             use base64::Engine;
@@ -3844,10 +4087,27 @@ impl LayoutEngine {
         let margin_top = hwpunit_to_px(text_box.margin_top as i32, self.dpi);
         let margin_bottom = hwpunit_to_px(text_box.margin_bottom as i32, self.dpi);
 
+        let physical_text_width = (w - margin_left - margin_right).max(0.0);
+        // #10678: 한/글은 저장 줄이 없는 좁은 인라인 글상자도 셀과 같은
+        // 최소 1440HU의 글줄 폭으로 나눈다. 묶음 내부 글상자도 같은 규칙이다.
+        // 실제 도형 폭과 안 여백은
+        // 그대로 두고, 순수 가로 본문을 새로 조판할 때만 하한을 적용한다.
+        let layout_text_width = if (parent_treat_as_char || drawing.shape_attr.group_level > 0)
+            && self.profile.get().hwpx_stored_layout()
+            && text_box.list_attr & 0x07 == 0
+            && text_box
+                .paragraphs
+                .iter()
+                .all(|para| para.line_segs.is_empty() && para.controls.is_empty())
+        {
+            crate::renderer::composer::cell_inner_text_width(w, margin_left, margin_right, self.dpi)
+        } else {
+            physical_text_width
+        };
         let inner_area = LayoutRect {
             x: base_x + margin_left,
             y: base_y + margin_top,
-            width: (w - margin_left - margin_right).max(0.0),
+            width: layout_text_width,
             height: (h - margin_top - margin_bottom).max(0.0),
         };
         let mut textbox_node = RenderNode::new(
@@ -4089,7 +4349,24 @@ impl LayoutEngine {
                     Some(Some((row.segment_width, row.vertical_pos)))
                 })
                 .is_some();
-        let reflowed_textbox_paragraphs = if let Some(title) = refolded_legacy_title {
+        let refolded_leaders = (text_direction == 0
+            && self.profile.get().hwp5_stored_pagination_layout()
+            && !self.profile.get().session_edited()
+            && !styles.hangul2024_layout
+            && text_box.paint_clip.is_none()
+            && text_box.vertical_align == crate::model::table::VerticalAlign::Center)
+            .then(|| {
+                textbox_reflow::refold_print_leaders(
+                    &text_box.paragraphs,
+                    inner_area.width,
+                    styles,
+                    self.dpi,
+                )
+            })
+            .flatten();
+        let reflowed_textbox_paragraphs = if let Some(paragraphs) = refolded_leaders {
+            Some(paragraphs)
+        } else if let Some(title) = refolded_legacy_title {
             Some(vec![title])
         } else if reflows_matrix_lines || reflows_hidden_guide_rows {
             let mut paragraphs = text_box.paragraphs.clone();

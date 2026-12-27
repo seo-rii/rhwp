@@ -1,3 +1,4 @@
+import { t as uiText } from '../i18n/index.ts';
 const DEFAULT_PRINT_SURFACE_PATH = 'print.html';
 const DEFAULT_PRINT_SURFACE_TIMEOUT_MS = 10_000;
 const PRINT_FRAME_ID = 'rhwp-print-surface';
@@ -30,7 +31,7 @@ export interface PrintPreviewSurfaceOptions {
 
 export class PrintPreviewBlockedError extends Error {
   constructor() {
-    super('인쇄 미리보기 팝업이 차단되었습니다.');
+    super(uiText('ui.print.surface.x8733ebaa9'));
     this.name = 'PrintPreviewBlockedError';
   }
 }
@@ -48,14 +49,14 @@ export async function createPrintSurface(
   const hostDocument = options.hostDocument ?? document;
   const hostWindow = hostDocument.defaultView;
   if (!hostWindow || !hostDocument.body) {
-    throw new Error('인쇄 surface를 만들 수 없습니다.');
+    throw new Error(uiText('ui.print.error.create'));
   }
 
   hostDocument.getElementById(PRINT_FRAME_ID)?.remove();
 
   const frame = hostDocument.createElement('iframe');
   frame.id = PRINT_FRAME_ID;
-  frame.title = '인쇄 문서';
+  frame.title = uiText('ui.print.surface.x72ceeff55');
   frame.setAttribute('aria-hidden', 'true');
   frame.style.position = 'fixed';
   frame.style.inset = '0';
@@ -84,9 +85,9 @@ export async function createPrintSurface(
       else resolve();
     };
     const onLoad = () => finish();
-    const onError = () => finish(new Error('인쇄 surface를 불러오지 못했습니다.'));
+    const onError = () => finish(new Error(uiText('ui.print.error.load')));
     const timeoutId = hostWindow.setTimeout(
-      () => finish(new Error('인쇄 surface 준비 시간이 초과되었습니다.')),
+      () => finish(new Error(uiText('ui.print.error.timeout'))),
       timeoutMs,
     );
 
@@ -103,11 +104,11 @@ export async function createPrintSurface(
   const printDocument = frame.contentDocument;
   if (!printWindow || !printDocument) {
     frame.remove();
-    throw new Error('same-origin 인쇄 surface에 접근할 수 없습니다.');
+    throw new Error(uiText('ui.print.error.access'));
   }
   if (printWindow.location.origin !== hostWindow.location.origin) {
     frame.remove();
-    throw new Error('인쇄 surface의 origin이 Studio와 다릅니다.');
+    throw new Error(uiText('ui.print.error.origin'));
   }
 
   let disposed = false;
@@ -158,7 +159,7 @@ export function createPrintPreviewSurface(
       try {
         const previewDocument = previewWindow.document;
         if (previewWindow.location.origin !== hostWindow.location.origin) {
-          throw new Error('인쇄 미리보기 창의 origin이 Studio와 다릅니다.');
+          throw new Error(uiText('ui.print.error.previewOrigin'));
         }
         resolve({
           window: previewWindow,
@@ -174,7 +175,7 @@ export function createPrintPreviewSurface(
     };
     const onLoad = () => finish();
     const timeoutId = hostWindow.setTimeout(
-      () => finish(new Error('인쇄 미리보기 준비 시간이 초과되었습니다.')),
+      () => finish(new Error(uiText('ui.print.error.previewTimeout'))),
       timeoutMs,
     );
 

@@ -7,6 +7,7 @@ hwp5rb	2010-01-06.hwp	sections[].paragraphs[].controls[].cells[].list_header_wid
 hwp5rb	2022년 국립국어원 업무계획.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	244
 hwp5rb	20250130-hongbo.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	18
 hwp5rb	20250130-hongbo_saved.hwp	doc_info.bullet_count	1
+hwp5rb	20250130-hongbo_saved.hwp	doc_info.memo_shape_count	1
 hwp5rb	20250130-hongbo_saved.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	18
 hwp5rb	20250130-hongbo_saved.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].controls[].img_dim[]	8
 hwp5rb	20250130-hongbo_saved.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].controls[].raw_picture_extra.len	4
@@ -41,6 +42,8 @@ hwp5rb	byeolpyo4.hwp	sections[].paragraphs[].controls[].cells[].list_header_widt
 hwp5rb	calc-cell.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	11
 hwp5rb	docs1199/venue-register.hwp	sections[].paragraphs[].controls[].section_def.raw_ctrl_extra.len	1
 hwp5rb	docs1199/venue-register.hwp	sections[].section_def.raw_ctrl_extra.len	1
+hwp5rb	docs1291/16826677.hwp	sections[].paragraphs[].controls[].section_def.raw_ctrl_extra.len	1
+hwp5rb	docs1291/16826677.hwp	sections[].section_def.raw_ctrl_extra.len	1
 hwp5rb	endnote-01.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	2
 hwp5rb	flag-act-decree/flag-installation.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].controls[].cells[].paragraphs[].controls[].img_dim[]	4
 hwp5rb	flag-act-decree/flag-installation.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].controls[].cells[].paragraphs[].controls[].raw_picture_extra.len	2
@@ -53,6 +56,7 @@ hwp5rb	footnote-01.hwp	sections[].paragraphs[].controls[].cells[].list_header_wi
 hwp5rb	hcar-001.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	89
 hwp5rb	hcar-001.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].controls[].cells[].list_header_width_ref	20
 hwp5rb	honbo-save.hwp	doc_info.bullet_count	1
+hwp5rb	honbo-save.hwp	doc_info.memo_shape_count	1
 hwp5rb	honbo-save.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	18
 hwp5rb	honbo-save.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].controls[].img_dim[]	8
 hwp5rb	honbo-save.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].controls[].raw_picture_extra.len	4
@@ -88,7 +92,6 @@ hwp5rb	hwpx/hancom-hwp/2024년 2분기 해외직접투자 보도자료ff.hwp	sec
 hwp5rb	hwpx/hancom-hwp/2024년 연간 해외직접투자 보도자료 _ ff.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	1693
 hwp5rb	hwpx/hancom-hwp/2025년 1분기 해외직접투자 보도자료f.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	1453
 hwp5rb	hwpx/hancom-hwp/2025년 2분기 해외직접투자 (최종).hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	1536
-hwp5rb	hwpx/hancom-hwp/[2027] 온새미로 1 본교재.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	115
 hwp5rb	hwpx/hancom-hwp/form-002.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	430
 hwp5rb	hwpx/hancom-hwp/form-002.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].controls[].cells[].list_header_width_ref	10
 hwp5rb	hwpx/hancom-hwp/hang_job_01.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	254

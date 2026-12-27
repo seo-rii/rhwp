@@ -68,6 +68,20 @@ impl PagePaintContext {
         self
     }
 
+    pub(crate) fn print_device_scale(self) -> (f64, f64) {
+        let ratio =
+            |px: f64| (px * 0.75 + 1e-9).floor() / (px * 600.0 / 96.0).round() * (600.0 / 72.0);
+        self.print_paper.map_or_else(
+            || (ratio(self.logical_size.0), ratio(self.logical_size.1)),
+            |paper| {
+                (
+                    paper.device_units.0 * (600.0 / 96.0),
+                    paper.device_units.1 * (600.0 / 96.0),
+                )
+            },
+        )
+    }
+
     pub(crate) fn output_size(self) -> (f64, f64) {
         self.output_size
     }
@@ -313,17 +327,7 @@ impl PagePaintContext {
         if !self.print {
             return;
         }
-        let ratio =
-            |px: f64| (px * 0.75 + 1e-9).floor() / (px * 600.0 / 96.0).round() * (600.0 / 72.0);
-        let (sx, sy) = self.print_paper.map_or_else(
-            || (ratio(self.logical_size.0), ratio(self.logical_size.1)),
-            |paper| {
-                (
-                    paper.device_units.0 * (600.0 / 96.0),
-                    paper.device_units.1 * (600.0 / 96.0),
-                )
-            },
-        );
+        let (sx, sy) = self.print_device_scale();
         if ![sx, sy].iter().all(|v| v.is_finite() && *v > 0.0) {
             return;
         }
@@ -378,7 +382,8 @@ impl PagePaintContext {
                         {
                             continue;
                         }
-                        *rounded |= PagePaintContext::op_has_print_solid_fill(op, hangul2024_print);
+                        *rounded |=
+                            PagePaintContext::op_has_print_solid_fill(node, op, hangul2024_print);
                         if !*rounded {
                             if let (Some(id), PaintOp::Equation { equation, .. }) =
                                 (node.source_node_id, op)
@@ -489,7 +494,7 @@ impl PagePaintContext {
                 LayerNodeKind::Leaf { ops } => {
                     owned
                         && ops.iter().any(|op| {
-                            PagePaintContext::op_has_print_solid_fill(op, hangul2024_print)
+                            PagePaintContext::op_has_print_solid_fill(node, op, hangul2024_print)
                         })
                 }
             }
@@ -543,7 +548,7 @@ impl PagePaintContext {
                 && rect.style.stroke_width > 0.0)
     }
 
-    fn op_has_print_solid_fill(op: &PaintOp, hangul2024_print: bool) -> bool {
+    fn op_has_print_solid_fill(node: &LayerNode, op: &PaintOp, hangul2024_print: bool) -> bool {
         match op {
             PaintOp::Rectangle { bbox, rect } => {
                 bbox.width > 0.0
@@ -555,7 +560,10 @@ impl PagePaintContext {
                     && bbox.height > 0.0
                     && Self::shape_has_print_solid_fill(&ellipse.style)
             }
-            PaintOp::Path { path, .. } => Self::shape_has_print_solid_fill(&path.style),
+            // 문자 래스터 안에만 보이는 합성 배경은 원본 단색 도형의 DC 전환을 일으키지 않는다.
+            PaintOp::Path { path, .. } => {
+                node.source_node_id.is_some() && Self::shape_has_print_solid_fill(&path.style)
+            }
             PaintOp::TextRun { run, .. } | PaintOp::CharOverlap { run, .. } => {
                 !run.text.is_empty()
                     && crate::model::color::char_shade(run.style.shade_color).is_some()
@@ -817,7 +825,7 @@ impl PagePaintContext {
         rect: &mut RectangleNode,
         pixel: Option<f64>,
         in_shape_group: bool,
-        device_alpha_bands: bool,
+        fill_only_hairline: bool,
     ) {
         let (Some(width_hu), Some(pixel)) = (
             rect.picture_border_width_hu,
@@ -835,8 +843,9 @@ impl PagePaintContext {
         {
             return;
         }
-        if width_hu == 0 && device_alpha_bands {
-            // 59043 Print의 알파 장치 띠에는 한 픽셀의 채움 테두리가 붙는다.
+        if width_hu == 0 && fill_only_hairline {
+            // 알파 장치 띠와 채움 전용 작업은 폭 0을 한 칸의 폐곡선으로 채운다.
+            // 별도 pen을 추가하면 raster 최소 선폭만큼 더 진해진다.
             rect.style.stroke_width = pixel;
         } else {
             // 편람 Print의 독립 불투명 그림은 한 픽셀의 채움과 외곽선을 함께 그린다.

@@ -260,8 +260,12 @@ export class CanvasView {
       },
       onError: (error, page) => console.warn(`[CanvasView] ${page + 1}쪽 접근성 글 조회 실패:`, error),
     });
+    // 표시 언어를 바꾸면 쪽 이름과 안내도 새 언어로 다시 붙인다.
+    const relabelPageText = () => this.pageText.invalidate();
+    document.addEventListener('rhwp-locale-changed', relabelPageText);
 
     this.unsubscribers.push(
+      () => document.removeEventListener('rhwp-locale-changed', relabelPageText),
       eventBus.on('viewport-scroll', () => {
         // [#6902] 사용자가 한 번이라도 스크롤했으면 보존할 읽던 자리가 생긴다 —
         // 문서 교체용 앵커 억제를 그때 거둔다(억제가 다음 리사이즈까지 남지 않게).
