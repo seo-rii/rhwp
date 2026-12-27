@@ -452,6 +452,7 @@ fn analyze_paragraph(
         // 가시 문자 필터 뒤에도 원문 리터럴 공백의 소유를 유지한다.
         // 같은 U+2007 표시로 읽은 HWP 코드31과 Unicode 리터럴은 다른 전진 계약이다.
         let mut literal_figure_spaces = Vec::new();
+        let mut unpaired_surrogates = Vec::new();
         let segment: Vec<char> = chars[segment_start..char_cursor]
             .iter()
             .enumerate()
@@ -465,6 +466,13 @@ fn analyze_paragraph(
                             .literal_figure_spaces
                             .binary_search(&(segment_start + index))
                             .is_ok(),
+                );
+                // 혼자 남은 하위 서로게이트의 `□` 도 실제 U+25A1 과 전진 계약이 다르다.
+                unpaired_surrogates.push(
+                    *ch == '\u{25A1}'
+                        && para.unpaired_surrogates.iter().any(|&(position, unit)| {
+                            position == segment_start + index && (0xDC00..=0xDFFF).contains(&unit)
+                        }),
                 );
                 Some(*ch)
             })
@@ -491,6 +499,7 @@ fn analyze_paragraph(
             while group_end < segment.len()
                 && language_slots[group_end].0.min(6) == language
                 && literal_figure_spaces[group_end] == literal_figure_spaces[group_start]
+                && unpaired_surrogates[group_end] == unpaired_surrogates[group_start]
             {
                 group_end += 1;
             }
@@ -542,6 +551,7 @@ fn analyze_paragraph(
             let mut style =
                 resolved_to_text_style(&core.styles, shape_ref.char_shape_id as u32, language);
             style.literal_figure_space = literal_figure_spaces[group_start];
+            style.unpaired_low_surrogate = unpaired_surrogates[group_start];
             if style.literal_figure_space {
                 style.literal_figure_space_em = core
                     .styles
@@ -582,10 +592,8 @@ fn analyze_paragraph(
                     None
                 };
                 let (relation_type, relation_evidence_status) = metric
-                    .filter(|metric| metric.requested_name != metric.alias_resolved_name)
-                    .map(|metric| {
-                        metric_alias_relation(metric.requested_name, metric.alias_resolved_name)
-                    })
+                    .and_then(|metric| metric.projected_alias())
+                    .map(|(source, target, _)| metric_alias_relation(source, target))
                     .map(|(relation, evidence)| (Some(relation), Some(evidence)))
                     .unwrap_or((None, None));
                 let classification =

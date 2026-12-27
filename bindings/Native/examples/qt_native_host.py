@@ -644,9 +644,7 @@ class NativeWindow(QMainWindow):
             self.fail(result.get("error", result.get("reason", "native request failed")))
             if (self.loading_pages and self.page_load_token is not None
                     and self.job.page_load_token is self.page_load_token):
-                self.loading_pages = False
-                self.page_load_token = None
-                self.pages.clear()
+                self.discard_page_load()
             failed = self.job.failed
             self.job = None
             if failed:
@@ -730,6 +728,11 @@ class NativeWindow(QMainWindow):
                 done(reply)
         return self.enqueue([query], received)
 
+    def discard_page_load(self):
+        self.loading_pages = False
+        self.page_load_token = None
+        self.pages.clear()
+
     def load_page_size(self, page, count, load=None):
         if load is None:
             load = (object(), self.geometry_key(), [])
@@ -738,9 +741,7 @@ class NativeWindow(QMainWindow):
         if token is not self.page_load_token:
             return
         if target != self.geometry_key():
-            self.loading_pages = False
-            self.page_load_token = None
-            self.pages.clear()
+            self.discard_page_load()
             self.refresh()
             return
         if page >= count:
@@ -775,9 +776,7 @@ class NativeWindow(QMainWindow):
                     return {"op": "pageDimensions", "pageCount": count}
                 return {"op": "pageSize", "page": page}
         if not self.enqueue([request], loaded, page_load_token=token):
-            self.loading_pages = False
-            self.page_load_token = None
-            self.pages.clear()
+            self.discard_page_load()
 
     def got_context(self, result):
         self.context = dict(result["context"])
