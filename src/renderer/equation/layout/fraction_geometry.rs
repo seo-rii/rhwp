@@ -122,6 +122,33 @@ impl EqLayout {
         }
         let n = self.layout_node(numer, fs);
         let d = self.layout_node(denom, fs);
+        if self.legacy_ole {
+            let mut n_box = n;
+            let mut d_box = d;
+            let pad = (fs / 4.0).round();
+            let w = n_box.width.max(d_box.width) + 2.0 * pad;
+            n_box.x = ((w - n_box.width) / 2.0).floor();
+            d_box.x = ((w - d_box.width) / 2.0).floor();
+            let rule_y = n_box.height + 1.0;
+            d_box.y = rule_y + 1.0;
+            let baseline = rule_y + (fs / 4.0).round();
+            return LayoutBox {
+                font_size: fs,
+                x: 0.0,
+                y: 0.0,
+                width: w,
+                height: d_box.y + d_box.height,
+                baseline,
+                kind: LayoutKind::Fraction {
+                    numer: Box::new(n_box),
+                    denom: Box::new(d_box),
+                    axis_height: baseline - rule_y,
+                    rule_start: 1.0,
+                    rule_end: w - 1.0,
+                    rule_thickness: 1.0,
+                },
+            };
+        }
 
         // 한컴이 새로 생성한 단순 분수는 반각 숫자와 양쪽 1/4 em을 예약한다.
         // 세로 기준선 간격과 수평 괘선 여백을 같은 임의 비율로 묶지 않는다.
@@ -142,7 +169,13 @@ impl EqLayout {
             hancom_position(&mut n_box, &mut d_box, fs, self.dpi)
         } else {
             self.hancom_math_face
-                .then(|| source_position(&mut n_box, &mut d_box, fs, self.dpi))
+                .then(|| {
+                    // HYhwpEQ와 HancomEQN은 검증된 구조 프레임을 공유한다.
+                    // 단순 줄 전용 판정이 첨자·근호가 섞인 가로 피연산자를
+                    // 수용하지 못해도 검증된 복합 프레임을 먼저 소비한다.
+                    source_position(&mut n_box, &mut d_box, fs, self.dpi)
+                        .or_else(|| hancom_position(&mut n_box, &mut d_box, fs, self.dpi))
+                })
                 .flatten()
         };
         let (total_h, baseline) =
@@ -245,11 +278,21 @@ impl EqLayout {
         };
         let body_w = b.width + right_pad;
         let top_band = if self.hancom_math_face {
-            super::super::radical_line_frame::top_band(&b, fs, self.dpi).unwrap_or_else(|| {
-                super::super::font_frame_metrics::line_at_dpi(fs, self.dpi)
-                    .map_or(fs, |(height, _)| height)
-                    * 0.15
-            })
+            let integral_inset = (!self.legacy_math_face)
+                .then(|| integral_radical_inset(&b))
+                .flatten();
+            integral_inset.map_or_else(
+                || {
+                    super::super::radical_line_frame::top_band(&b, fs, self.dpi).unwrap_or_else(
+                        || {
+                            super::super::font_frame_metrics::line_at_dpi(fs, self.dpi)
+                                .map_or(fs, |(height, _)| height)
+                                * 0.15
+                        },
+                    )
+                },
+                |inset| -inset,
+            )
         } else {
             pad
         };
@@ -315,6 +358,46 @@ impl EqLayout {
                 body: Box::new(body_box),
             },
         }
+    }
+}
+
+/// 적분이 본체 줄의 위쪽을 소유하면 근호가 적분의 상한 예약을 한 번만 쓴다.
+/// 상한이 없으면 예약 상자의 투명한 머리를 제외하고 적분 기호 위까지 그린다.
+/// 한컴 Print에서 본체 단독·혼합, 상한 유무 및 10/15/22pt를 대조했다.
+fn integral_radical_inset(body: &LayoutBox) -> Option<f64> {
+    let integral_base =
+        |base: &LayoutBox| matches!(&base.kind, LayoutKind::MathSymbol(symbol) if symbol == "∫");
+    match &body.kind {
+        LayoutKind::MathSymbol(symbol) if symbol == "∫" => {
+            Some(super::integral_geom(body.font_size).top_y)
+        }
+        LayoutKind::Subscript { base, .. } if integral_base(base) => {
+            Some(base.y + super::integral_geom(base.font_size).top_y)
+        }
+        LayoutKind::Superscript { base, .. } | LayoutKind::SubSup { base, .. }
+            if integral_base(base) =>
+        {
+            Some(0.0)
+        }
+        LayoutKind::BigOp {
+            symbol, op_y, sup, ..
+        } if symbol == "∫" => Some(if sup.is_some() {
+            0.0
+        } else {
+            op_y + super::integral_geom(body.font_size).top_y
+        }),
+        LayoutKind::Row(items) => {
+            let mut owners = items.iter().filter(|item| item.y == 0.0);
+            let top_item = owners.next()?;
+            if owners.next().is_some() {
+                return None;
+            }
+            integral_radical_inset(top_item)
+        }
+        LayoutKind::Color { body, .. } | LayoutKind::FontStyle { body, .. } => {
+            integral_radical_inset(body)
+        }
+        _ => None,
     }
 }
 

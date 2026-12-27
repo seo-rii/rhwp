@@ -64,7 +64,7 @@ internal sealed partial class NativeWorkerDispatcher
             {
                 Submit(handle, new { op = "closeDocument", target = current }, token);
                 target = null;
-                dirty = false;
+                ResetSaveHistory(initiallyDirty: false);
             }
             return true;
         }, cancellation);
@@ -183,7 +183,7 @@ internal sealed partial class NativeWorkerDispatcher
 
     private void CheckDirty(bool discardChanges)
     {
-        if (dirty && !discardChanges)
+        if (IsDirty && !discardChanges)
             throw new InvalidOperationException("문서를 닫기 전에 변경 사항을 저장할지 확인해야 합니다.");
     }
 
@@ -194,15 +194,12 @@ internal sealed partial class NativeWorkerDispatcher
             throw new InvalidOperationException("문서가 바뀌었습니다.");
 
         if (expected is null)
-        {
-            committedRevision = info.Revision;
-            dirty = info.IsDirty;
-        }
+            ResetSaveHistory(info.IsDirty);
 
         target = info.Target;
         // Native uses the render revision for its dirty flag. A canceled
         // composition can advance that revision without keeping any change.
-        return info with { IsDirty = dirty };
+        return info with { IsDirty = IsDirty };
     }
 
     private PageInfo ReadPage(ulong handle, DocumentTarget current, ulong fontGeneration, uint page,
@@ -287,7 +284,7 @@ internal sealed partial class NativeWorkerDispatcher
         return bytes;
     }
 
-    private static byte[] ToBgra(byte[] rgba, int width, int height, int stride)
+    internal static byte[] ToBgra(byte[] rgba, int width, int height, int stride)
     {
         int rowBytes = width * 4;
         byte[] bgra = stride == rowBytes ? rgba : new byte[rowBytes * height];
@@ -306,6 +303,19 @@ internal sealed partial class NativeWorkerDispatcher
             }
         }
         for (; offset < bgra.Length; offset += 4)
+            (bgra[offset], bgra[offset + 2]) = (bgra[offset + 2], bgra[offset]);
+
+        int offset = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            ref byte first = ref MemoryMarshal.GetArrayDataReference(bgra);
+            for (; offset <= pixelBytes - Vector128<byte>.Count; offset += Vector128<byte>.Count)
+            {
+                Vector128<byte> pixels = Vector128.LoadUnsafe(ref first, (nuint)offset);
+                Vector128.Shuffle(pixels, BgraShuffle).StoreUnsafe(ref first, (nuint)offset);
+            }
+        }
+        for (; offset < pixelBytes; offset += 4)
             (bgra[offset], bgra[offset + 2]) = (bgra[offset + 2], bgra[offset]);
 
         return bgra;
