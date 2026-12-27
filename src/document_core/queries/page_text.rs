@@ -2,7 +2,7 @@
 //!
 //! 한 쪽의 렌더 트리가 실제로 배치한 문단·표 셀 문단을 구조 순서로 돌려준다. 여러 쪽에
 //! 걸친 문단은 각 쪽이 소유한 반열린 구간 `[start, end)`만 담으므로 연속한 쪽을 이어
-//! 붙이면 원문이 정확히 한 번 나온다. Native snapshot과 WASM 조회가 같은 결과를 소비한다.
+//! 붙이면 원문이 정확히 한 번 나온다. Native 접근성 스냅샷은 이 범위를 사용한다.
 //!
 //! 렌더 트리의 `char_start`는 인라인 개체를 한 칸으로 세는 **편집(논리) 오프셋**이다. 공개
 //! 범위는 `Paragraph::text`의 유니코드 스칼라 오프셋이며, 두 좌표는 `inline_offsets`로
@@ -237,36 +237,6 @@ impl DocumentCore {
             result.note(PageTextLimitation::TraversalLimit);
         }
         Ok(result)
-    }
-
-    /// 편집 오프셋과 스칼라 위치가 일치하도록 인라인 개체를 U+FFFC로 나타낸 문단 글.
-    pub fn caret_paragraph_text(
-        &self,
-        section: usize,
-        paragraph: usize,
-        path: &[(usize, usize, usize)],
-    ) -> Result<String, HwpError> {
-        let paragraph = if path.is_empty() {
-            self.document()
-                .sections
-                .get(section)
-                .and_then(|section| section.paragraphs.get(paragraph))
-                .ok_or_else(|| {
-                    HwpError::RenderError(format!("문단 {section}:{paragraph} 범위 초과"))
-                })?
-        } else {
-            self.resolve_paragraph_by_path(section, paragraph, path)?
-        };
-        let mut inline = inline_offsets(paragraph).into_iter().peekable();
-        let mut text = String::with_capacity(paragraph.text.len());
-        for (index, character) in paragraph.text.chars().enumerate() {
-            while inline.next_if(|at| *at as usize <= index).is_some() {
-                text.push('\u{FFFC}');
-            }
-            text.push(character);
-        }
-        text.extend(inline.map(|_| '\u{FFFC}'));
-        Ok(text)
     }
 
     fn page_paragraphs(&self, page: u32) -> Result<PageParagraphs, HwpError> {

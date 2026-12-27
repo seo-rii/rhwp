@@ -992,6 +992,10 @@ const catalog = {
   "dialog.charShape.tab.borderFill": "Borders/Background",
   "dialog.charShape.tab.extended": "Extended",
   "dialog.charShape.titleBar.text": "Character Formatting",
+  "dialog.chartData.type": "Chart type",
+  "dialog.chartData.column": "Clustered column",
+  "dialog.chartData.bar": "Clustered bar",
+  "dialog.chartData.line": "Line",
   "dialog.chartData.corner.text": "Category",
   "dialog.chartData.labelCell.tooltip": "Each series has different X values, so they cannot be edited as one column.",
   "dialog.chartData.labelCell.tooltip.x3df2db": "Categories are multi-level or per-series, so they cannot be edited as a single column.",
@@ -2805,6 +2809,9 @@ const catalog = {
   "ui.image.unreadable": "The browser could not read this image file.",
   "ui.image.noParagraph": "Could not find a paragraph for the image.",
   "ui.image.noSize": "Could not determine the image dimensions.",
+  "law.checking": "Checking your session…",
+  "law.unavailable": "Unable to verify your session.",
+  "law.retry": "Retry",
 } as const;
 
 export default catalog;

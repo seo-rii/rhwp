@@ -693,7 +693,11 @@ impl DocumentCore {
         // 리플로우
         let section = &mut self.document.sections[section_idx];
         section.raw_stream = None;
-        self.recompose_section(section_idx);
+        if caption_created || caption_removed {
+            self.recompose_section(section_idx);
+        } else {
+            self.recompose_edited_hosts(section_idx, [parent_para_idx]);
+        }
         self.paginate_if_needed();
         // [Task #1151 v5] page tree cache invalidate — 다른 picture/shape setter (셀 shape
         // by_path / 셀 picture by_path / header-footer picture / shape 등) 모두 호출하나
@@ -1953,11 +1957,25 @@ impl DocumentCore {
                 };
 
                 if !cell_path_is_textbox {
+                    let cell_para_idx = cell_path.last().unwrap().2;
+                    self.reflow_cell_paragraph_by_path(
+                        section_idx,
+                        para_idx,
+                        cell_path,
+                        cell_para_idx,
+                    );
+                    self.recalculate_cell_paragraph_vpos_by_path(
+                        section_idx,
+                        para_idx,
+                        cell_path,
+                        cell_para_idx,
+                        None,
+                    );
                     // 셀 문단이 바뀌었으므로 최외곽 표 host 문단의 측정 revision도 무효화한다.
                     self.mark_cell_control_dirty(section_idx, para_idx, cell_path[0].0);
                 }
                 self.mark_section_dirty(section_idx);
-                self.recompose_section(section_idx);
+                self.recompose_edited_hosts(section_idx, [para_idx]);
                 self.paginate_if_needed();
                 self.invalidate_page_tree_cache();
 
