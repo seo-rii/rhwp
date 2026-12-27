@@ -360,7 +360,9 @@ fn stored_empty_full_band_tac_table_top(
 /// 정한 줄은 한컴이 `text_height`를 표 띠로 저장하므로(같은 쪽의 결재 표 lh=th=7432)
 /// 이 조건에 들지 않는다. 문단 글자 크기가 표보다 큰 빈 문단(36439173: 13pt 빈 줄의
 /// 482HU 구분선 표, lh=th=1300·bl=1105)은 표 위끝이 `bl - 띠`만큼 내려가고 줄은 저장
-/// `line_height` 를 끝까지 점유한다. 반환값은 (줄 맨 위→표 띠 위끝, 줄 높이) px.
+/// `line_height` 를 끝까지 점유한다. 문단에 저장 줄이 여럿이면 표가 자기 줄을 홀로
+/// 소유할 때 그 줄로 판정한다(36300012: 둘째 줄의 480HU 띠 표, lh=th=1300·bl=1105).
+/// 반환값은 (줄 맨 위→표 띠 위끝, 줄 높이) px.
 /// `measured_height_px` 를 주면 실측 표 높이가 선언 높이와 같을 때만 저장 줄을 믿는다.
 fn text_dominant_empty_tac_line(
     para: &Paragraph,
@@ -374,20 +376,27 @@ fn text_dominant_empty_tac_line(
         || table.caption.is_some()
         || para.stored_text_partition_is_dirty()
         || para.cell_format_vpos_dirty
-        || para.line_segs.len() != 1
         || table.common.height >= 0x8000_0000
     {
         return None;
     }
-    let tac_tables = para
-        .controls
-        .iter()
-        .filter(|control| matches!(control, Control::Table(t) if t.common.treat_as_char))
-        .count();
-    if tac_tables != 1 || !matches!(para.controls.get(control_index), Some(Control::Table(_))) {
+    if !matches!(para.controls.get(control_index), Some(Control::Table(_))) {
         return None;
     }
-    let seg = para.line_segs.first()?;
+    let owner = control_line_seg_index(para, control_index)?;
+    let shares_line = para.controls.iter().enumerate().any(|(index, control)| {
+        // 줄이 하나뿐인 문단은 종전대로 다른 TAC 표만 줄을 나눈다고 본다.
+        let inline = if para.line_segs.len() == 1 {
+            matches!(control, Control::Table(t) if t.common.treat_as_char)
+        } else {
+            control.is_treat_as_char_object()
+        };
+        index != control_index && inline && control_line_seg_index(para, index) == Some(owner)
+    });
+    if shares_line {
+        return None;
+    }
+    let seg = para.line_segs.get(owner)?;
     if seg.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0 {
         return None;
     }
@@ -947,6 +956,8 @@ struct VisibleFloatExclusion {
     /// 자기 표가 만든 zone 에 밀리면 안 된다 — 한컴은 제목을 문단 앵커(표 위)에 두고
     /// 양수 offset 표를 그 아래에 둔다. consume 시 self-owned zone 을 skip 하는 데 쓴다.
     owner_para: usize,
+    /// 이 zone 을 만든 표의 컨트롤 번호. 그림·글상자가 만든 zone 은 None.
+    owner_table: Option<usize>,
     /// true: 후속 본문 줄도 이 밴드를 피한다(자리차지 T&B 표).
     /// false: 본문은 옆을 흐르고, 후속 자리차지(T&B) 표만 밴드 아래로 밀린다
     /// (어울림 Square 그림, #5929).
@@ -1005,6 +1016,7 @@ fn square_picture_side_wrap_exclusion(
         top: bbox.y,
         bottom: bbox.y + bbox.height,
         owner_para: para_index,
+        owner_table: None,
         blocks_text: false,
         owner_stored_origin: None,
     })
@@ -5016,7 +5028,7 @@ impl LayoutEngine {
         )
     }
 
-    fn indexed_stored_row_boxes_exceed_object_frame(
+    pub(crate) fn indexed_stored_row_boxes_exceed_object_frame(
         &self,
         table: &crate::model::table::Table,
     ) -> bool {
@@ -8456,6 +8468,7 @@ impl LayoutEngine {
             page_index: 0,
             page_number: 0,
             page_number_restarted: false,
+            page_number_parity: None,
             section_index,
             layout: layout_info.clone(),
             // 렌더는 쪽의 단 내용으로 빈 float host 문단의 줄 예약을 판정한다
@@ -11621,6 +11634,56 @@ impl LayoutEngine {
                 }
             }
 
+            // 문단 기준 글뒤로·글앞으로 개체는 자기 문단의 첫 줄을 따라간다. 그 줄이 저장
+            // 좌표에서 앞 문단의 배제 띠 아래에서 시작하면 개체도 띠 아래에서 그린다. 개체
+            // 항목은 문단 항목보다 먼저 오므로 문단의 밴드 회피만으로는 앞 흐름에 남는다
+            // (36300012 1쪽 문단 1: 저장 17312 = 앞 표 바깥 상자 아래끝).
+            if let PageItem::Shape {
+                para_index: shape_para,
+                control_index,
+            } = item
+            {
+                let anchor = paragraphs.get(*shape_para);
+                let follows_host_line = !para_start_y.contains_key(shape_para)
+                    && !self.profile.get().session_edited()
+                    && anchor
+                        .and_then(|para| para.controls.get(*control_index))
+                        .and_then(Self::control_common_attr)
+                        .is_some_and(|common| {
+                            !common.treat_as_char
+                                && matches!(
+                                    common.text_wrap,
+                                    TextWrap::BehindText | TextWrap::InFrontOfText
+                                )
+                                && common.vert_rel_to == VertRelTo::Para
+                        });
+                let line = anchor
+                    .filter(|para| {
+                        follows_host_line
+                            && !para.stored_text_partition_is_dirty()
+                            && !para.cell_format_vpos_dirty
+                    })
+                    .and_then(|para| para.line_segs.first())
+                    .filter(|seg| {
+                        seg.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                    });
+                if let Some(line) = line {
+                    let stored_top = col_area.y + hwpunit_to_px(line.vertical_pos, self.dpi);
+                    let line_height = hwpunit_to_px(line.line_height, self.dpi);
+                    y_offset = visible_float_exclusions
+                        .iter()
+                        .filter(|zone| {
+                            zone.blocks_text
+                                && zone.owner_para < *shape_para
+                                && y_offset < zone.bottom
+                                && y_offset + line_height > zone.top + 0.5
+                                && stored_top + 0.5 >= zone.bottom
+                                && stored_top + line_height <= col_area.y + col_area.height + 0.5
+                        })
+                        .fold(y_offset, |y, zone| y.max(zone.bottom));
+                }
+            }
+
             // [#6784] 밴드를 벗어난 첫 항목 자체를 표 아래에서 그린다.
             // paint 뒤 new_y만 올리면 저장 vpos가 없는 첫 항목은 이미 겹쳐 있다.
             if let Some((bottom, lane_left_hu, lane_right_hu)) = square_beside_band {
@@ -12505,13 +12568,31 @@ impl LayoutEngine {
                         spacing_after,
                     )
                 });
+                // [#10692] 저장 그림의 끝은 앞 값을 덮는다. 한 문단의 그림이 둘 이상이면 맵 순회 순서에
+                // 따라 뒤 글의 자리가 실행마다 달라지므로, 가장 아래 끝을 먼저 한 번만 적용한다.
+                if let Some(end) = col_content
+                    .paragraph_float_placements
+                    .iter()
+                    .filter(|(&(owner, _), placement)| {
+                        owner == item_para
+                            && matches!(
+                                placement.flow,
+                                super::float_placement::ParagraphFloatFlow::StoredPicture { .. }
+                                    | super::float_placement::ParagraphFloatFlow::StoredPictureGroup { .. }
+                            )
+                    })
+                    .map(|(_, placement)| {
+                        placement.paragraph_end(new_y - col_area.y, spacing_after)
+                    })
+                    .reduce(f64::max)
+                {
+                    new_y = col_area.y + end;
+                }
                 for (&(owner, _), placement) in &col_content.paragraph_float_placements {
                     if owner == item_para
                         && matches!(
                             placement.flow,
-                            super::float_placement::ParagraphFloatFlow::StoredPicture { .. }
-                                | super::float_placement::ParagraphFloatFlow::StoredPictureGroup { .. }
-                                | super::float_placement::ParagraphFloatFlow::InlineHostPicture { .. }
+                            super::float_placement::ParagraphFloatFlow::InlineHostPicture { .. }
                                 | super::float_placement::ParagraphFloatFlow::ComputedEmptyHost { .. }
                         )
                     {
@@ -13173,6 +13254,35 @@ impl LayoutEngine {
             bin_data_content,
             0,
         );
+
+        // 글 앞·뒤 표가 이미 연 쪽의 빈 줄은 조판에서 정한 단 상대 원점에만
+        // 편집용 부호를 둔다. 표 높이와 본문 흐름에는 다시 더하지 않는다.
+        for wrap in &col_content.wrap_around_paras {
+            let pi = wrap.para_index;
+            if wrap.has_text || wrap.start_line != 0 {
+                continue;
+            }
+            let Some(&top) = col_content.page_band_flow_starts.get(&pi) else {
+                continue;
+            };
+            if let (Some(para), Some(comp)) = (paragraphs.get(pi), composed.get(pi)) {
+                if !para.controls.is_empty() || !para.text.trim().is_empty() {
+                    continue;
+                }
+                self.layout_hidden_paragraph_marker(
+                    tree,
+                    &mut col_node,
+                    para,
+                    &para.text,
+                    comp,
+                    styles,
+                    col_area,
+                    col_area.y + top,
+                    page_content.section_index,
+                    pi,
+                );
+            }
+        }
 
         (col_node, y_offset, body_content_bottom)
     }
@@ -14129,12 +14239,13 @@ impl LayoutEngine {
                                         .map_or(0.0, |frame| frame.before)
                                 };
                                 let shape_bottom = para_start + sb_applied + effective_h;
-                                if shape_bottom > y_offset {
+                                {
                                     // [#6665, #7406] 저장 줄 뒤의 다음 vpos가
                                     // lh + ls 전진을 증명할 때만 도형 높이 바닥값에도
                                     // 꼬리 ls를 복원한다. HWPX OLE 차트의 캡션 다음
-                                    // 본문도 이 경로를 사용한다. 바닥값 판정에는 ls를
-                                    // 넣지 않아 순수 개체 줄의 기존 소유권은 유지한다.
+                                    // 본문도 이 경로를 사용한다. 입증하지 못한 줄의
+                                    // 바닥값 판정에는 ls를 넣지 않아 순수 개체 줄의
+                                    // 기존 소유권은 유지한다.
                                     // 프레임 높이와 줄 높이의 대소 관계는 꼬리 간격의
                                     // 유효성을 결정하지 않는다. 순수 개체 줄도 다음
                                     // 저장 문단 시작이 lh + ls를 입증하면 그 간격을
@@ -14197,7 +14308,13 @@ impl LayoutEngine {
                                         }
                                         _ => 0.0,
                                     };
-                                    y_offset = shape_bottom + trailing_ls + sa;
+                                    // 접힌 도형 전용 줄의 루프 진행은 꼬리 ls 뿐이다.
+                                    // ls 가 lh 보다 크면 그 진행이 `shape_bottom` 을 넘어
+                                    // 바닥값이 lh 를 잃는다. 입증된 꼬리 ls 를 포함한
+                                    // 끝과 비교한다(#10865: lh 1000 · ls 1500 직선 줄).
+                                    if shape_bottom + trailing_ls > y_offset {
+                                        y_offset = shape_bottom + trailing_ls + sa;
+                                    }
                                 }
                             }
                         }
@@ -14696,6 +14813,7 @@ impl LayoutEngine {
                                 top,
                                 bottom: top + placement.occupied_bottom - placement.table_top,
                                 owner_para: *para_index,
+                                owner_table: None,
                                 blocks_text: true,
                                 owner_stored_origin: None,
                             });
@@ -14911,7 +15029,11 @@ impl LayoutEngine {
                     t,
                     paragraphs.get(para_index + 1),
                 ) || anchor_box_flow::pushed_host_line_proves_outer_box(
-                    self.profile.get().hwp5_stored_pagination_layout(),
+                    // HWPX 저장 줄도 같은 등식으로 바깥 상자를 증명한다. 다른 문단의 편집은
+                    // 이 문단의 저장 줄을 바꾸지 않으므로 표가 움직이지 않는다.
+                    self.profile.get().hwp5_stored_pagination_layout()
+                        || (self.profile.get().hwpx_stored_layout()
+                            && !para.stored_text_partition_is_dirty()),
                     para_index
                         .checked_sub(1)
                         .and_then(|index| paragraphs.get(index))
@@ -15427,6 +15549,12 @@ impl LayoutEngine {
                     )
                     .map(|_| hwpunit_to_px(t.outer_margin_top as i32, self.dpi))
                     .unwrap_or_else(|| {
+                        // HWPX 의 위 여백을 출력 보정이 이미 맡았으면 원점에 다시 더하지 않는다.
+                        if physical_outer_box_paint_inset
+                            && self.profile.get().hwpx_stored_layout()
+                        {
+                            return 0.0;
+                        }
                         // 저장 줄이 표·그림 바깥 상자 스택 끝에 있으면 표는 제 위 여백 아래다.
                         if (self.profile.get().hwp5_stored_pagination_layout()
                             || self.profile.get().hwpx_stored_layout())
@@ -15782,6 +15910,12 @@ impl LayoutEngine {
                             .is_some()
                         {
                             square_float_outer_margin_top_hu(t).unwrap_or(0)
+                        } else if para_has_non_whitespace_text(para)
+                            && signed_hwpunit(t.common.vertical_offset) > 0
+                        {
+                            // 문단 기준 양수 오프셋은 바깥 상자의 위끝까지다. 나뉜 표의 첫 조각
+                            // (`para_square_first_fragment_outer_top_px`)과 같은 기준이다.
+                            i32::from(t.outer_margin_top).max(0)
                         } else {
                             0
                         },
@@ -15952,6 +16086,9 @@ impl LayoutEngine {
                         // 자연 상단으로 보아 선행 exclusion 밴드 안에서 시작하면 그 하단으로 내린다.
                         let natural_top = table_y_start
                             .max(para_y_for_table + visible_outer_top_px + v_off.max(0.0));
+                        let table_height = mt
+                            .map(|measured| measured.total_height)
+                            .unwrap_or_else(|| hwpunit_to_px(t.common.height as i32, self.dpi));
                         let mut floor = table_y_start;
                         for zone in visible_float_exclusions.iter() {
                             // Fixed textboxes use a full-height intersection probe below.
@@ -15969,7 +16106,23 @@ impl LayoutEngine {
                             {
                                 continue;
                             }
-                            if natural_top + 0.5 >= zone.top && natural_top < zone.bottom {
+                            // [#10691] 띠 위에서 시작해 띠를 가로지르는 다른 문단의 표도 내린다.
+                            // 내려간 표는 자기 offset 을 버리고 띠에 붙는다.
+                            let crosses_zone = zone.owner_para != para_index
+                                && zone
+                                    .owner_table
+                                    .and_then(|control| {
+                                        paragraphs.get(zone.owner_para)?.controls.get(control)
+                                    })
+                                    .is_some_and(|owner| {
+                                        matches!(owner, Control::Table(owner)
+                                            if crate::renderer::float_placement::float_table_crosses_band(
+                                                t, owner, natural_top, table_height, zone.top,
+                                            ))
+                                    });
+                            if crosses_zone {
+                                floor = floor.max(zone.bottom);
+                            } else if natural_top + 0.5 >= zone.top && natural_top < zone.bottom {
                                 // 빈-host(text 없는) float 은 자기 offset 이 선행 exclusion 에
                                 // 흡수되어 표끼리 붙는다. zone 하단 아래로 그 offset 만큼 띄워
                                 // 복원한다(한컴: 표-표 간격 = 후행 표 offset). visible host 는
@@ -15993,9 +16146,6 @@ impl LayoutEngine {
                                 floor = floor.max(zone.bottom + restore);
                             }
                         }
-                        let table_height = mt
-                            .map(|measured| measured.total_height)
-                            .unwrap_or_else(|| hwpunit_to_px(t.common.height as i32, self.dpi));
                         let gap = if is_current_visible_para_float {
                             0.0
                         } else {
@@ -16381,6 +16531,16 @@ impl LayoutEngine {
                 };
                 // [#9274] host 줄이 닿지 않는 쪽·종이 기준 자리차지 표는 밴드다 — 흐름은 표가
                 // 놓인 host 줄만큼만 전진한다(조판 `page_band_below_host` 와 같은 전진량).
+                // 조판은 host 줄 전진을 문단의 첫·마지막 배치 표일 때만 쓴다(`order.rs`
+                // first/last_placed_table). 쪽 기준 표는 흐름에 참여하는 다른 표가 있으면
+                // 첫 배치 표가 아니고, 둘 이상이면 첫·마지막을 겸하지 못한다. 이때 밴드는
+                // 흐름을 내리지 않고, host 줄은 그 줄을 소유한 표(TAC 줄 등)가 소비한다.
+                let sole_placed_table = para
+                    .controls
+                    .iter()
+                    .filter(|c| matches!(c, Control::Table(_)))
+                    .count()
+                    == 1;
                 let page_band_below_host = if is_tac {
                     None
                 } else {
@@ -16419,7 +16579,7 @@ impl LayoutEngine {
                             .2 = true;
                     }
                     table_y_before
-                        + if host_line_item_follows {
+                        + if host_line_item_follows || !sole_placed_table {
                             0.0
                         } else {
                             line_advance
@@ -16580,6 +16740,15 @@ impl LayoutEngine {
                 } else if empty_square_host_geometry.is_some() {
                     // typeset 과 같이 아래 바깥여백까지 흐름을 전진한다.
                     table_flow_end + hwpunit_to_px(t.outer_margin_bottom as i32, self.dpi)
+                } else if !is_tac
+                    && tbl_is_square
+                    && matches!(t.common.vert_rel_to, VertRelTo::Para)
+                    && para_has_non_whitespace_text(para)
+                    && signed_hwpunit(t.common.vertical_offset) > 0
+                {
+                    // 글 있는 문단의 어울림 표도 바깥 상자 아래끝에서 뒤 문단을 잇는다. 저장 줄이
+                    // 이를 적는다: 156619225 8쪽 뒤 문단 16398 = 표 아래끝 16258 + 바깥 아래 140.
+                    table_flow_end + hwpunit_to_px(i32::from(t.outer_margin_bottom), self.dpi)
                 } else {
                     empty_rowbreak_flow_end.unwrap_or(table_flow_end)
                 };
@@ -16616,6 +16785,7 @@ impl LayoutEngine {
                                 col_area.y + p.occupied_bottom
                             }),
                             owner_para: para_index,
+                            owner_table: Some(control_index),
                             blocks_text: true,
                             owner_stored_origin: placement
                                 .and_then(|p| p.stored_host_origin)
@@ -16825,20 +16995,30 @@ impl LayoutEngine {
                                 if !self.profile.get().hwp5_stored_pagination_layout() {
                                     None
                                 } else {
-                                    paragraphs
-                                        .get(para_index + 1)
-                                        .and_then(|np| np.line_segs.first().map(|ns| (np, ns)))
+                                    // 앵커 줄 뒤에 같은 문단의 줄이 남아 있으면 그 줄이 사다리의
+                                    // 다음 칸이다. 다음 문단까지의 델타는 남은 줄을 이미 품어
+                                    // 뒤에서 그 줄을 배치할 때 한 번 더 전진한다(#10861).
+                                    para.line_segs
+                                        .get(seg_idx + 1)
+                                        .map(|ns| (0.0, ns))
+                                        .or_else(|| {
+                                            paragraphs.get(para_index + 1).and_then(|np| {
+                                                np.line_segs.first().map(|ns| {
+                                                    let next_sb = styles
+                                                        .para_styles
+                                                        .get(np.para_shape_id as usize)
+                                                        .map(|ps| ps.spacing_before.max(0.0))
+                                                        .unwrap_or(0.0);
+                                                    (next_sb, ns)
+                                                })
+                                            })
+                                        })
                                         .filter(|(_, ns)| {
                                             ns.vertical_pos > seg.vertical_pos
                                                 && ns.vertical_pos - seg.vertical_pos
                                                     < seg.line_height.saturating_mul(4).max(160_000)
                                         })
-                                        .map(|(np, ns)| {
-                                            let next_sb = styles
-                                                .para_styles
-                                                .get(np.para_shape_id as usize)
-                                                .map(|ps| ps.spacing_before.max(0.0))
-                                                .unwrap_or(0.0);
+                                        .map(|(next_sb, ns)| {
                                             let om_top_px =
                                                 hwpunit_to_px(t.outer_margin_top as i32, self.dpi);
                                             tac_table_y_before - om_top_px.max(0.0)
@@ -16887,8 +17067,15 @@ impl LayoutEngine {
                                 <= 0.5
                         }) {
                             // 글자 높이가 정한 줄은 표 아래끝이 아니라 저장 줄 끝까지 점유한다.
-                            // 줄간격은 뒤의 TAC 줄 처리가 한 번 더한다.
-                            y_offset = tac_table_y_before + line_height;
+                            // 줄간격은 뒤의 TAC 줄 처리가 한 번 더한다. 저장 줄 높이는 위·아래
+                            // 바깥 여백을 이미 담으므로 선가산한 위 여백과 뒤에서 더할 아래
+                            // 여백(#521)을 뺀다.
+                            y_offset = tac_table_y_before + line_height
+                                - hwpunit_to_px(
+                                    i32::from(t.outer_margin_top)
+                                        + i32::from(t.outer_margin_bottom),
+                                    self.dpi,
+                                );
                         } else {
                             let clamped = line_end.min(table_y_end);
                             let max_correction =
@@ -16988,6 +17175,36 @@ impl LayoutEngine {
                 page_content,
                 ctx.paragraph_float_placements,
             );
+            // host 글은 문단이 열린 쪽에 한 번 그린다. 먼저 선언된 어울림 표의 시작이 이 쪽에
+            // 없으면 문단은 앞 쪽에서 열렸고 글도 거기에 그려졌다.
+            let host_opened_on_earlier_page = para.controls[..control_index]
+                .iter()
+                .enumerate()
+                .any(|(index, control)| {
+                    matches!(control, Control::Table(earlier)
+                        if !earlier.common.treat_as_char
+                            && matches!(earlier.common.text_wrap, TextWrap::Square)
+                            && matches!(earlier.common.vert_rel_to, VertRelTo::Para))
+                        && !page_content
+                            .column_contents
+                            .iter()
+                            .flat_map(|column| &column.items)
+                            .any(|item| match item {
+                                PageItem::Table {
+                                    para_index: owner,
+                                    control_index: ci,
+                                } => *owner == para_index && *ci == index,
+                                PageItem::PartialTable {
+                                    para_index: owner,
+                                    control_index: ci,
+                                    is_continuation,
+                                    ..
+                                } => *owner == para_index && *ci == index && !is_continuation,
+                                _ => false,
+                            })
+                });
+            let split_host_text_owned_by_fragments =
+                split_host_text_owned_by_fragments || host_opened_on_earlier_page;
             let table_is_square =
                 matches!(t.common.text_wrap, crate::model::shape::TextWrap::Square);
             if !is_tac && table_is_square {
@@ -17541,7 +17758,11 @@ impl LayoutEngine {
             let is_current_whitespace_para_float = para.controls.get(control_index).is_some_and(
                 |c| matches!(c, Control::Table(t) if is_para_topbottom_float(&t.common)),
             ) && para_has_visible_text(para)
-                && !para_has_non_whitespace_text(para);
+                && !para_has_non_whitespace_text(para)
+                // 공동 앵커 host 는 바깥 위 여백을 문단 원점에 이미 더했고 배제 띠가 아래 여백을
+                // 가진다. 공백 host 규칙까지 타면 두 여백이 한 번씩 더 든다(36300012 1쪽:
+                // 한/글 표 위 괘선 147.3px = 본문 94.5 + (3843 + 138)HU, 종전 +138HU).
+                && !is_current_visible_para_float;
             self.para_float_host_is_whitespace
                 .set(is_current_whitespace_para_float);
             // [#8735] 같은 공백 host 의 표들은 문단 상단을 공통 원점으로 쓰고, 가로로 겹치는
@@ -17910,8 +18131,16 @@ impl LayoutEngine {
                                     (y_offset, y_offset),
                                 )
                                 .is_some();
+                        // 앞 줄의 TAC 표가 넘긴 y 는 이 표 줄의 위끝이다. 글자 높이가 정한
+                        // 줄은 위 바깥 여백까지 그 줄 안에 두므로 첫 줄 표와 같은 원점으로 맞춘다.
+                        let owns_text_dominant_line = !self.profile.get().session_edited()
+                            && (self.profile.get().hwp5_stored_pagination_layout()
+                                || self.profile.get().hwpx_stored_layout())
+                            && text_dominant_empty_tac_line(para, control_index, t, None, self.dpi)
+                                .is_some();
                         if Self::tac_stored_band_is_captioned_outer_box(para, t)
                             || owns_first_line_band
+                            || owns_text_dominant_line
                             || crate::renderer::para_has_no_stored_line_segs(para)
                         {
                             y_offset += hwpunit_to_px(t.outer_margin_top as i32, self.dpi);
@@ -18822,32 +19051,36 @@ impl LayoutEngine {
                 // 이미 확정할 때의 계약이다 — 앞 줄의 도형 때문에 이 표 줄의 줄간격을
                 // 버리면 뒤 본문이 그만큼 당겨진다(30269 p12: 도형 두 개는 줄 0, 소제목
                 // 표는 줄 1 → ls 1352HU 누락, 조판은 이미 같은 간격을 수용).
-                // 음수 줄간격 표 줄은 아래 '문단 advance 리셋' 분기가 별도 계약을 가지므로
-                // 이 사영의 대상이 아니다(aaaaaa p21: 글앞 도형 + ls -1100 표 줄 반례).
+                // 음수 간격은 별도로 저장 원점의 연속성을 확인한다.
+                // 글앞 도형 뒤 표는 제외한다(aaaaaa p21, ls -1100).
                 // 앞 개체는 글자처럼 취급되어 자기 저장 줄 안에서만 흐름을 소비해야 한다.
                 // 비-TAC 개체는 스스로 흐름을 밀 수 있어 test_521 계약을 그대로 따른다
                 // (젠더폭력 보고서 p111: 자리차지 그림 + 2줄 뒤 TAC 표 반례).
-                let visible_before_tac_on_earlier_lines =
-                    control_line_seg_index(para, control_index).is_some_and(|owner| {
+                let all_visible_on_earlier_lines = control_line_seg_index(para, control_index)
+                    .is_some_and(|owner| {
+                        para.controls[..control_index.min(para.controls.len())]
+                            .iter()
+                            .enumerate()
+                            .all(|(index, control)| {
+                                let treat_as_char = match control {
+                                    Control::Table(table) => table.common.treat_as_char,
+                                    Control::Picture(picture) => picture.common.treat_as_char,
+                                    Control::Shape(shape) => shape.common().treat_as_char,
+                                    _ => return true,
+                                };
+                                treat_as_char
+                                    && control_line_seg_index(para, index)
+                                        .is_some_and(|line| line < owner)
+                            })
+                    });
+
+                let visible_before_tac_on_earlier_lines = all_visible_on_earlier_lines
+                    && control_line_seg_index(para, control_index).is_some_and(|owner| {
                         owner > 0
                             && para
                                 .line_segs
                                 .get(owner)
                                 .is_some_and(|seg| seg.line_spacing > 0)
-                            && para.controls[..control_index.min(para.controls.len())]
-                                .iter()
-                                .enumerate()
-                                .all(|(index, control)| {
-                                    let treat_as_char = match control {
-                                        Control::Table(table) => table.common.treat_as_char,
-                                        Control::Picture(picture) => picture.common.treat_as_char,
-                                        Control::Shape(shape) => shape.common().treat_as_char,
-                                        _ => return true,
-                                    };
-                                    treat_as_char
-                                        && control_line_seg_index(para, index)
-                                            .is_some_and(|line| line < owner)
-                                })
                     });
                 // [#10233] 저장 사다리가 머리 자리차지 표 상자를 host 첫 줄 위에서 닫았고
                 // (`stored_inline_host_line_top_below_float`) 이 표 줄이 그 뒤 줄이면, 앞 표는
@@ -18861,6 +19094,32 @@ impl LayoutEngine {
                         paragraphs.get(para_index + 1),
                     )
                     .is_some();
+                // #10762. 음수 간격도 표가 독립 저장 줄을 소유하고 뒤 문단까지
+                // 저장 원점이 정확히 이어지면 같은 줄 상자에서 한 번만 전진한다.
+                // 앞 자리차지 표의 하단이 첫 저장 줄 원점인 경우도 앞 표는
+                // 이 줄의 소유자가 아니다. 실제 줄 상자의 닫힘을 따로 확인한다.
+                let float_before_signed_line = self.profile.get().hwpx_stored_layout()
+                    && para.line_segs.len() == 1
+                    && para.line_segs[0].line_spacing < 0
+                    && crate::renderer::float_placement::stored_inline_host_line_top_below_float(
+                        para,
+                        paragraphs.get(para_index + 1),
+                    )
+                    .is_some_and(|height| height > 0);
+                let signed_line = if self.profile.get().hwpx_stored_layout()
+                    && all_segs_stored
+                    && (all_visible_on_earlier_lines || float_before_signed_line)
+                    && !para.cell_format_vpos_dirty
+                    && !para.controls[..control_index]
+                        .iter()
+                        .any(|control| matches!(control, Control::Equation(_) | Control::Form(_)))
+                {
+                    paragraphs.get(para_index + 1).and_then(|next| {
+                        closed_negative_tac_line(para, control_index, next, styles, self.dpi)
+                    })
+                } else {
+                    None
+                };
                 let projected_seg = if (self.profile.get().hwp5_stored_pagination_layout()
                     || (self.profile.get().hwpx_stored_layout() && all_segs_stored))
                     && (only_invisible_before_tac
@@ -18881,7 +19140,9 @@ impl LayoutEngine {
                 } else {
                     None
                 };
-                let host_seg = projected_seg
+                let host_seg = signed_line
+                    .map(|(owner, _)| &para.line_segs[owner])
+                    .or(projected_seg)
                     .or_else(|| para.line_segs.get(control_index))
                     .or_else(|| {
                         if only_invisible_before_tac {
@@ -19026,8 +19287,11 @@ impl LayoutEngine {
                                 }
                                 _ => para_y_for_table,
                             };
-                            let line_top = if spacing_before > 0.0
-                                && (drawn_line_top - para_y_for_table - spacing_before).abs() <= 0.5
+                            let line_top = if signed_line
+                                .is_some_and(|(owner, _)| owner > 0 || float_before_signed_line)
+                                || (spacing_before > 0.0
+                                    && (drawn_line_top - para_y_for_table - spacing_before).abs()
+                                        <= 0.5)
                             {
                                 drawn_line_top
                             } else {
@@ -19037,6 +19301,9 @@ impl LayoutEngine {
                         } else {
                             tac_table_y_before + advance
                         };
+                        if let Some((_, tail)) = signed_line {
+                            y_offset += hwpunit_to_px(tail, self.dpi);
+                        }
                     }
                 } else if crate::renderer::para_has_no_stored_line_segs(para) {
                     // [#5788] 저장 lineseg 가 없는(기계생성) 문서는 앵커 줄의 trailing
@@ -19383,7 +19650,24 @@ impl LayoutEngine {
                 matches!(para.controls.get(control_index), Some(Control::Table(table))
                 if crate::renderer::float_placement::partial_table_opening_host_owns_lead(
                     para, table, control_index, host_pre_emitted,
-                ))
+                )
+                    // 위쪽 어울림 표가 이 쪽에 이미 놓였으면 그 표가 host 글을 그렸다.
+                    && !(matches!(table.common.text_wrap, TextWrap::Square)
+                        && para.controls.iter().enumerate().any(|(index, control)| {
+                            index != control_index
+                                && matches!(control, Control::Table(sibling)
+                                    if !sibling.common.treat_as_char
+                                        && matches!(sibling.common.text_wrap, TextWrap::Square)
+                                        && matches!(sibling.common.vert_rel_to, VertRelTo::Para)
+                                        && signed_hwpunit(sibling.common.vertical_offset)
+                                            < signed_hwpunit(table.common.vertical_offset))
+                                && page_content
+                                    .column_contents
+                                    .iter()
+                                    .flat_map(|column| &column.items)
+                                    .any(|item| matches!(item, PageItem::Table { para_index: owner, control_index: ci }
+                                        if *owner == para_index && *ci == index))
+                        })))
             });
         if !is_continuation && opening_host_owns_lead {
             if let Some(para) = paragraphs.get(para_index) {
@@ -19900,6 +20184,17 @@ impl LayoutEngine {
                             table,
                             px_to_hwpunit(para_style.spacing_after, self.dpi),
                         ));
+                    let host_after_stays_on_head_page = host_after_stays_on_head_page
+                        || (is_continuation
+                            && self.profile.get().hwpx_stored_layout()
+                            && !self.profile.get().session_edited()
+                            && crate::renderer::float_placement::split_hwpx_heading_owns_after(
+                                para,
+                                paragraphs.get(para_index + 1),
+                                paragraphs.get(para_index + 2),
+                                (para_style.spacing_before, para_style.spacing_after),
+                                self.dpi,
+                            ));
                     if let Some(gap) = source_terminal_gap {
                         y_offset += gap;
                     } else if para_style.spacing_after > 0.0
@@ -20858,6 +21153,53 @@ impl LayoutEngine {
     }
 }
 
+// #10762. 표의 저장 줄과 제어 전용 꼬리 줄이 후속 문단까지 이어지는
+// 경우만 허용한다. 같은 줄의 다른 개체, 재조판 줄과 새 쪽은 제외한다.
+fn closed_negative_tac_line(
+    para: &Paragraph,
+    control_index: usize,
+    next: &Paragraph,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) -> Option<(usize, i32)> {
+    let (owner, seg) = crate::renderer::composer::stored_owned_tac_line(para, control_index)?;
+    let first = next.line_segs.first()?;
+    if seg.line_spacing >= 0
+        || seg.line_height.checked_add(seg.line_spacing)? <= 0
+        || next.stored_text_partition_is_dirty()
+        || next.cell_format_vpos_dirty
+        || first.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+        || !para.line_segs[..=owner].windows(2).all(|pair| {
+            i64::from(pair[0].vertical_pos)
+                + i64::from(pair[0].line_height)
+                + i64::from(pair[0].line_spacing)
+                == i64::from(pair[1].vertical_pos)
+        })
+    {
+        return None;
+    }
+    let tail = if owner + 1 == para.line_segs.len() {
+        0
+    } else {
+        crate::renderer::tac_host_control_only_tail_hu(para, owner)?
+    };
+    let after = styles
+        .para_styles
+        .get(para.para_shape_id as usize)?
+        .spacing_after;
+    let before = styles
+        .para_styles
+        .get(next.para_shape_id as usize)?
+        .spacing_before;
+    let end = i64::from(seg.vertical_pos)
+        + i64::from(seg.line_height)
+        + i64::from(seg.line_spacing)
+        + i64::from(tail)
+        + i64::from(crate::renderer::px_to_hwpunit(after + before, dpi));
+    (end == i64::from(first.vertical_pos)).then_some((owner, tail))
+}
+
+/// 안에 있고, `#1195` 로 보정된 leading 축이 그대로 유효하다.
 /// TAC 표 앞의 선행 텍스트(주로 공백) 폭을 계산한다.
 ///
 /// `composed.lines[0]` 의 runs 중 target TAC 이전 문자 범위의 폭을 합산.
@@ -20878,7 +21220,6 @@ impl LayoutEngine {
 /// | 복학원서 pi=16 | 99 | 198 | 표가 `ls[0]` **안** → 종전 leading |
 ///
 /// 복학원서는 한컴이 표 폭만큼 필러(U+F081C)를 채워 줄바꿈시킨 형상이라 표가 첫 줄
-/// 안에 있고, `#1195` 로 보정된 leading 축이 그대로 유효하다.
 fn stored_ladder_gives_tac_table_its_own_line(para: &Paragraph, control_index: usize) -> bool {
     let Some(&ctrl_pos) = para.control_text_positions().get(control_index) else {
         return false;

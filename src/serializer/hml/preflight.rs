@@ -178,6 +178,13 @@ fn validate_section(
         "page binding is not mapped by the HML reader",
         blockers,
     );
+    // [#10837] HML 읽기·쓰기는 바탕쪽을 옮기지 않는다. 편집으로 생긴 바탕쪽을 말없이 빼지 않는다.
+    push_if(
+        !section.section_def.master_pages.is_empty(),
+        &format!("{path}/P[0]/TEXT/SECDEF/MASTERPAGE"),
+        "master pages are not mapped by the HML reader",
+        blockers,
+    );
 }
 
 fn resource_path(list: &str, item: &str, index: usize) -> String {
@@ -385,6 +392,18 @@ fn validate_equation(
     };
     let mut common_without_packed_attr = equation.common.clone();
     common_without_packed_attr.attr = 0;
+    // HML `EQUATION` 요소 자체가 수식 번호 범주를 뜻한다.
+    push_if(
+        common_without_packed_attr.numbering_type == crate::model::shape::ObjectNumberingType::None,
+        path,
+        "explicit NONE equation numbering category is not represented by HML EQUATION",
+        blockers,
+    );
+    if common_without_packed_attr.numbering_type
+        == crate::model::shape::ObjectNumberingType::Equation
+    {
+        common_without_packed_attr.numbering_type = Default::default();
+    }
     validate_common(
         &common_without_packed_attr,
         crate::parser::tags::CTRL_EQUATION,
