@@ -5,7 +5,7 @@
 //! 종전 파서는 공백 토큰을 `rm` 의 body 로 삼아 역따옴표 글자를 찍고, 뒤의 단위 글자를
 //! 기본 이탤릭으로 두었으며, `m/s` 의 `/s` 는 글꼴 밖에 남았다.
 //!
-//! 적용 범위는 같은 엔진의 합성 문서 실측(`mydocs/report/eq-rm-space-7873/eq-font-state-2020.pdf`·`eq-font-fraction-2020.pdf`,
+//! 적용 범위는 같은 엔진의 합성 문서 실측(`mydocs/report/archives/eq-rm-space-7873/eq-font-state-2020.pdf`·`eq-font-fraction-2020.pdf`,
 //! 아래 각 스크립트가 한 문단씩)으로 정했다: `rm`/`it` 는 그 지점부터 수식 끝까지의
 //! 상태 전환이며 `{}`·첨자·`LEFT…RIGHT`·`sqrt`·행렬·`cases` 경계를 넘어 지속된다.
 //! 분수(`over`/`atop`)는 분모를 분자 직전 상태로 먼저 읽고, 그 뒤 분자, 그 뒤 후속
@@ -273,7 +273,7 @@ fn plain_rm_body_is_unchanged() {
 }
 
 /// 문서 렌더 경로(저장 문서 수식 파서)에서 라벨별 수식의 이탤릭 글리프 수.
-/// 이탤릭 글리프는 수식 글꼴의 사용자 정의 영역 글자이거나 SVG `transform` 기울임(`-0.333`)이다.
+/// 이탤릭 글리프는 원본 글꼴의 PUA, 대체 수학 이탤릭 Unicode, SVG 글꼴 스타일·기울임이다.
 fn document_italic_counts() -> std::collections::BTreeMap<String, usize> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("samples/issue7873/eq-font-state-doc.hwpx");
@@ -301,7 +301,18 @@ fn document_italic_counts() -> std::collections::BTreeMap<String, usize> {
             let private_use = content
                 .chars()
                 .any(|ch| ('\u{E000}'..='\u{F8FF}').contains(&ch));
-            if private_use || attrs.contains("matrix(1 0 -0.333 1") {
+            // 화면 SVG에서 원본 수식 face가 없으면 같은 이탤릭 변수를
+            // Unicode 수학 문자로 표시한다(#10243). 정체 문자는 계속 제외한다.
+            let math_italic = content
+                .chars()
+                .filter(|ch| matches!(*ch, '\u{1d434}'..='\u{1d467}' | '\u{210e}'))
+                .count();
+            if math_italic > 0 {
+                *counts.get_mut(label).expect("label") += math_italic;
+            } else if private_use
+                || attrs.contains("matrix(1 0 -0.333 1")
+                || attrs.contains("font-style=\"italic\"")
+            {
                 *counts.get_mut(label).expect("label") += 1;
             }
         }
@@ -312,7 +323,7 @@ fn document_italic_counts() -> std::collections::BTreeMap<String, usize> {
 #[test]
 fn document_path_keeps_rm_state_across_groups_and_fractions() {
     // 정본 `pdf/issue7873/eq-font-state-doc-2024.pdf`(한/글 2024 Print) 판독 — 같은 스크립트의
-    // 한/글 2020 Print(`mydocs/report/eq-rm-space-7873/eq-font-state-2020.pdf`)도 같다.
+    // 한/글 2020 Print(`mydocs/report/archives/eq-rm-space-7873/eq-font-state-2020.pdf`)도 같다.
     let counts = document_italic_counts();
     for (label, script, italic) in [
         ("k", "{rm a} b", 0),

@@ -35,7 +35,7 @@ pub(super) fn print() {
     println!("      --font-style            @font-face local() 참조 삽입 (폰트 데이터 미포함)");
     println!("      --embed-fonts           폰트 서브셋 임베딩 (사용 글자만 base64)");
     println!("      --embed-fonts=full      폰트 전체 임베딩 (base64)");
-    println!("      --print-job-context <JSON> 자동 인쇄 바닥글용 파일명과 현지 시각");
+    println!("      --print-job-context <JSON> 인쇄 파일명과 현지 시각, 폭 0 그림 테두리 방식");
     println!("      --font-path <경로>      폰트 파일 탐색 경로 (여러 번 지정 가능)");
     println!("      --json                  산출물 매니페스트를 JSON으로 stdout에 출력");
     println!();
@@ -65,7 +65,7 @@ pub(super) fn print() {
     println!("      --print-bmp-full-color  Print JPEG에서 24·32비트 BI_RGB의 원본 색을 유지");
     println!("      --print-png-rgb555     Print의 불투명 PNG 압축에 RGB555 장치색을 적용");
     println!("      --print-png-full-color  Print JPEG에서 불투명 PNG의 원본 색을 유지");
-    println!("      --print-job-context <JSON> 자동 인쇄 바닥글용 파일명과 현지 시각");
+    println!("      --print-job-context <JSON> 인쇄 파일명과 현지 시각, 폭 0 그림 테두리 방식");
     println!("      --font-environment <JSON> 조판/출력의 명시적 글꼴 환경 적용");
     println!("      -o, --output <폴더>     출력 폴더 (기본: output/)");
     println!("      -p, --page <번호>       선택 쪽 (0부터 시작, 여러 번 지정 가능)");
@@ -240,6 +240,7 @@ pub(super) fn print() {
     println!("      -o, --output <파일>      출력 PDF 파일 (기본: output/<입력명>.pdf)");
     println!("      -p, --page <번호>       특정 페이지만 내보내기 (0부터 시작)");
     println!("      --backend <svg|direct>  PDF backend (기본값: svg)");
+    println!("      --preflight             direct PDF 정적 검사만 수행 (--json 지원)");
     println!(
         "      --profile <프로필>      layer 출력 프로필: screen|print|high-quality|fast-preview"
     );
@@ -260,7 +261,7 @@ pub(super) fn print() {
     );
     println!("                              예: --fallback-sans \"Apple SD Gothic Neo\"");
     println!();
-    println!("  extract-pages <입력> <출력.hwp> --from N --to M [--json]");
+    println!("  extract-pages <입력> <출력.hwp|.hwpx> --from N --to M [--json]");
     println!("      쪽 범위만 남겨 저장 (대형 문서 결함 이분법·부분 발췌)");
     println!();
     println!("      --from <N>              시작 쪽 (1부터, 기본: 1)");
@@ -540,9 +541,14 @@ pub(super) fn print() {
     println!("      --batch: 폴더를 재귀해 .hwp/.hwpx 를 정렬 순으로 스캔. 파일별 오류는 error 레코드(DATA)");
     println!("      --json: 단건은 한 줄 봉투(offCanvasCount·textOverlapCount·storedLineEscapeCount·pages[].offCanvas/textOverlap/storedLineEscape), --batch 는 NDJSON. 기본 종료 코드는 0(판정=데이터)");
     println!("      --strict: overflow·off-canvas·overlap·text-overlap·stored-line-escape 확정 신호만 exit 3 (empty_page 제외)");
-    println!("  bench <파일...> | --batch <폴더> [-n <반복수>] [--tsv <출력.tsv>]");
+    println!(
+        "  bench <파일...> | --batch <폴더> [-n <반복수>] [--stages] [--json] [--tsv <출력.tsv>]"
+    );
     println!("      단계별 처리 성능 계측 — parse/layout/render/serialize median(ms)");
-    println!("      워밍업 1회 후 N회(기본 3) 반복. 파일별 크기/쪽수 + total 표 + TSV");
+    println!("      -n, --iters: 워밍업 1회 후 N회(기본 3, 0은 1회) 반복. --batch는 .hwp/.hwpx를 재귀 수집해 경로순으로 측정");
+    println!("      --tsv: 기본 네 단계와 합계를 저장. 추가 단계는 합계와 TSV에서 제외");
+    println!("      --json: 추가 단계까지 포함한 단일 객체 출력. samples[].timings에서 값이 null인 단계는 unavailable에 사유 표시");
+    println!("      --stages: 레이어 트리·JSON·hit-test·본문 한 글자 삽입과 Native Skia 빌드의 래스터·Direct PDF를 별도 표로 출력");
     println!("      주의: 절대 수치는 머신·빌드 의존, 동일 환경 상대·재현 지표로 해석");
     println!();
     println!("  thumbnail <파일.hwp> [옵션]");
