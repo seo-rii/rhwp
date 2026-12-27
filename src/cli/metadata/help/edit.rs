@@ -34,6 +34,7 @@ pub(super) fn print() {
     println!("      표 격자 좌표로 셀 값을 바꾼다 (실물 표 양식 채우기)");
     println!();
     println!("      --table/--row/--col       export-tables 격자와 같은 좌표 (0부터)");
+    println!("      --table 3/1,2/0           칸 안의 표: 표 3 의 (1,2) 칸에 든 안쪽 표 0 (nested[].index)");
     println!("      --text <문자열>           셀에 넣을 값 (비우기는 \"\", 줄바꿈·탭 불가)");
     println!("      --keep-style              셀 안내문 스타일 상속(기본: 검정 글씨로 기록)");
     println!("      -o, --output <파일>       출력 파일 (기본: 입력명_cell.<입력과 같은 확장자>)");
@@ -46,6 +47,7 @@ pub(super) fn print() {
     println!("      표 셀 문단의 문자 오프셋에 텍스트를 끼운다 (칸 전체를 덮지 않음)");
     println!();
     println!("      --table/--row/--col       export-tables 격자와 같은 좌표 (0부터)");
+    println!("      --table 3/1,2/0           칸 안의 표 주소 (set-cell 과 같음)");
     println!("      --text <문자열>           끼울 문자열 (빈 문자열 불가)");
     println!("      --offset N                셀 문단 문자 오프셋 (0부터, 기본 0)");
     println!("      --cell-para N             셀 안 문단 (0부터, 기본 0)");
@@ -56,6 +58,7 @@ pub(super) fn print() {
     println!("      표 셀 문단의 문자 오프셋에서 글자를 지운다");
     println!();
     println!("      --table/--row/--col       export-tables 격자와 같은 좌표 (0부터)");
+    println!("      --table 3/1,2/0           칸 안의 표 주소 (set-cell 과 같음)");
     println!("      --count N                 지울 글자 수 (1 이상)");
     println!("      --offset N                셀 문단 문자 오프셋 (0부터, 기본 0)");
     println!("      --cell-para N             셀 안 문단 (0부터, 기본 0)");
@@ -418,6 +421,7 @@ pub(super) fn print() {
     println!("      표 셀 문단을 오프셋에서 나눈다");
     println!();
     println!("      --table/--row/--col       export-tables 격자와 같은 좌표 (0부터)");
+    println!("      --table 3/1,2/0           칸 안의 표 주소 (set-cell 과 같음)");
     println!("      --cell-para N             셀 안 문단 (0부터, 기본 0)");
     println!("      --offset N                문단 안 문자 오프셋 (0부터, 기본 0)");
     println!("      -o, --output <파일>       출력 파일 (기본: 입력명_cellsplit.<확장자>)");
@@ -427,6 +431,7 @@ pub(super) fn print() {
     println!("      표 셀 문단을 바로 앞 문단과 합친다");
     println!();
     println!("      --table/--row/--col       export-tables 격자와 같은 좌표 (0부터)");
+    println!("      --table 3/1,2/0           칸 안의 표 주소 (set-cell 과 같음)");
     println!("      --cell-para N             합쳐질 셀 문단 (1부터, 기본 1)");
     println!("      -o, --output <파일>       출력 파일 (기본: 입력명_cellmerge.<확장자>)");
     println!("      --dry-run/--json          형제 edit 과 같음");
@@ -551,6 +556,9 @@ pub(super) fn print() {
     println!("      --dry-run/--json          형제 edit 과 같음");
     println!();
     println!("  edit insert-image <파일> --image <그림> [옵션]");
+    println!("      --wrap front|behind|square|top-bottom|tight|through, --treat-as-char");
+    println!("      --at-text TEXT            같은 줄의 표시 문자열 중심에 글 앞으로 배치 (page/x/y와 배타적)");
+    println!("      --occurrence N            중복 문자열 후보를 0부터 선택");
     println!("      도장·서명 그림을 쪽 좌표에 붙인다 (용지 기준 떠 있는 그림)");
     println!();
     println!("      --image <경로>            png·jpg·jpeg·bmp·tif·tiff (그 밖은 인자 오류)");
@@ -567,6 +575,7 @@ pub(super) fn print() {
     println!("      (--json 결과의 section/paragraph/ctrl 이 넣은 그림의 자리다)");
     println!();
     println!("  edit insert-picture <파일> --image <그림> [옵션]");
+    println!("      --wrap front|behind|square|top-bottom|tight|through, --treat-as-char");
     println!("      문단 좌표에 본문 그림을 끼운다 (insert-image 도장·서명과 다름)");
     println!();
     println!("      --image <경로>            png·jpg·jpeg·bmp·tif·tiff (그 밖은 인자 오류)");
@@ -588,10 +597,16 @@ pub(super) fn print() {
     println!("      -o, --output <파일>       출력 파일 (기본: 입력명_delpic.<확장자>)");
     println!("      --dry-run/--json          형제 edit 과 같음");
     println!();
-    println!("  edit set-picture <파일> --section N --para N --ctrl N --props <JSON> [옵션]");
-    println!("      본문 그림 속성을 바꾼다");
+    println!("  edit replace-image <파일> --image <그림> --ctrl N [옵션]");
+    println!("      그림 틀·앵커·크기·테두리·캡션을 유지하고 이미지를 교체한다.");
+    println!("      --section N --para N 또는 --table N --row N --col N [--cell-para N]");
+    println!("      [-o <출력>] [--dry-run] [--verify] [--json]");
+    println!("  edit set-picture <파일> (--section N --para N | --table N --row N --col N [--cell-para N]) --ctrl N --props <JSON> [옵션]");
+    println!("      본문 또는 표 칸 그림 속성을 바꾼다");
     println!();
-    println!("      --section/--para/--ctrl   구역·문단·컨트롤 인덱스 (0부터, 필수)");
+    println!(
+        "      --ctrl N                 본문 또는 칸 문단의 그림 번호 (0부터, 칸은 cellCtrl 사용)"
+    );
     println!("      중복 키는 거부하며 Unicode escape로 쓴 키·값도 JSON 의미대로 적용한다");
     println!("      --props <JSON>            그림 속성 JSON 객체 (필수). 주요 키:");
     println!("        treatAsChar               true/false (글자처럼 취급)");

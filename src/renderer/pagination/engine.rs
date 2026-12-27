@@ -394,7 +394,7 @@ impl Paginator {
         // [Task #1007] 페이지 본문 영역 높이 (HWPUNIT) — variant cross-paragraph
         // vpos reset 감지 THRESHOLD 계산용.
         let body_height_hu_for_variant = if is_hwp3_variant {
-            let page_h_hu = page_def.height.saturating_sub(
+            let page_h_hu = page_def.layout_stored_size().1.saturating_sub(
                 page_def
                     .margin_top
                     .saturating_add(page_def.margin_bottom)
@@ -1046,9 +1046,7 @@ impl Paginator {
                 });
                 // sw=0인 어울림 표: 표가 전체 폭을 차지하므로
                 // 후속 빈 문단의 sw가 문서 본문 폭보다 현저히 작으면 어울림 문단
-                let body_w = (page_def.width as i32)
-                    - (page_def.margin_left as i32)
-                    - (page_def.margin_right as i32);
+                let body_w = page_def.layout_stored_body_width();
                 let sw0_match =
                     wrap_around_sw == 0 && is_empty_para && para_sw > 0 && para_sw < body_w / 2;
                 if para_cs == wrap_around_cs && para_sw == wrap_around_sw
@@ -1302,6 +1300,8 @@ impl Paginator {
             }
         }
 
+        crate::diagnostics::perf_counters::record_typeset_paragraphs(paragraphs.len());
+
         // 마지막 남은 항목 처리
         if !st.current_items.is_empty() {
             st.flush_column_always_with_storage(storage)?;
@@ -1330,6 +1330,7 @@ impl Paginator {
             wrap_around_paras: all_wrap_around_paras,
             hidden_empty_paras,
             pre_emitted_host_paras: std::collections::HashSet::new(),
+            offset_spent_hosts: std::collections::HashSet::new(),
             pre_emitted_host_heights: std::collections::HashMap::new(),
             pre_emitted_host_content_heights: std::collections::HashMap::new(),
             endnotes: Vec::new(),
@@ -2080,35 +2081,32 @@ impl Paginator {
                             storage.push(&mut st.current_items, item)?;
                         }
                     }
-                    // 글상자 내 각주 수집
-                    if let Some(text_box) = shape_obj.drawing().and_then(|d| d.text_box.as_ref()) {
-                        for (tp_idx, tp) in text_box.paragraphs.iter().enumerate() {
-                            for (tc_idx, tc) in tp.controls.iter().enumerate() {
-                                if let Control::Footnote(fn_ctrl) = tc {
-                                    if let Some(page) = st.pages.last_mut() {
-                                        storage.push(
-                                            &mut page.footnotes,
-                                            FootnoteRef {
-                                                column_index: st.current_column,
-                                                number: fn_ctrl.number,
-                                                source: FootnoteSource::ShapeTextBox {
-                                                    para_index: para_idx,
-                                                    shape_control_index: ctrl_idx,
-                                                    tb_para_index: tp_idx,
-                                                    tb_control_index: tc_idx,
-                                                },
-                                                fragment: None,
-                                            },
-                                        )?;
-                                        let fn_height = super::estimate_footnote_note_height(
-                                            &fn_ctrl, self.dpi,
-                                        );
-                                        st.add_footnote_height(fn_height);
-                                    }
-                                }
+                    super::visit_shape_textbox_footnotes(
+                        shape_obj,
+                        |textbox_index, tb_para_index, tb_control_index, note| {
+                            if let Some(page) = st.pages.last_mut() {
+                                storage.push(
+                                    &mut page.footnotes,
+                                    FootnoteRef {
+                                        column_index: st.current_column,
+                                        number: note.number,
+                                        source: FootnoteSource::ShapeTextBox {
+                                            para_index: para_idx,
+                                            shape_control_index: ctrl_idx,
+                                            textbox_index,
+                                            tb_para_index,
+                                            tb_control_index,
+                                        },
+                                        fragment: None,
+                                    },
+                                )?;
+                                st.add_footnote_height(super::estimate_footnote_note_height(
+                                    note, self.dpi,
+                                ));
                             }
-                        }
-                    }
+                            Ok(())
+                        },
+                    )?;
                 }
                 Control::Picture(pic) => {
                     storage.push(
@@ -2137,14 +2135,30 @@ impl Paginator {
                         st.current_height += pic_h + margin_top + margin_bottom;
                     }
                 }
-                Control::Equation(_) => {
-                    storage.push(
-                        &mut st.current_items,
-                        PageItem::Shape {
-                            para_index: para_idx,
-                            control_index: ctrl_idx,
-                        },
-                    )?;
+                Control::Equation(eq) => {
+                    let routed = if eq.common.treat_as_char {
+                        super::find_inline_control_target_page_with_storage(
+                            &st.pages,
+                            &st.current_items,
+                            para_idx,
+                            ctrl_idx,
+                            para,
+                            storage,
+                        )?
+                    } else {
+                        None
+                    };
+                    let item = PageItem::Shape {
+                        para_index: para_idx,
+                        control_index: ctrl_idx,
+                    };
+                    if let Some(column) = routed.and_then(|(page_idx, col_idx)| {
+                        st.pages.get_mut(page_idx)?.column_contents.get_mut(col_idx)
+                    }) {
+                        storage.push(&mut column.items, item)?;
+                    } else {
+                        storage.push(&mut st.current_items, item)?;
+                    }
                 }
                 Control::Footnote(fn_ctrl) => {
                     if let Some(page) = st.pages.last_mut() {
@@ -3095,6 +3109,7 @@ impl Paginator {
                             straddle_page_bands: Vec::new(),
                             fragment_row_heights: None,
                             fragment_block_frames: Vec::new(),
+                            nested_row_trims: None,
                             end_row_owns_stored_frame: false,
                         },
                     )?;
@@ -3127,6 +3142,7 @@ impl Paginator {
                     straddle_page_bands: Vec::new(),
                     fragment_row_heights: None,
                     fragment_block_frames: Vec::new(),
+                    nested_row_trims: None,
                     end_row_owns_stored_frame: false,
                 },
             )?;
@@ -3188,6 +3204,9 @@ impl Paginator {
                 })
                 .unwrap_or(usize::MAX)
         }))?;
+        let carried_hosts = crate::renderer::pagination::header_footer_carried_hosts_with_storage(
+            pages, paragraphs, storage,
+        )?;
         for (i, page) in pages.iter_mut().enumerate() {
             page.page_index = i as u32;
 
@@ -3204,6 +3223,7 @@ impl Paginator {
                     PageItem::EndnoteSeparator { .. } => None,
                 })
                 .max()
+                .max(carried_hosts[i])
                 .unwrap_or(0);
 
             // 현재 페이지까지의 머리말/꼬리말 업데이트
@@ -3213,6 +3233,7 @@ impl Paginator {
             let page_num_u32 = assigner.assign_with_storage(page, storage)?;
             page.page_number = page_num_u32;
             page.page_number_restarted = assigner.last_restarted();
+            page.page_number_parity = assigner.last_parity();
 
             let (active_header, active_footer) =
                 active_hf.active_with_storage(page_num_u32, storage)?;

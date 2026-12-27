@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/manual/github_operations.md
-last_verified: 2026-11-05
+last_verified: 2026-12-13
 ---
 
 # GitHub 저장소 운영 매뉴얼
@@ -44,11 +44,73 @@ push trigger 제거와 새 duration workflow는 해당 변경의 devel 병합부
 CI Impact Policy Controller의 `pull_request_target`/`workflow_run` 배선 변경은 기본 branch
 main에 정상 release된 뒤 활성화된다. policy 모듈은 live base에서 로드하므로 이를 구분해 보고한다.
 
+### nextest 실행 시간 자료 게시 확인
+
+후속 문서 커밋을 push하거나 후속 기록 PR을 병합하기 전에 원 PR의 **병합 SHA**로
+[`Refresh nextest target duration data`](../../.github/workflows/refresh-nextest-duration.yml)를 찾는다.
+문서만 바뀌어도 `devel`이 전진하면 이 실행은 이전 측정값 게시를 건너뛸 수 있다.
+일반 문서 push는 새 갱신도 시작하지 않는다.
+
+~~~bash
+# pr_number는 병합된 원 PR의 번호다.
+merge_sha=$(gh api "repos/edwardkim/rhwp/pulls/$pr_number" --jq '.merge_commit_sha')
+gh run list --repo edwardkim/rhwp --workflow refresh-nextest-duration.yml \
+  --branch devel --event push --commit "$merge_sha" --json databaseId,headSha,status,conclusion,url
+# headSha가 일치하는 실행이 끝나면 해당 databaseId를 run_id로 사용한다.
+job_id=$(gh api "repos/edwardkim/rhwp/actions/runs/$run_id/jobs" \
+  --jq '.jobs[] | select(.name=="Refresh nextest target duration data") | .id')
+gh api "repos/edwardkim/rhwp/actions/jobs/$job_id/logs"
+~~~
+
+실행 요약의 `Duration metadata publication` 또는 게시 단계 로그에서
+[결과 객체](../../scripts/publish-nextest-duration-data.mjs)를 읽는다. `sourceMergeSha`가 병합 SHA와
+같은지 확인한다. 실행 전체나 게시 단계가 `success`여도 실제 쓰기가 생략될 수 있다.
+결과 객체가 없으면 수집·준비 단계의 로그와 게시 단계의 `skipped` 사유를 확인한다.
+
+| 확인 결과 | 후속 문서 처리 |
+|---|---|
+| 실행 대기·진행 중 | 로컬에서 문서와 증적을 준비하며 실행이 끝날 때까지 기다린다. |
+| `published: true` 또는 `reason: unchanged` | 게시된 커밋 `commitSha`를 기록하고 진행한다. `unchanged`는 이미 같은 자료가 있다는 뜻이다. |
+| 변경 파일이 전부 위 경로 필터의 실행 제외 대상 | 제외 근거를 기록하고 진행한다. 실행 목록이 비어 있다는 사실만으로 제외를 판정하지 않는다. |
+| `devel-advanced` 또는 준비 단계의 `A newer devel commit exists` 알림 | 이전 자료가 게시되지 않은 사유를 기록한다. 최신 `upstream/devel`을 가져와 새 SHA의 갱신 여부를 같은 기준으로 확인한 후 진행한다. |
+| 실패·취소, 예상 밖의 실행 누락·`skipped`, `metrics-advanced` 등 | push와 병합을 보류한다. 수집 결과와 단계별 로그에서 원인을 확인하고 기록한 뒤 처리한다. |
+
+진행 조건을 충족한 `devel` 커밋을 `checked_sha`로 기록한다. 후속 문서 반영 직전 원격
+`devel`이 그사이 바뀌었다면 새 SHA에 대해 다시 확인한다. 게시가 생략됐다는 이유로 검증 CI를 다시 실행하지 않는다.
+[후속 처리 순서](pr_review/post_merge.md#7-필수-실행-순서)에 따라 실행 링크와 판정 근거를 남긴다.
+
+## 프런트엔드 WASM Cargo 캐시
+
+`devel` 또는 `main`에서 일반 회귀 CI를 수동 실행하면 최적화 WASM 빌드와 프런트엔드
+검사가 성공한 뒤 해당 브랜치의 Cargo 캐시를 채운다. 예를 들어 `gh workflow run ci.yml
+--ref devel`을 사용한다. 저장 키는 빌드 전에 복원 단계가 계산한 기본 키를 사용한다.
+같은 키가 이미 있으면 저장을 생략한다. Cargo 의존성 캐시 복원은 제품 cache 적중과 구분한다.
+
+### 표준 WASM·Native CLI 제품 재사용 (#10712)
+
+PR의 Frontend Canvas와 Render Diff는 표준 release WASM 빌드 입력 키가 같은 경우 검증된 제품을 복원한다.
+키에는 컴파일에 관련된 Git tree, 도구 버전과 runner image 및 빌드 설정을 포함한다.
+Studio와 review·오늘할일·계획 경로는 빌드 키에서 제외하되 최종 Cargo dep-info에서 참조되면
+제품 등록을 생략한다. 내장 매뉴얼·그림·글꼴 등 빌드 자산은 포함한다.
+캐시 쓰기는 `devel`/`main`의 수동 실행에만 허용하며 PR은 정확한 키로 읽는다. 캐시 receipt와
+파일 해시를 검사하고 불일치하면 정식 빌드를 실행한다. 같은 PR의 CI에서 새 표준 WASM을
+빌드하면 Render Diff는 실제 합성 checkout SHA와 생산 run/attempt/PR, archive 및 package 해시를
+확인한 뒤 사용한다. 제한 시간 내에 공유 산출물을 확보하지 못하면 자체 빌드한다.
+캐시나 공유 산출물의 적중은 기존 Canvas·Native direct PDF·CanvasKit readiness·Frontend E2E
+검사를 생략하는 조건이 아니다. 생산·소비 SHA를 build receipt에 기록한다.
+
+기존 수동 비용 비교는 새 빌드로 유지한다. 신뢰 branch의 수동 standard Render Diff가 성공하면
+제품 cache를 채운다. 동일 입력의 warm-cache 측정은 `gh workflow run render-diff.yml --ref devel -f reuse-builds=true`로
+명시한다. Rust 입력 또는 runner 환경이 변경되면 새 키로 다시 빌드한다.
+이 제품 cache는 배포의 exact-source standard release 계약에 적용하지 않는다.
+
 ## Archive 분산과 로컬 실행 (#8267)
 
-기본 Rust CI는 A(lib)와 B/C/D/E(integration)의 다섯 archive를 각각 한 worker에서 실행한다.
-Integration target은 같은 고정 duration policy와 현재 source manifest로 배정하며, 다섯 archive의
-예상 runnable 수를 해당 worker의 실제 실행 수와 각각 대조한다. Worker timeout은 60분이고,
+기본 Rust CI의 A(lib)는 빌드 checkout에서 라이브러리 테스트를 직접 실행한다.
+A의 후속 required check는 별도 checkout 없이 예상 runnable 수와 실제 실행 수를 대조하고
+`shard-count-a-1`을 게시한다. A 테스트가 실패하면 빌드와 테스트가 있는 job을 함께 재실행한다.
+B/C/D/E(integration)는 고정 duration policy와 현재 source manifest로 대상을 배정하고,
+그룹별 archive를 별도 worker에서 실행한다. 전체 집계는 다섯 그룹의 예상·실제 실행 수를 각각 대조한다. Worker timeout은 60분이고,
 archive builder는 checkout·setup 시간을 포함해 `release-test:60`·`release:60`분을 사용한다.
 Lint·Proptest는 45분, Frontend package는 60분이다. PR #8548에서 관측한 checkout 8–24분과
 후속 검사가 기존 20·30분 job 상한에 함께 계상되는 문제를 반영한 유한 상한이며,
@@ -62,8 +124,9 @@ Cargo profile·검사 명령·assertion·required check는 그대로 유지한�
 Duration 갱신기는 새 B/C/D/E 네 실측을 소비하며, 이전 B/C/D 세 실측은 trusted Jobs API에
 E caller가 없는 과거 실행임을 확인한 경우에만 구 layout으로 읽는다. 새 layout에서 E 누락은 실패다.
 
-루트 `AGENTS.md`·`CLAUDE.md`만 added/modified한 PR은 다섯 workflow의 review-only fast-pass와
-trusted policy가 같은 규칙을 사용한다. 코드·workflow와 함께 변경하거나 rename·삭제하면 이
+루트 `AGENTS.md`·`CLAUDE.md`·`README.md`·`README_EN.md`만 added/modified한 PR은
+다섯 workflow의 review-only fast-pass와 trusted policy가 같은 규칙을 사용한다.
+코드·workflow와 함께 변경하거나 rename·삭제하면 이
 루트 문서 허용 항목으로 우회할 수 없다. [정확한 허용 범위](pr_review/review_only_fast_pass.md)를 따른다.
 
 ## 1. 목적과 범위
@@ -349,6 +412,18 @@ PR 생성은 별도 승인을 받는다. GitHub 설정을 직접 바꾸는 O1·O
 - push에서 검증이 끝난 reference-only 변경을 다시 full lane으로 실행할 이유가 없다면 event filter에서
   억제한다. PR 설정을 그대로 복사하지 않는다.
 
+Draft PR의 자동 검증은 job 조건에서 생략한다. Draft에서 Ready for review로 전환하면 같은 커밋도
+`ready_for_review` 이벤트로 검증한다. 다시 Draft로 전환하면 `converted_to_draft` 이벤트가 같은 PR의
+동시 실행 그룹에서 진행 중인 검증을 취소한다. Draft의 생략된 집계는 `Draft Build & Test`로 표시해
+필수 검사 `Build & Test`와 구분한다. CI Impact Policy는 live PR의 Draft 상태를 확인한 뒤 판정하며,
+기본 브랜치에 변경이 반영되면 이 조건이 활성화된다.
+
+`Skill router gate`는 같은 PR의 문서 전용 trailing commit에서 실제 스킬 검사가 성공한
+코드 head의 실행을 재사용할 수 있다. 새 head의 check에 후보 SHA·run ID·attempt를 기록하고
+checkout과 Python 검사를 생략한다. 스킬·라우터 등 코드가 바뀌거나 재사용 근거가 부족하면
+전체 검사를 실행한다. Draft에서는 job을 생략해 `Draft Skill router gate`로 표시하며,
+수동 실행은 전체 검사를 수행한다.
+
 ### 7.2 `paths-ignore` 의미
 
 `paths-ignore`는 변경 파일이 **모두** ignore pattern에 맞을 때만 workflow를 억제한다. 한 commit에
@@ -421,6 +496,18 @@ step이 각각 completed/success여야 하며, package job의 success만으로 �
 review-only 재사용에서는 검증한 code candidate와 실행 신원을 확인하는 기존 계약을 유지한다.
 처음 정책을 바꾸는 PR은 trusted base의 기존 분류에 따라 Full CI가 실행될 수 있다.
 그 실행 시간을 frontend-only 선택 실행의 개선 실측으로 보고하지 않는다.
+
+#### 7.4.2 프런트엔드 단독 변경의 roundtrip·adapter 검사 (#10503)
+
+저장 단축키 E2E(`rhwp-studio/e2e/save-shortcut-browser-default.test.mjs`)는 Studio 화면 소스처럼
+frontend Canvas 축으로 분류한다. Frontend package gates의 기존 최적화 WASM·Vite·실제 브라우저를
+공유해 저장 단축키 검사까지 실행한다. 이 경로는 전체 Native PDF Render Diff를 추가하지 않는다.
+
+Proptest와 Adapter preflight는 완전한 PR 변경 파일 목록을 신뢰된 devel base SHA의 분류기에 전달한다.
+확인된 프런트엔드 단독 변경에서는 각 Rust worker만 생략하고 기존 check 이름과 preflight를 유지한다.
+Rust, WASM API, 렌더링·글꼴·테스트 입력, runner/harness, suite manifest 변경과 알 수 없는 경로,
+분류기·파일 목록 확보 실패, 수동 전체 실행은 기존 검사를 유지한다. 변경 파일 수 제한이나 이름 변경도
+기존 실패 폐쇄 규칙을 유지하며, PR head의 분류기 코드를 생략 판정에 사용하지 않는다.
 
 #### Render Diff와 Visual Sweep 결과 찾기
 
@@ -521,22 +608,33 @@ mutation이므로 메인테이너 승인 뒤에만 실행한다. inventory에 �
 | CI | `gh workflow run ci.yml --ref devel -f release_grade=false` | direct |
 | CodeQL | `gh workflow run codeql.yml --ref devel` | direct, JavaScript/TypeScript·Python·Rust·Actions 네 분석 job success 필수 |
 | Pages | `gh workflow run deploy-pages.yml --ref devel` | verify-only, Deploy job skipped |
-| Gym | `gh workflow run gym-release-gate.yml --ref devel -f mode=contracts` | contracts-only, full benchmark skipped |
 | Native host package | `gh workflow run ci.yml --ref devel -f release_grade=false -f native_host_package=true` | direct, 같은 commit의 reusable 호출, 3개 플랫폼 package job·artifact success 필수 |
 | Oracle advisory | `gh workflow run oracle-public-advisory.yml --ref devel` | verdict artifact 필수 |
 | Proptest roundtrip | `gh workflow run proptest-roundtrip.yml --ref devel` | direct |
-| Release Binary | `gh workflow run release-binary.yml --ref devel -f tag=test` | verify-only, Release·외부 publish skipped, 5-platform·package artifact 필수 |
+| Release Binary | `gh workflow run release-binary.yml --ref devel -f tag=test` | verify-only, Release·외부 publish skipped, 6개 플랫폼·package artifact 필수 |
 | Publish All Packages | `gh workflow run npm-publish.yml --ref devel -f publish=false -f publish_extensions=true` | verify-only, 네 외부 채널 skipped, `completed` verdict artifact 필수 |
 | Render Diff | `gh workflow run render-diff.yml --ref devel` | direct, artifact 필수 |
 | Full Renderer Sweep | `gh workflow run full-renderer-sweep.yml --ref devel -f corpus=representative` | direct, 실제 sweep와 artifact 필수 |
 | Fuzz smoke | `gh workflow run fuzz-smoke.yml --ref devel -f max_total_time=60` | direct, parser 6개 matrix job 모두 success |
 | Skill router gate | `gh workflow run skill-router-gate.yml --ref devel` | direct |
 | Layout anomaly advisory | `gh workflow run layout-anomaly-advisory.yml --ref devel` | 실제 scan의 `completed` verdict 필수; 발견한 조판 이상은 advisory 유지 |
+| Install wasm-pack composite | 위 Publish All Packages의 같은 커밋에서 Build WASM 실행 | verify-only, 설치·빌드와 검증 자료 확인, 외부 게시 4종 생략 |
+| Cache generation sweep | 위 수동 CI의 Release operations contracts 호출 | contracts-only, 실제 workflow의 정리 스크립트를 모의 API에서 실행해 세대·용량·삭제 보호 조건 검증 |
 | Verify release WASM composite | 위 Publish All Packages의 같은 commit 호출 | verify-only, `release-wasm-validation` 및 package·publish verdict artifact 필수 |
 | CI Impact Policy Controller | 위 수동 CI의 Release operations contracts 호출 | contracts-only, write 권한 없이 정책·controller·실패 증거 계약 실행 |
 | Release operations contracts | 위 `gh workflow run ci.yml --ref devel -f release_grade=false`의 reusable job | contracts-only, issue label·duration refresh·trusted reuse의 실제 스크립트/API 실패 계약 |
+| Cancel stale PR runs | 위 수동 CI의 Release operations contracts 호출 | contracts-only, Draft 제외와 취소 결과 확인 계약 실행 |
+| Print receipt index | 위 `devel` 수동 CI의 Print receipt index 호출 | direct, 등록된 Print 영수증의 형식·SHA-256 확인 |
 
-`build-nextest-archives.yml`과 `run-nextest-archives.yml`은 독립 dispatch 대신 같은 exact SHA의 CI caller run을 증적으로 쓴다. 각각 다섯 archive build/worker job과 CI preflight·Build & Test의 success를 모두 요구한다. metadata workflow 네 개와 `release-operations-contracts.yml`도 등록된 CI의 manual caller run을 사용하며, `CI preflight`, `Build & Test`, `release-operations-contracts / Release operations contracts`의 success를 모두 요구한다. 새 adapter를 main에 먼저 등록하지 않아도 같은 commit의 local reusable 호출로 검증할 수 있다. PR/push에서는 이 job을 실행하지 않는다. 원래 label/metrics/status 쓰기 이벤트를 실행하지 않으며, 공유 caller/adapter run에서도 각 변경 파일의 hash·mode·필수 job을 개별 유지한다. contracts-only는 실제 repository metadata 쓰기 성공의 증거와 구분한다. 실행 횟수는 고정 숫자가 아니라 해당 inventory의 고유 `evidencePath`로 산출한다.
+[#10828](https://github.com/edwardkim/rhwp/issues/10828)의 Gym 종료를 처음 승격할 때는
+`retiredWorkflows`에 등록된 `.github/workflows/gym-release-gate.yml`의 삭제를 확인한다.
+삭제 전 SHA-256이 `21e1bacfce2d8f68967c912757c217e9db9eb579d61df30c105d43fb7c3eb2af`인
+경우에만 위 수동 CI를 증적으로 쓴다. 같은 후보 SHA에서 `CI preflight`, `Lint (fmt, clippy, WASM check)`,
+`Build & Test`가 모두 성공해야 한다. Lint에서 전용 워크플로와 실행 참조가 사라졌는지 확인하고
+독립 CLI 성능 비교기의 세 검사 모듈을 실행한다. 삭제한 워크플로를 다시 실행하거나 권한 변경 검증을
+면제하지 않는다. 승격 후 `main`과 `devel` 모두에서 파일이 사라지면 이 경로의 전환 정책을 제거할 수 있다.
+
+`build-nextest-archives.yml`과 `run-nextest-archives.yml`은 독립 dispatch 대신 같은 exact SHA의 CI caller run을 증적으로 쓴다. 각각 다섯 archive build/worker job과 CI preflight·Build & Test의 success를 모두 요구한다. metadata workflow 네 개, 캐시 정리와 `release-operations-contracts.yml`도 등록된 CI의 manual caller run을 사용하며, `CI preflight`, `Build & Test`, `release-operations-contracts / Release operations contracts`의 success를 모두 요구한다. 새 adapter를 main에 먼저 등록하지 않아도 같은 commit의 local reusable 호출로 검증할 수 있다. PR/push에서는 이 job을 실행하지 않는다. 원래 label/metrics/status 쓰기 이벤트를 실행하지 않으며, 공유 caller/adapter run에서도 각 변경 파일의 hash·mode·필수 job을 개별 유지한다. contracts-only는 실제 repository metadata 쓰기 성공의 증거와 구분한다. 실행 횟수는 고정 숫자가 아니라 해당 inventory의 고유 `evidencePath`로 산출한다.
 
 Layout anomaly advisory의 job 성공만으로 승격하지 않는다. 빌드·실제 scan 종료·유효한 보고서와
 한 건 이상의 처리 결과를 확인하며, 입력 누락·파싱 오류·시간 초과·skip은 `incomplete`로 남긴다.
@@ -547,6 +645,9 @@ Native host package는 기본값 false인 수동 입력을 켰을 때만 CI call
 기본 브랜치 등록 전에도 이 caller로 실행 증거를 만들며, PR/push와 일반 수동 CI에서는 package job을
 생략한다. promotion은 CI run의 `CI preflight`·`Build & Test`와
 `native-host-package / Package <platform>` 세 job 및 세 artifact를 함께 확인한다.
+
+Print 영수증 검사 workflow는 `devel` 대상 PR과 `devel`에서 수동 실행한 CI에서 작동한다.
+승격 사전검사는 동일한 `devel` 커밋의 `print-receipt-index / Check registered Print receipts` 성공을 조회한다.
 
 `workflow_dispatch` API의 `ref`는 branch 또는 tag이므로 명령에 commit SHA를 직접 넘겨 exact성을
 보장하지 않는다. 따라서 dispatch 직전의 `candidate_sha`를 기록하고, 생성된 모든 run의
@@ -592,6 +693,28 @@ verify-only run은
 직접 호출 배선·artifact·외부 publish skip을 검증하지만 production tag와 실제 registry 게시를 만들지
 않는다. 따라서 promotion preflight 성공을 정식 tag의 package publish 성공으로 해석하지 않고,
 다음 release의 exact tag run에서 `release-publish-evidence`와 네 공개 채널을 별도로 확인한다.
+
+#### 동일 트리의 릴리즈 회귀 재사용
+
+`edwardkim`이 `devel`의 exact SHA에서 `ci.yml`을 `release_grade=false`로 실행해 회귀 증거를 만든다.
+Native Skia 검사 뒤 실제 checkout의 commit과 tree를
+`devel-regression-v1-<attempt>-<commit>-<tree>` artifact에 기록한다. 보관 기간은 7일이다.
+
+같은 저장소의 `devel → main` PR은 GitHub가 생성한 병합 커밋의 부모와 tree를 확인한다.
+태그에서는 `release-regression-promotion-v1-<PR>-<attempt>-<commit>` artifact로 승격 PR에서 검사한
+병합 tree를 태그 커밋과 대조하고, 승격 PR의 `Workflow promotion preflight`와 `Build & Test`가
+병합 전에 성공했는지 검증한다. 이 artifact도 7일 동안 보관한다. 양쪽 모두 병합 tree와 `devel` tree가 같고, 해당
+수동 CI attempt에서 아래 검사를 모두 통과했을 때 회귀를 재사용한다.
+
+- Rust archive A–E의 빌드와 실행, archive별 테스트 수 합계, lint
+- Native Skia 전체 검사와 checkout 증거 업로드
+- 프런트엔드 패키지와 Canvas 검사
+
+`Build & Test` 로그에 원본 run ID, attempt, tree를 남긴다. 불일치·만료·실패·API 오류가 있으면 기존
+실행 경로를 사용한다. 태그의 기존 Native Skia 재사용 경로도 이때 적용된다.
+수동 실행과 승격 PR은 `release-test` 프로필로 제품 회귀를 검사하며, 실제 `release` 프로필 배포물은
+기존 Release Binary에서 빌드하고 검사한다. 승격 사전검사, CodeQL, WASM Build, 다른 workflow와
+외부 게시 검증은 기존 조건으로 실행한다.
 
 ### 7.7 CI Impact Policy Controller 실패 진단 읽기 (#6899)
 
@@ -725,6 +848,22 @@ PR merge ref의 SARIF 결과 수와 merge 뒤 protected branch full scan으로 �
 
 ### 10.1 Actions cache
 
+Fuzz smoke의 여섯 대상은 같은 러너 이미지에서 Cargo 의존성 캐시를 공유한다.
+각 대상은 자체 빌드와 smoke 검사를 수행하며, `parse_hwp`만 성공 후 저장한다.
+정리 작업은 fuzz 키 끝의 8자리 해시 두 개를 한 세대로 판별하며 기존 대상별 키와
+공유 키를 분리한다. 기본 보존 수는 그룹별 최신 2세대다.
+
+캐시 저장 단계가 성공해도 예산 한도로 업로드가 거부될 수 있다. 로그에서
+`Failed to save`와 `Cache reservation failed`를 확인하고, 실제 저장 여부는
+캐시 목록의 브랜치·키·크기와 대조한다.
+
+PR의 Rust 의존성 캐시는 Lint·Native Skia·nextest archive가 읽는다. 의존성 또는 Rust 도구 버전이
+바뀌어 새 캐시가 필요하면 신뢰한 `devel` 또는 `main`에서 일반 수동 CI를 실행할 때
+`gh workflow run ci.yml -R edwardkim/rhwp --ref devel -f seed_rust_cache=true`를 사용한다.
+`release_grade=false`가 기본값이다. 동일한 archive 키에는 B만 저장한다. 저장 후 세 종류의
+캐시 저장 로그와 다음 PR의 복원 로그를 확인한다. 기존 수동 CI 전체의 러너 사용량도
+생성 비용으로 기록한다. 병합 때마다 자동 실행하지 않는다.
+
 - PR은 restore-only, 신뢰 branch push는 필요할 때 save하는 원칙을 우선 검토한다.
 - cache key에는 OS·도구 버전·lockfile·영향 feature가 충분히 반영되는지 확인한다.
 - cache 삭제는 복구가 어려운 mutation이다. 목록과 크기를 먼저 조회하고 자동 sweep은 dry-run을 우선한다.
@@ -739,6 +878,33 @@ gh workflow run cache-generation-sweep.yml --repo edwardkim/rhwp \
 
 두 번째 명령은 workflow 실행 mutation이므로 승인 뒤 사용한다.
 
+#### 용량에 따른 별도 정리 (#9911)
+
+`cache-generation-sweep.yml`의 기본 `generations` 실행(UTC 18:23)은 기존 고아 ref 정리와
+그룹별 세대 상한을 적용한다. 별도 `pressure` 실행(UTC 06:23)은 일반 정리를 실행하지 않는다.
+두 모드는 같은 동시 실행 그룹을 쓴다. 수동 실행은 기본적으로 삭제 없이 후보만 계산한다.
+
+| 시작 시점 사용률(100억 바이트 기준) | 용량 정리 기준 |
+|---|---|
+| 80% 미만 | 삭제하지 않음 |
+| 80% 이상 90% 미만 | 최근 24시간 사용한 캐시를 보호하며 80% 미만까지 |
+| 90% 이상 95% 미만 | 사용 시각이 오래된 순으로 80% 미만까지 |
+| 95% 이상 | 사용 시각이 오래된 순으로 75% 이하까지 |
+
+용량 정리는 main·devel의 Fuzz, 일반·프런트엔드 WASM, npm만 대상으로 한다.
+동일 ref·버전·키 그룹에 더 최근에 생성된 0바이트 초과 캐시가 있어야 한다.
+PR과 Native·Lint·Archive Rust 캐시는 용량 정리에서 제외한다. 사용 시각이 없거나
+최신본을 구별할 수 없으면 보존한다. 목표를 채우기 위해 보호 대상을 삭제하지 않는다.
+
+두 모드 모두 삭제 직전에 캐시와 보호 상태를 다시 확인한다. 다른 실행이 진행·대기 중이거나
+목록이 달라지면 중단한다. 조회 실패 시 추가 삭제를 중단하고 오류를 확인한다.
+실행 요약에서 종류별 사용량, 계획, 실제 삭제량과 다시 조회한 총량을 대조한다.
+정리 후 80% 경고와 95% 실패 기준은 유지한다. 용량 모드의 수동 예행연습은 승인 후 다음 명령을 쓴다.
+
+~~~bash
+gh workflow run cache-generation-sweep.yml -R edwardkim/rhwp --ref devel -f mode=pressure -f dry_run=true
+~~~
+
 ### 10.2 artifact와 runner
 
 - artifact에 원본 private corpus, secret, `.env`, 개인 폰트, 라이선스 제한 자산을 넣지 않는다.
@@ -751,7 +917,7 @@ gh workflow run cache-generation-sweep.yml --repo edwardkim/rhwp \
 
 제품 CI의 빌드·검사·archive producer/consumer, WASM·확장·Pages 빌드, CodeQL 분석과
 Oracle·layout advisory의 제품 실행은 `ubuntu-24.04`를 사용한다. metadata·정책 감사·게시
-제어 작업과 별도 Gym benchmark의 `ubuntu-latest`는 제품 baseline으로 간주하지 않는다.
+제어 작업의 `ubuntu-latest`는 제품 baseline으로 간주하지 않는다.
 CLI 배포의 기존 `ubuntu-24.04`/`ubuntu-24.04-arm`과 macOS·Windows matrix는 유지한다.
 Rust·Node 버전 고정과 OS 고정은 별개다. OS를 고정해도 같은 LTS 이미지의 도구·패키지가
 갱신될 수 있으므로 실제 runner image version·도구 버전과 source SHA를 결과에 남긴다.
