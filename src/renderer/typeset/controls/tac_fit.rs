@@ -12,11 +12,16 @@ use crate::model::{
 use crate::renderer::{height_measurer::MeasuredTable, hwpunit_to_px, pagination::PageItem};
 
 pub(in crate::renderer::typeset) struct TacFitPage<'a> {
+    pub empty_prefix_consumed_reset: bool,
     pub profile: LayoutCompatibilityProfile,
     pub current_height: f64,
     pub base_column_height: f64,
     pub vpos_page_base: Option<i32>,
+    pub vpos_col_anchor: f64,
     pub current_items: &'a [PageItem],
+    /// 앞 문단이 이 쪽 맨 위로 넘긴 개체가 차지한 자리. 단을 닫을 때 항목이 되므로
+    /// `current_items`에는 아직 없다.
+    pub carried_frame: bool,
 }
 
 pub(in crate::renderer::typeset) struct TacFitPlan {
@@ -138,15 +143,24 @@ pub(super) fn prepare<S: crate::storage::Storage>(
                 _ => None,
             })
             .fold(0.0f64, f64::max);
-        // 저장 줄 없는 문단의 `height_for_fit` 에는 format 이 이미 같은 여백을 더했다
-        // (`tac_outer_margin_v_px`). 두 번 더하면 쪽 끝에 들어가는 표를 다음 쪽으로 민다.
-        let base = first_line_tac_height.unwrap_or(fmt.height_for_fit - fmt.tac_outer_margin_v_px)
-            + tac_outer_margin_px;
+        // 저장 줄 없는 문단의 `height_for_fit` 은 바깥 여백을 이미 다 담는다. 글자 있는 host 의
+        // 조성 줄은 `표 높이 + 바깥 여백` 으로 발행되고, 글자 없는 host 줄의 부족분은 format 이
+        // `tac_outer_margin_v_px` 로 더했다. 여기서 또 더하면 쪽 끝에 들어가는 표를 다음 쪽으로 민다.
+        let base = match first_line_tac_height {
+            Some(line) => line + tac_outer_margin_px,
+            None if crate::renderer::para_has_no_stored_line_segs(para) => fmt.height_for_fit,
+            None => fmt.height_for_fit - fmt.tac_outer_margin_v_px + tac_outer_margin_px,
+        };
         measured_tac_floor.map_or(base, |grown| base.max(grown))
     } else {
         fmt.total_height
     };
-    let saved_single_tac_bottom_fits = if has_tac && tac_count <= 1 && measured_tac_floor.is_none()
+    // 빈 줄 이월 뒤에 소비한 reset은 현재 단의 원점이 아니다.
+    // 앞줄의 실제 점유를 뺀 저장 하단으로 표 이월을 다시 취소하지 않는다.
+    let saved_single_tac_bottom_fits = if !page.empty_prefix_consumed_reset
+        && has_tac
+        && tac_count <= 1
+        && measured_tac_floor.is_none()
     {
         para.controls
             .iter()
@@ -185,6 +199,39 @@ pub(super) fn prepare<S: crate::storage::Storage>(
     // 감추기처럼 줄을 차지하지 않는 컨트롤이 표 앞에 있어도 같은 문단이다(1543000-202100035
     // s0 pi11: 컨트롤 [그림 TAC, 쪽번호위치, 머리말, 감추기, 표 TAC], 저장 줄 0 vpos 42652 로고 ·
     // 줄 1 vpos 0 목차 표. 한컴 Print 1쪽 아래에 로고, 2쪽에 목차 표).
+    // 리셋 앞 줄에 앵커된 문단 기준 개체(글자처럼 취급하지 않은 그림·도형)도 그 줄과 함께
+    // 앞 쪽에 남는다. 저장 줄 0 이 리셋 앞에 있으면 한컴은 개체를 그 줄의 쪽에 두므로
+    // 개체가 흐름에서 차지하는 아래끝(오프셋 + 높이 + 바깥 여백)만 fit 에 더한다
+    // (156746464: 줄 0 vpos 68684 의 문단 기준 자리차지 로고 3163HU, 줄 1 vpos 0 의 표 TAC.
+    // 한컴 2024 Print 1쪽 아래에 로고, 2쪽에 표). 쪽·종이 기준 개체는 문단 위치와 무관해
+    // 묶지 않는다.
+    let prefix_object_bottom = |common: &crate::model::shape::CommonObjAttr| -> Option<f64> {
+        if common.treat_as_char {
+            return Some(0.0);
+        }
+        if !matches!(common.vert_rel_to, crate::model::shape::VertRelTo::Para) {
+            return None;
+        }
+        let occupies_flow = matches!(
+            common.text_wrap,
+            crate::model::shape::TextWrap::TopAndBottom
+                | crate::model::shape::TextWrap::Square
+                | crate::model::shape::TextWrap::Tight
+                | crate::model::shape::TextWrap::Through
+        );
+        Some(if occupies_flow {
+            hwpunit_to_px(
+                crate::renderer::float_placement::signed_hwpunit(common.vertical_offset)
+                    .max(0)
+                    .saturating_add(i32::from(common.margin.top))
+                    .saturating_add(common.height as i32)
+                    .saturating_add(i32::from(common.margin.bottom)),
+                dpi,
+            )
+        } else {
+            0.0
+        })
+    };
     let pre_reset_height_for_fit =
         if has_tac && tac_count == 1 && first_line_tac_height.is_none() && para.text.is_empty() {
             para.controls
@@ -196,19 +243,29 @@ pub(super) fn prepare<S: crate::storage::Storage>(
                         .map(|line| (index, line)),
                     _ => None,
                 })
-                .filter(|&(ti, line)| {
+                .filter(|&(_, line)| {
                     line > 0
                         && line <= fmt.line_heights.len()
                         && para.line_segs.get(line).map(|s| s.vertical_pos) == Some(0)
-                        && para.controls[..ti].iter().all(|c| match c {
-                            Control::Picture(p) => p.common.treat_as_char,
-                            Control::Shape(s) => s.common().treat_as_char,
-                            Control::Table(_) | Control::Equation(_) | Control::Form(_) => false,
-                            _ => true,
+                })
+                .and_then(|(ti, line)| {
+                    para.controls[..ti]
+                        .iter()
+                        .try_fold(0.0f64, |bottom, c| match c {
+                            Control::Picture(p) => {
+                                prefix_object_bottom(&p.common).map(|b| bottom.max(b))
+                            }
+                            Control::Shape(s) => {
+                                prefix_object_bottom(s.common()).map(|b| bottom.max(b))
+                            }
+                            Control::Table(_) | Control::Equation(_) | Control::Form(_) => None,
+                            _ => Some(bottom),
+                        })
+                        // 쪽 끝 줄은 줄 높이까지만 들어가면 된다. 리셋 앞 마지막 줄의 줄간격은 세지 않는다.
+                        .map(|object_bottom| {
+                            fmt.line_content_height(0..line, 0.0).max(object_bottom)
                         })
                 })
-                // 쪽 끝 줄은 줄 높이까지만 들어가면 된다. 리셋 앞 마지막 줄의 줄간격은 세지 않는다.
-                .map(|(_, line)| fmt.line_content_height(0..line, 0.0))
         } else {
             None
         };
@@ -223,13 +280,25 @@ pub(super) fn prepare<S: crate::storage::Storage>(
             return false;
         };
         flow.tac_table_line_index(para, table, fmt)
-            .filter(|&owner| crate::renderer::composer::owned_tac_prefix_rows(para, owner))
+            .filter(|&owner| {
+                crate::renderer::composer::owned_tac_prefix_rows(para, owner)
+                    || super::super::terminal_tac_visible_prefix(para, owner)
+                    || super::super::stored_terminal_tac_reset_prefix(
+                        para,
+                        owner,
+                        page.profile,
+                        page.current_height,
+                        page.vpos_page_base,
+                        page.vpos_col_anchor,
+                        dpi,
+                    )
+            })
             .is_some_and(|owner| {
                 page.current_height + fmt.line_content_height(0..owner, 0.0) <= available_height()
             })
     });
     let advance_before_place = page.current_height + height_for_fit > available_height()
-        && !page.current_items.is_empty()
+        && (!page.current_items.is_empty() || page.carried_frame)
         && has_tac
         && tac_count <= 1
         && !saved_single_tac_bottom_fits

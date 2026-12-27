@@ -1,3 +1,7 @@
+//! 관계형·고정형: 실제 원본 및 독립 기대값 검증.
+//! 주석 갱신: 2026-12-20 21:57 KST (+0900). 이전 변경: 3019282f7d 2026-12-03T10:01:52+09:00.
+//! 시각 측정: 비해당(문서 편집·반복 저장의 구조 계약). 근거: mydocs/pr/assets/issues-oldest-batch11-20261220/9630/analysis.md.
+//!
 //! [#9630] 문단 끝에서 끝나는 웹 링크의 끝에 친 글은 링크 범위(`field_ranges`)로는 링크 밖이지만, 원시 위치
 //! (`char_offsets`)는 링크 끝 표지(FIELD_END) 앞, 곧 원시 스트림의 링크 안에 놓였다. 두 정보가 어긋난 채 링크의
 //! 글을 지우고(빈 링크) 친 글 사이에 개체를 넣으면, 개체 자리를 원시 위치로 정해 컨트롤 순서가 틀어지고 저장본에서
@@ -380,4 +384,119 @@ fn typing_after_an_inline_shape_at_an_empty_link_preserves_both_through_save() {
         assert_eq!(shape_position(&saved), Some(1), "{format} 도형 순서");
         assert_eq!(raw(&saved), edited, "{format} 메모리와 저장본의 원시 위치");
     }
+}
+
+/// 글자처럼 놓인 도형 바로 앞에 `새` 를 치고, 메모리 문단(글·원시 위치·필드 범위)과 도형 자리가 HWP·HWPX 저장본과 같은지 본다.
+fn typing_before_shape_matches_saved(name: &str, mut doc: HwpDocument, logical: u32) {
+    let shape_position = |core: &DocumentCore| {
+        let paragraph = &core.document().sections[0].paragraphs[0];
+        paragraph
+            .controls
+            .iter()
+            .zip(paragraph.control_text_positions())
+            .find_map(|(control, position)| {
+                matches!(control, Control::Shape(_)).then_some(position)
+            })
+    };
+    doc.insert_text_logical(0, 0, logical, "새").unwrap();
+    for (format, saved) in reopened(&doc) {
+        assert_eq!(
+            raw(&saved),
+            raw(&doc),
+            "{name} {format}: 메모리 문단 = 저장본"
+        );
+        assert_eq!(
+            shape_position(&saved),
+            shape_position(&doc),
+            "{name} {format}: 도형 자리"
+        );
+    }
+}
+
+fn shape_at(doc: &mut HwpDocument, offset: usize) {
+    doc.create_shape_control(&format!(
+        r#"{{"sectionIdx":0,"paraIdx":0,"charOffset":{offset},"width":3000,"height":2000,"horzOffset":0,"vertOffset":0,"treatAsChar":true,"textWrap":"Square"}}"#
+    ))
+    .unwrap();
+}
+
+fn blank_doc(text: &str) -> HwpDocument {
+    let mut doc = HwpDocument::create_empty();
+    doc.create_blank_document().unwrap();
+    doc.insert_text_native(0, 0, 0, text).unwrap();
+    doc
+}
+
+#[test]
+fn typing_before_an_inline_shape_after_a_link_end_keeps_raw_slots() {
+    // 도형 바로 앞에 치면 "개체 앞 넣기" 갈래가 글을 개체 앞에 둔다. 그 자리에서 끝나는 링크의 끝 표지와 개체보다 앞선
+    // 빈 링크의 끝 표지(컨트롤이 아님)를 세지 않아, 글이 원시 축에서 링크 안(끝 표지 앞)에 들어가 저장본과 원시 위치가
+    // 한 표지만큼 어긋났다.
+    // 글이 빈 문단의 빈 링크 + 도형
+    let mut doc = blank_doc("링크");
+    link(&mut doc, 0, 2);
+    shape_at(&mut doc, 2);
+    doc.delete_text_native(0, 0, 0, 2).unwrap();
+    assert_eq!(links(&doc), vec![(0, (0, 0))]);
+    typing_before_shape_matches_saved("빈 문단의 빈 링크", doc, 0);
+    // 앞 글 + 빈 링크 + 도형
+    let mut doc = blank_doc("앞링크");
+    link(&mut doc, 1, 3);
+    shape_at(&mut doc, 3);
+    doc.delete_text_native(0, 0, 1, 2).unwrap();
+    assert_eq!(links(&doc), vec![(0, (1, 1))]);
+    typing_before_shape_matches_saved("앞 글 + 빈 링크", doc, 1);
+    // 글이 있는 링크의 끝 = 도형 자리
+    let mut doc = blank_doc("앞링크");
+    link(&mut doc, 1, 3);
+    shape_at(&mut doc, 3);
+    typing_before_shape_matches_saved("링크 끝 = 도형 자리", doc, 3);
+}
+
+#[test]
+fn typing_before_table_with_following_empty_link_keeps_both_field_slots() {
+    let mut doc = blank_doc("");
+    doc.insert_text_logical(0, 0, 0, "나한입력").unwrap();
+    doc.create_table_native(0, 0, 14, 2, 2).unwrap();
+    doc.replace_body_text_local_native(0, 2, 0, 0, "나가")
+        .unwrap();
+    doc.create_table_native(0, 2, 1, 2, 2).unwrap();
+    doc.insert_hyperlink_native(&HyperlinkTarget::body(0, 5), 0, 1, URI)
+        .unwrap();
+    doc.merge_paragraph_native(0, 1).unwrap();
+    doc.delete_range_native(0, 3, 0, 4, 3, None).unwrap();
+    doc.delete_range_native(0, 2, 1, 3, 3, None).unwrap();
+    doc.merge_paragraph_native(0, 1).unwrap();
+    assert_eq!(links(&doc), vec![(1, (0, 0))]);
+    assert!(doc.document().sections[0].paragraphs[1].text.is_empty());
+    doc.replace_body_text_local_native(0, 1, 0, 0, "한집")
+        .unwrap();
+    assert_eq!(links(&doc), vec![(1, (2, 2))]);
+    for (format, saved) in reopened(&doc) {
+        assert_eq!(links(&saved), links(&doc), "{format}: empty link survives");
+        let bytes = if format == "HWP" {
+            saved.export_hwp_native()
+        } else {
+            saved.export_hwpx_native()
+        }
+        .unwrap();
+        let again = DocumentCore::from_bytes(&bytes).unwrap();
+        assert_eq!(links(&again), links(&doc), "{format}: repeated save");
+    }
+}
+
+#[test]
+fn typing_before_an_inline_shape_at_a_click_here_field_is_unchanged() {
+    // 비적용: 누름틀은 경계에 친 글을 품으므로 개체 앞 넣기에서 그 끝 표지를 글 앞에 두지 않는다.
+    let mut doc = blank_doc("앞");
+    doc.insert_click_here_field_at(0, 0, 1, "안내", "", "f", true)
+        .unwrap();
+    shape_at(&mut doc, 1);
+    typing_before_shape_matches_saved("빈 누름틀", doc, 1);
+    let mut doc = blank_doc("앞");
+    doc.insert_click_here_field_at(0, 0, 1, "안내", "", "f", true)
+        .unwrap();
+    doc.insert_text_native(0, 0, 1, "값").unwrap();
+    shape_at(&mut doc, 2);
+    typing_before_shape_matches_saved("누름틀 끝 = 도형 자리", doc, 2);
 }

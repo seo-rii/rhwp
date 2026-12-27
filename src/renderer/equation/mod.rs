@@ -9,6 +9,7 @@
 
 mod accent_outline;
 mod advance_contract;
+mod arrow_head_outline;
 pub mod ast;
 mod box_types;
 mod brace_outline;
@@ -47,6 +48,7 @@ pub mod parser;
 pub(crate) mod produced_frame;
 mod radical_line_frame;
 pub(crate) mod radical_outline;
+mod relation_arrow_outline;
 mod relation_outline;
 mod round_stretch;
 mod stored_alignment_metrics;
@@ -99,19 +101,24 @@ pub(crate) fn uses_original_hft_glyphs(layout: &layout::LayoutBox) -> bool {
 pub(crate) fn publish_original_hft_print_line(
     equation: &mut crate::renderer::render_tree::EquationNode,
 ) {
-    let value = &mut equation.layout_box;
-    let fs = value.font_size;
-    if legacy_glyphs::is_line(value, fs) {
-        if let Some((height, _)) = layout::legacy_logical_frame(value, fs) {
-            // HFT 논리 줄의 높이는 기존 측정 프레임이 소유한다. glyph의
-            // 자연 text 기준선(80%)과 저장 호스트의 84% 기준선을 구분한다.
-            value.y += height * 0.8 - value.baseline;
-            // Native/Canvas가 읽는 layout과 SVG/PDF가 읽는 표시 조각을
-            // 같은 원점에서 함께 발행한다. 캐시된 이전 SVG를 남기지 않는다.
-            equation.svg_content =
-                svg_render::render_equation_svg(value, &equation.color_str, equation.font_size);
-        }
+    // 2024 인쇄는 모든 수식을 방문한다. 구형 단일 글줄의 원점을 바꿀 때만
+    // 이 노드의 배치 상자를 캐시에서 분리한다.
+    let shared = equation.layout_box.as_ref();
+    let fs = shared.font_size;
+    if !legacy_glyphs::is_line(shared, fs) {
+        return;
     }
+    let Some((height, _)) = layout::legacy_logical_frame(shared, fs) else {
+        return;
+    };
+
+    let value = std::sync::Arc::make_mut(&mut equation.layout_box);
+    // HFT 논리 줄의 높이는 기존 측정 프레임이 소유한다. glyph의
+    // 자연 text 기준선(80%)과 저장 호스트의 84% 기준선을 구분한다.
+    value.y += height * 0.8 - value.baseline;
+    // Native/Canvas와 SVG/PDF에 같은 원점으로 조정한 결과를 발행한다.
+    equation.svg_content =
+        svg_render::render_equation_svg(value, &equation.color_str, equation.font_size).into();
 }
 
 /// 수식 스크립트와 BaseUnit에서 레이아웃이 소비할 intrinsic HWPUNIT 크기를 계산한다.
@@ -150,10 +157,34 @@ pub(crate) fn flow_metrics_hwp(equation: &crate::model::control::Equation) -> (u
     cache::flow_metrics(equation, compute_flow_metrics_hwp)
 }
 
+// 한 줄인 구형 수식은 저장된 전진과 높이가 호스트 글줄을 소유한다.
+// 여러 줄은 한글 2024에서만 같은 선언 상자를 쓴다. 2020·2022는
+// 자연 폭으로 앞 공백과 수식의 줄 소속을 다시 정한다.
+fn retains_implicit_frame(equation: &crate::model::control::Equation, node: &ast::EqNode) -> bool {
+    equation
+        .implicit_source_frame
+        .as_ref()
+        .is_some_and(|source| {
+            source.signature == equation.declared_frame_signature()
+                && layout::supports_implicit_legacy(node, !source.legacy_layout)
+        })
+}
+
+fn declared_flow_metrics(equation: &crate::model::control::Equation) -> (u32, u32, i32) {
+    (
+        equation.common.width,
+        equation.common.height,
+        (equation.common.height as i32).saturating_mul(i32::from(equation.baseline)) / 100,
+    )
+}
+
 fn compute_flow_metrics_hwp(equation: &crate::model::control::Equation) -> (u32, u32, i32) {
     if !equation.common.size_protect && equation.uses_implicit_legacy_font() {
         let ast = document_script::parse(equation);
-        if layout::supports_implicit_legacy(&ast) {
+        if retains_implicit_frame(equation, &ast) {
+            return declared_flow_metrics(equation);
+        }
+        if layout::supports_implicit_legacy(&ast, true) {
             let frame = layout::EqLayout::for_equation(equation, super::DEFAULT_DPI).layout(&ast);
             return (
                 super::px_to_hwpunit(frame.width, super::DEFAULT_DPI).max(1) as u32,
@@ -165,11 +196,7 @@ fn compute_flow_metrics_hwp(equation: &crate::model::control::Equation) -> (u32,
     if declared_frame::retains_unpositioned_host_frame(equation)
         || equation.retains_legacy_source_frame()
     {
-        return (
-            equation.common.width,
-            equation.common.height,
-            (equation.common.height as i32).saturating_mul(i32::from(equation.baseline)) / 100,
-        );
+        return declared_flow_metrics(equation);
     }
     if let Some(intrinsic) = layout::EqLayout::legacy_flow_layout(equation, super::DEFAULT_DPI) {
         return (
@@ -275,6 +302,14 @@ fn simple_math_frame_metrics(
     equation: &crate::model::control::Equation,
     include_current: bool,
 ) -> Option<(u32, u32, i32)> {
+    cache::frame_metrics(equation, include_current, compute_simple_math_frame_metrics)
+}
+
+fn compute_simple_math_frame_metrics(
+    equation: &crate::model::control::Equation,
+    include_current: bool,
+) -> Option<(u32, u32, i32)> {
+    crate::diagnostics::perf_counters::record_equation_frame_layout();
     // A valid legacy logical frame is shared by flow and HFT paint. Modern
     // simple-math cache normalization must not replace that stored owner;
     // editing refreshes the legacy frame before this query is called.
@@ -311,6 +346,13 @@ fn simple_math_frame_metrics(
     let (height, baseline) = font_frame.unwrap_or((intrinsic.height, intrinsic.baseline));
     let height = super::px_to_hwpunit(height, super::DEFAULT_DPI).max(1) as u32;
     if equation.common.height < height || (!include_current && equation.common.height == height) {
+        return None;
+    }
+    // 원본의 선언 높이가 논리 글꼴 프레임과 한 격자 이내로만 차이나면
+    // 이미 성립하는 호스트 줄 예약을 줄이지 않는다. 큰 낡은 상자는 종전처럼 재계산한다.
+    if declared_frame::has_unpositioned_source_frame(equation)
+        && equation.common.height.saturating_sub(height) <= 75
+    {
         return None;
     }
     // 높이가 무효여도 미지원 구조의 폭까지 무효라고 추정하지 않는다.
@@ -475,11 +517,14 @@ pub(crate) fn inline_baseline_px(
 }
 
 /// 수식 노드가 소비하는 paint 조각. 측정 재생과 실제 paint가 같은 값을 공유한다.
+///
+/// [#10177] 배치 상자와 SVG 조각은 크고 배치가 고치지 않는다. 캐시에서 꺼낼 때도, 노드를
+/// 복제할 때도 복제하지 않도록 나눠 쓴다.
 #[derive(Debug, Clone)]
 pub(crate) struct PaintParts {
-    pub(crate) layout_box: layout::LayoutBox,
+    pub(crate) layout_box: std::sync::Arc<layout::LayoutBox>,
     pub(crate) color_str: String,
-    pub(crate) svg_content: String,
+    pub(crate) svg_content: std::sync::Arc<str>,
 }
 
 /// 문서 스크립트를 paint 원점까지 배치한 상자와 SVG 조각으로 만든다.
@@ -497,9 +542,9 @@ fn compute_paint_parts(equation: &crate::model::control::Equation, dpi: f64) -> 
         super::hwpunit_to_px(equation.font_size as i32, dpi),
     );
     PaintParts {
-        layout_box,
+        layout_box: std::sync::Arc::new(layout_box),
         color_str,
-        svg_content,
+        svg_content: svg_content.into(),
     }
 }
 
@@ -511,9 +556,29 @@ pub(crate) fn layout_for_paint(
     dpi: f64,
 ) -> layout::LayoutBox {
     let mut result = layout::EqLayout::for_equation(equation, dpi).layout(ast);
-    if declared_frame::retains_unpositioned_host_frame(equation) {
-        // 호스트의 기준선은 선언 상자를 배치한다. 상자 안의 자연 표시 원점을
-        // 같은 기준선에 다시 맞추면 예약 높이가 큰 수식의 글리프가 내려간다.
+    if retains_implicit_frame(equation, ast) {
+        legacy_coordinate_plane::project_implicit_rows(
+            &mut result,
+            super::hwpunit_to_px(equation.common.width as i32, dpi),
+        );
+        return result;
+    }
+    if (declared_frame::retains_unpositioned_host_frame(equation)
+        || ((declared_frame::has_unpositioned_source_frame(equation)
+            // 독립 한컴 재저장·Print의 작은 4·6px 글줄도 선언 상자 안에서
+            // 자연 원점부터 표시한다. 원본 줄이 이미 계산된 경우에도 동일하다.
+            || matches!(font_frame_metrics::logical_size_at_dpi(result.font_size, dpi), Some(4 | 6)))
+            && equation.uses_hyhwpeq_font()
+            && equation.common.treat_as_char
+            && is_simple_box_expression(&result)
+            && equation.common.height > equation.font_size
+            && flow_metrics_hwp(equation) == declared_flow_metrics(equation)))
+        && (equation.common.size_protect
+            || result.width <= super::hwpunit_to_px(equation.common.width as i32, dpi))
+    {
+        // 표시를 담는 선언 상자는 자연 원점을 보존한다. 반대로 현재 수식
+        // 전진도 수용하지 못하는 저장 상자는 표시 기준선의 근거가 아니다.
+        // 호스트 예약은 그대로 두고 일반 기준선 투영으로 표시만 정렬한다.
         return result;
     }
     let fs = super::hwpunit_to_px(equation.font_size as i32, dpi);
@@ -535,6 +600,74 @@ pub(crate) fn layout_for_paint(
         // bbox는 이미 저장 예약 프레임의 기준선으로 배치됐다. 자연 glyph를
         // 본문 기준선에 다시 맞추면 큰 예약 프레임 안의 위쪽 배치가 사라진다.
         return result;
+    }
+    // The editor's unmeasured compound frames use a nominal 85% host
+    // baseline. Hancom Print paints their math at the natural frame origin;
+    // the nominal percentage only reserves the inline line. Confirm the
+    // producer's complete frame before using this contract.
+    let leading_integral = matches!(&result.kind, layout::LayoutKind::Row(items)
+        if items.first().is_some_and(|item| matches!(&item.kind,
+            layout::LayoutKind::SubSup { base, .. }
+                if matches!(&base.kind, layout::LayoutKind::MathSymbol(symbol) if symbol == "∫"))));
+    let has_multiline_lower_script = |node: &ast::EqNode| {
+        matches!(node.ungrouped(), ast::EqNode::SubSup { sub, .. }
+            if matches!(sub.ungrouped(), ast::EqNode::Row(items)
+                if items.iter().any(|item| matches!(item, ast::EqNode::Newline))))
+    };
+    let multiline_lower_script = match ast.ungrouped() {
+        ast::EqNode::Row(items) => items.iter().any(has_multiline_lower_script),
+        node => has_multiline_lower_script(node),
+    };
+    if equation.uses_hyhwpeq_font()
+        && equation.common.treat_as_char
+        && !equation.common.size_protect
+        && equation.baseline == 85
+        && (leading_integral || !is_simple_box_expression(&result))
+        && {
+            let (width, height, baseline) = flow_metrics_hwp(equation);
+            let (_, _, declared_baseline) = declared_flow_metrics(equation);
+            width == equation.common.width
+                && height == equation.common.height
+                && baseline.abs_diff(declared_baseline) <= 1
+        }
+        && (multiline_lower_script
+            || (equation.common.width, equation.common.height)
+                == intrinsic_size_hwp(&equation.script, equation.font_size))
+    {
+        // When the producer's nominal frame starts with a two-limit integral,
+        // its generic baseline is the large operator's baseline, not the
+        // ordinary math run's baseline. Hancom 2020 and 2024 both preserve the
+        // nominal frame and paint the body at its mathematical axis.
+        if leading_integral {
+            let producer = layout::EqLayout::new(fs).layout(ast);
+            result.y = producer.baseline - fs * layout::AXIS_HEIGHT - result.baseline;
+        }
+        return result;
+    }
+    // FROM/TO limit notation can retain an operator-only saved HWP frame.
+    // Hancom paints the two-limit expression from the natural frame origin
+    // even when its upper/lower limits exceed that nominal inline box.
+    let first = match ast.ungrouped() {
+        ast::EqNode::Row(items) => items.first().map(ast::EqNode::ungrouped),
+        node => Some(node),
+    };
+    if equation.uses_hyhwpeq_font()
+        && equation.common.treat_as_char
+        && !equation.common.size_protect
+        && matches!(first, Some(ast::EqNode::BigOp { symbol, sub: Some(_), sup: Some(_) })
+            if symbol == "∑" || symbol == "∏")
+        && result.height > super::hwpunit_to_px(equation.common.height as i32, dpi)
+        && document_script::contains_command_candidate(&equation.script, b"FROM")
+        && document_script::contains_command_candidate(&equation.script, b"TO")
+    {
+        let tokens = document_script::tokenize(&equation.script);
+        if ["FROM", "TO"].iter().all(|name| {
+            tokens.iter().any(|token| {
+                token.ty == tokenizer::TokenType::Command && token.value.eq_ignore_ascii_case(name)
+            })
+        }) {
+            return result;
+        }
     }
     result.y = inline_baseline_px(equation, &result, dpi) / scale - result.baseline;
     result

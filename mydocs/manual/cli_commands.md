@@ -305,8 +305,12 @@ HWP/HWPX → SVG.
 - `--profile <프로필>` — layer 출력 프로필(공통 옵션 참조). 생략 시에도
   `render_page_svg_native`가 `RenderProfile::Screen`의 `PageLayerTree`를 직접 재생한다.
   인쇄 등가 산출물이 필요하면 `--profile print`(또는 `high-quality`)를 명시한다.
-  `--print-job-context <JSON 파일>`은 인쇄 프로필에서 문서의 자동 바닥글 설정을 재현한다.
+  `--print-job-context <JSON 파일>`은 인쇄 프로필에서 작업별 자동 바닥글과 그림 테두리 출력을 재현한다.
   JSON의 `fileName`에는 인쇄 작업의 파일명만, `printedAt`에는 시간대가 포함된 RFC 3339 일시를 넣는다.
+  한컴 인쇄본에서 폭 0의 실선 그림 테두리를 장치 한 픽셀 너비로 채우고 외곽선을 따로
+  긋지 않은 경우에는 선택 항목 `"fillOnlyHairlinePictureBorders": true`를 추가한다.
+  이 설정은 자동 바닥글이 꺼져 있어도 적용한다. 묶음 밖의 일반 그림에만 적용하며,
+  명시한 선 너비와 화면 출력은 유지한다. 생략하거나 `false`로 지정하면 기본 인쇄 방식을 쓴다.
   font style/embedding도 같은 screen layer tree를 소비하며, production routing은
   `RHWP_RENDER_PATH` 같은 환경변수로 legacy backend를 고르지 않는다.
   **제약**: `--font-style`/`--embed-fonts` 와 함께 사용할 수 없다(오류 종료).
@@ -326,8 +330,8 @@ HWP/HWPX → PNG(Skia raster, AI 파이프라인/VLM 연동). 상세: [export_pn
 - `--vlm-target <프리셋>` — claude / gpt4v-low / gpt4v-high(gpt4v) / gemini / qwen-vl(qwen) / llava
 - `--profile <프로필>` — **기본 `screen`**. 인쇄 비교에는 `--profile print`를 명시한다.
   Print에서는 편집 화면 안내문·미지정 그림 placeholder를 제외한다.
-- `--print-job-context <JSON 파일>` — `--profile print`에서 문서의 자동 바닥글을 재현한다.
-  인쇄 작업 정보의 JSON 형식은 위 SVG 명령과 같다.
+- `--print-job-context <JSON 파일>` — `--profile print`에서 작업별 자동 바닥글과 그림 테두리 출력을 재현한다.
+  필수 항목 `fileName`과 `printedAt`, 선택 항목 `fillOnlyHairlinePictureBorders`는 위 SVG 명령과 같다.
 - `--print-png-rgb555` — `--profile print`에서 JPEG로 전달하는 고색수 불투명 PNG에
   한컴 Print 장치의 RGB555 변환을 적용한다. 독립 인쇄에서 이 변환을 확인한 경우 지정한다.
 - `--compat 2022|2024` — 목표 한글 조판 세대. [조판 세대](#조판-세대-compat)
@@ -344,6 +348,20 @@ HWP/HWPX → PDF (svg2pdf + pdf-writer).
   SVG 변환은 `status`에 `embeddingEnabled`, `pathsRequested`, `pathsFallback`,
   `skippedSubsetError`를 기록한다. 특히 `pathsFallback` 쪽의 글자는 윤곽선으로 출력된다.
   Direct 변환에서 기록한 쪽의 상태는 `rendered`다.
+- `--font-observation prepare|final --json` (#6757)은 SVG 호환 PDF의 실제 글리프와 조판 폭을
+  연결한다. `prepare`는 PDF를 만들지 않으며 `-o`를 받지 않는다. `final`은 PDF를 저장하고
+  `fontObservation.pdfSha256`에 실제 산출물 해시를 기록한다. 두 모드의 `fontObservation`은
+  `schemaVersion: 1`, `stage`, `backend`, `pages`를 포함한다. `pages[].pageIndex`는 0부터
+  시작한다. 각 `records[]` 항목의 `source`와 `layoutMetric`은 원문 위치와 폭 근거이며
+  `paint.programSha256`, `faceIndex`, `glyphId`는 실제 usvg 글꼴 프로그램, face와 원래 글리프다.
+  글자당 하나의 글리프를 확인할 수 있는 쪽만 지원한다. 한 쪽에서 4096자를 초과하거나
+  추적 누락, 공백 생략, 다대일 결합, 글꼴 바이트 누락, 대체 재시도 또는 쪽 누락이 있으면
+  관측 없이 실패한다. Direct PDF와 윤곽선 전용 내보내기는 사용할 수 없다.
+  예시 명령은 `rhwp export-pdf input.hwpx --font-observation final --json -o result.pdf`다.
+- `--backend direct --preflight`는 선택한 쪽의 정적 지원 범위를 검사한다. `--json`을
+  함께 주면 `issues`에 원본 쪽 번호, 노드·연산 위치와 사유가 담긴다. 검사를 모두
+  통과하면 종료 코드 0, 문제가 있거나 검사 한도에 도달하면 1이다. 이 모드에서는
+  출력 파일을 지정할 수 없다. 글꼴 공급과 이미지 디코딩은 실제 내보내기에서 확인한다.
 - 일부 쪽만 SVG PDF에 기록하면 파일을 보존하고 종료 코드 1을 반환한다. JSON에서는
   `exportStatus: "partial"`과 생략한 쪽의 `outputPage: null`을 확인할 수 있다.
   전체 쪽을 기록하면 `exportStatus`는 `complete`다. PDF 생성 자체가 실패하면 stdout은 비운다.
@@ -1252,6 +1270,10 @@ rhwp armor 편람.hwp --json | jq '{clean, signalCount, nonce: .safety.nonce}'
   - `ambiguous` — 순번 없이 준 이름이 **여러 곳에 해당**할 때 `{name, matched, total}` 로 보고한다.
     이 신호가 없으면 소비자가 "14개 중 1개만 채운 문서"를 완성본으로 오판한다.
   - `output`/`outputFormat` 은 실제 저장했을 때만 실린다(`--dry-run` 이면 없음).
+- 같은 범위를 감싸는 누름틀이나 `이름`과 `이름[0]`에 서로 다른 값을 요청하면 마지막 입력이
+  앞의 값을 바꿀 수 있다. 채운 뒤 각 이름과 순번의 값이 그대로 남았는지 확인한다. 값이 충돌하면
+  해당 키를 알리고 출력 파일을 쓰지 않는다. `--dry-run`도 메모리에서 같은 검사를 한다.
+  `batch fill`은 충돌한 행에 오류를 기록하고 다음 행을 계속 처리한다.
 - **실패 시 원본 불변**: 필드 설정이 하나라도 실패하면 출력 파일을 쓰지 않고 종료 코드 1.
 - 종료 코드는 §종료 코드 계약 (없는 파일·직렬화/쓰기 실패 1 · 인자/JSON 오류 2)
 
@@ -1286,6 +1308,12 @@ rhwp search 개정본.hwp "2025년" --json | jq .matchCount     # → 0 이어�
 누름틀 없는 표 양식도 발견 → 기록 → 재독 검증을 하나의 주소로 닫는다.
 
 - `--table`/`--row`/`--col` — 본문 최상위 표의 0-based 격자 좌표
+- 칸 안의 표(#9587) — `--table` 에 `표/행,열/안쪽 표` 를 이어 쓴다. `3/1,2/0` 은 표 3 의 (1,2)
+  칸에 든 안쪽 표 0 이고, `--row`/`--col` 은 그 안쪽 표의 좌표다. 더 깊으면 `3/1,2/0/0,0/1` 처럼
+  잇는다. 값은 `export-tables` 의 `index`, `cells[].row`·`col`, `cells[].nested[].index` 다.
+  안쪽 표 번호는 칸마다 0부터 다시 매겨지므로 그 번호만으로는 표를 가리킬 수 없다.
+  `--json` 봉투의 `table` 은 받은 주소 문자열이다. 칸 안 글상자에 든 표는 거절한다.
+  `insert-text-in-cell`·`delete-text-in-cell`·`split-paragraph-in-cell`·`merge-paragraph-in-cell` 도 같은 주소를 받는다.
 - `--text <문자열>` — 셀에 넣을 값. 빈 문자열은 비우기이며 줄바꿈·탭은 v1에서 허용하지 않는다.
 - `--keep-style` — 셀 안내문의 글자 모양을 유지한다. 기본은 검정·비이탤릭·비진하게로 기록해,
   제출용 양식의 파란 안내문 스타일을 실값이 상속하지 않게 한다 (#3391).
@@ -1300,9 +1328,9 @@ rhwp search 개정본.hwp "2025년" --json | jq .matchCount     # → 0 이어�
   - `--dry-run` 에서도 검사하므로 **파일을 만들기 전에** 알 수 있다.
   - 칸 폭은 `Cell.width` − 안여백, 글자 폭은 첫 문단 `CharShape.base_size` 기준 한글 전각·
     ASCII 반각 **근사**다(넘침 판정용이며 정밀 조판이 아니다). 실측 사례:
-    [편집 맞춤 검사](../report/edit_demo_fit_check/README.md).
+    [편집 맞춤 검사](../report/archives/edit_demo_fit_check/README.md).
 - 병합으로 덮인 칸은 앵커 좌표를 안내하며 exit 2로 끝난다. 격자 밖 좌표도 exit 2다.
-- 실패 시 원본은 불변이며, v1 범위는 본문 최상위 표와 셀 첫 문단이다.
+- 실패 시 원본은 불변이며, 범위는 본문 최상위 표와 그 칸 안의 표, 셀 첫 문단이다.
 
 ```bash
 # 발견 → 기록 → 재독 검증
@@ -1588,6 +1616,12 @@ rhwp edit insert-image 신청서_filled.hwp --image samples/images/moogung.jpg \
 ```
 
 ### `edit insert-picture <파일> --image <그림> [--section N --para N | --table N --row N --col N [--cell-para N]] [--offset N] [--width N] [--height N] [--x N] [--y N] [-o <출력>] [--dry-run] [--verify] [--json]`
+
+`insert-image`와 `insert-picture`는 모두 `--wrap front|behind|square|top-bottom|tight|through`로
+글 앞으로, 글 뒤로, 어울림, 자리 차지, 밀착, 관통을 선택한다. `--treat-as-char`는 글자처럼
+취급을 켠다. 두 옵션은 독립적이며 생략하면 삽입 방식의 기본 배치를 쓴다.
+MCP에서는 각각 `wrap`, `treatAsChar`로 전달한다.
+
 문단 좌표에 **본문 그림**을 끼운다. `insert-image` 는 도장·서명용 쪽 좌표(용지 기준 floating)
 축이고, 이 명령은 `search` 와 같은 구역·문단·문자 오프셋에 코어 `insert_picture_native` 만
 배선한다. 새 편집 로직은 없다. 그림 바이트는 파일 그대로 넘긴다.
@@ -1604,7 +1638,7 @@ rhwp edit insert-image 신청서_filled.hwp --image samples/images/moogung.jpg \
   `section`·`paragraph`·`ctrl` 을 `set-picture`·`delete-picture` 에 그대로 넘긴다. `--dry-run`
   이면 그림을 넣지 않으므로 `ctrl` 은 `null` 이다. 표 칸에 넣으면 `section`·`paragraph` 는 표를
   담은 본문 문단이고, `table`·`row`·`col`·`cellPara` 와 칸 문단 안 번호 `cellCtrl` 을 싣는다. 이때
-  `ctrl` 은 `null` 이다(본문 문단 기준 번호가 아니므로 `set-picture` 에 넘기지 않는다).
+  `ctrl` 은 `null`이다. 칸 속성 변경은 같은 칸 주소와 `cellCtrl`을 `--ctrl`로 전달한다.
 
 ```bash
 rhwp edit insert-picture 공문.hwp --image assets/logo/logo-16.png \
@@ -1620,10 +1654,25 @@ rhwp edit insert-picture 공문.hwp --image assets/logo/logo-16.png \
 rhwp edit delete-picture 그림본.hwp --section 0 --para 0 --ctrl 0 -o 지움.hwp --json
 ```
 
-### `edit set-picture <파일> --section N --para N --ctrl N --props <JSON> [-o <출력>] [--dry-run] [--verify] [--json]`
-본문 그림 속성을 바꾼다. 코어 `set_picture_properties_native`. `--section`/`--para`/`--ctrl`/
-`--props` 필수. 인덱스는 문서를 스캔해 Picture 컨트롤을 고르거나 `insert-picture --json` 결과의
-`section`·`paragraph`·`ctrl` 을 쓴다. `--props` 예:
+### `edit replace-image <파일> --image <그림> --ctrl N (--section N --para N | --table N --row N --col N [--cell-para N]) [-o <출력>] [--dry-run] [--verify] [--json]`
+
+기존 본문 또는 표 칸 그림의 이미지 바이트를 교체한다. 그림 틀의 크기, 위치, 글자처럼 취급 여부,
+소속, 테두리, 캡션과 z-순서를 유지한다. 자르기 범위와 원본 픽셀 크기는 새 이미지 전체에 맞춘다.
+PNG·JPEG·BMP·TIFF를 지원하며 이미지 형식은 파일 내용으로 판정한다. 표 칸 주소는
+`insert-picture`와 같고, `--ctrl`은 해당 칸 문단의 컨트롤 번호다.
+
+```bash
+rhwp edit replace-image 신청서.hwpx --section 0 --para 5 --ctrl 0 --image 확인증.png -o completed.hwpx --verify
+rhwp edit replace-image 신청서.hwp --table 0 --row 1 --col 0 --ctrl 0 --image 확인증.png -o completed.hwp --verify
+```
+
+MCP의 `hwp_replace_image`와 Rust의 `assign_picture_image_native`도 같은 그림 교체 경로를 사용한다.
+
+### `edit set-picture <파일> (--section N --para N | --table N --row N --col N [--cell-para N]) --ctrl N --props <JSON> [-o <출력>] [--dry-run] [--verify] [--json]`
+본문 또는 표 칸 그림 속성을 바꾼다. `--ctrl`과 `--props`는 필수다. 본문은 `--section`과
+`--para`를, 칸은 `--table`·`--row`·`--col`과 선택적인 `--cell-para`(기본 0)를 쓴다.
+두 주소는 함께 쓸 수 없다. 번호는 0부터 시작한다. 칸 안에서는 `--ctrl`에 `cellCtrl`을 쓴다.
+`--props` 예:
 `{"brightness":50}`, `{"treatAsChar":true}`, `{"textWrap":"TopAndBottom","horzAlign":"Center"}`.
 
 `--props` 는 JSON 객체여야 하고, 아래 키와 값만 받는다. 모르는 키나 허용하지 않는 값이 하나라도
@@ -1754,7 +1803,7 @@ rhwp edit ungroup-shape 묶음.hwp --section 0 --para 0 --ctrl 0 -o 풀림.hwp -
 - 앞뒤가 숫자면 더 긴 토큰의 일부로 보고 버린다(계좌번호 안의 16자리 부분열 오인 방지).
 - **02 외 지역번호, 13·14·19자리 카드, 여권번호·계좌번호는 v1 범위 밖**이다 — 체크섬이
   없거나 문서번호와 구별할 근거가 없어 보수적 판정이 불가능하다. 근거와 확장 조건은
-  [처리 기록](../report/task_m100_redact/README.md)에 있다.
+  [처리 기록](../report/archives/task_m100_redact/README.md)에 있다.
 
 **원본 보호** — `-o` 도 `--in-place` 도 없으면 **실행하지 않는다**(exit 2). 다른 `edit`
 명령과 달리 `_redacted.hwp` 같은 기본 이름도 만들지 않는다. `-o` 가 원본 자신을 가리켜도
@@ -1834,7 +1883,7 @@ rhwp edit sanitize 배포본.hwp -o /tmp/재확인.hwp --json | jq .removedCount
 - `--output-password <값>` / `--output-password-stdin` — 출력 HWP5에 비밀번호를 설정한다.
   암호 출력은 HWPX→HWP adapter를 적용한 뒤 저장한다.
 
-### `extract-pages <입력> <출력.hwp> --from N --to M [--json]` (#3565)
+### `extract-pages <입력> <출력.hwp|.hwpx> --from N --to M [--json]` (#3565)
 지정한 쪽 범위만 남겨 저장한다. **대형 문서의 결함을 이분법으로 좁히기 위한 진단 도구**다
 (387쪽 문서가 저장 후 한컴에서 열리지 않을 때 절반씩 잘라 재현 여부를 본다).
 - **`--from`/`--to` 는 1 기준이다** (첫 쪽이 1). rhwp 의 다른 쪽 축(`-p`,
@@ -1844,9 +1893,8 @@ rhwp edit sanitize 배포본.hwp -o /tmp/재확인.hwp --json | jq .removedCount
 - 쪽 단위로 자르되 **문단 단위로** 지운다. 여러 쪽에 걸친 문단은 한 쪽이라도 범위 안이면 남긴다.
 - 결과 쪽수가 요청 범위와 정확히 같지 않을 수 있다(잘라 낸 뒤 레이아웃이 다시 흐른다).
   목적은 **재현 최소화**이지 정밀한 페이지 오려내기가 아니다.
-- 구역·DocInfo·BinData 는 그대로 남는다. 그 축들을 떼어 내려면
-  [`tools/hwp_open_bisect/`](../../tools/hwp_open_bisect/README.md) 를 쓴다.
-- `--json` — 결과 요약(원본/추출 후 쪽수, 남긴·지운 문단 수)을 JSON 한 줄로 출력한다.
+- 범위 밖 구역과 참조하지 않는 BinData는 제거한다. 입력 형식을 유지하며, HWPX 입력에 `.hwp` 출력을 지정하면 경고 후 HWP5로 저장한다.
+- `--json` — 결과 요약(원본/추출 후 쪽수·구역 수, 남긴·지운 문단 수, `outputFormat`)을 JSON 한 줄로 출력한다.
 
 ### `export-hwpx <입력.hwp|.hwpx> [출력.hwpx] [--verify] [--verify-pages] [--output-password-stdin]` (#1868, #1638)
 HWP 문서를 HWPX(ZIP+XML)로 변환 저장. `convert`(배포용 해제)와 별개의 포맷 변환 명령.
@@ -1858,15 +1906,20 @@ HWP 문서를 HWPX(ZIP+XML)로 변환 저장. `convert`(배포용 해제)와 별
 - 출력 생략 시 입력과 같은 폴더에 `<입력 stem>.hwpx`. 입력==출력 경로면 거부(원본 보호).
 - `--verify` — 변환 후 산출물을 재파싱하여 원본 IR과 산출물 IR 차이를 검출한다.
   차이가 있으면 산출물은 남기고 종료 코드 3으로 실패한다.
+  `imageAssets`는 저장본 그림의 manifest ID와 ZIP 자산을 별도로 검사한다.
+  `embeddedReferences`, `externalReferences`, `placeholderReferences`는 참조의 종류별 건수이며
+  `unresolvedReferences`는 해소되지 않은 참조 ID의 목록이다. 원본에서 이미 빠진 그림도
+  진단하며, IR 동일성 및 종료 코드 계약은 유지한다.
 - `--verify-pages` — 변환 전/후 렌더 페이지 수를 비교한다.
   불일치하면 산출물은 남기고 종료 코드 4로 실패한다.
 - `--output-password <값>` / `--output-password-stdin` — 출력 HWPX의 ODF encryption-data와
   AES-256-CBC/PBKDF2 보호를 설정한다.
 - `--json` (#3596): 변환·검증 봉투를 stdout 순수 JSON 으로.
-  `{"schemaVersion":"1.0","source","output","format":"hwpx","bytes","verify","verifyPages"}`
+  `{"schemaVersion":"1.0","source","output","format":"hwpx","bytes","verify","verifyPages","imageAssets"}`
   — `verify`/`verifyPages` 는 해당 옵션을 준 경우에만 객체(`{identical,diffCount}` /
   `{before,after,identical}`), 아니면 `null`. **종료 코드 계약은 무변경**: 차이가
   검출되면 봉투를 낸 뒤 exit 3/4 로 끝난다(`ir-diff --json` 과 같은 "판정은 데이터" 규약).
+  `imageAssets`는 `--verify`를 준 경우에만 진단 객체가 되고 검사 실패 시 `error`를 제공한다.
   재파싱 실패는 판정 불가이므로 stdout 을 비우고 기존 코드로 끝난다.
   `convert` 는 이 옵션을 받지 않는다(구현 없는 침묵 수용 방지, exit 2).
 - 더 넓은 시각 정합은 `tools/roundtrip_fidelity_harness.py` 또는 `render-diff`로 별도 대조한다.
@@ -2130,15 +2183,63 @@ HWP5 → IR → HWP5 roundtrip 무손실 검증(#1552). 재조립 `.rt.hwp` 와 
   `error` 레코드도 같은 카운트 키를 0으로 채운다. 자동화는 사람용 출력이 아니라 이 필드와 종료 코드로만
   판정한다.
 
-### `bench <파일...> | --batch <폴더> [-n <반복수>] [--tsv <출력.tsv>]`
-**단계별 처리 성능 계측** — parse / layout / render / serialize 를 워밍업 1회 후 N회(기본 3)
-반복하여 median(ms)으로 보고한다.
-- 단계: `parse`(바이트→IR, `parse_document`) · `layout`(=load−parse 근사) ·
-  `render`(전 페이지 SVG) · `serialize`(`serialize_hwpx`, 저장 비용).
-- 파일별 크기KB/쪽수 + 단계별 median + total 표, 다파일 시 합계·쪽당 평균.
-- `--batch <폴더>` 재귀 전수(.hwp/.hwpx), `--tsv <경로>` 산출(부모 폴더 자동 생성).
-- **주의**: 절대 수치는 측정 머신·빌드(release/debug) 의존. 동일 환경 **상대 비교·재현**
-  지표로 해석(한컴 등 외부 기준 아님). release 빌드 권장.
+### `bench <파일...> | --batch <폴더> [-n <반복수>] [--stages] [--json] [--tsv <출력.tsv>]`
+
+문서 처리 단계별 중앙값을 밀리초로 측정한다. 같은 컴퓨터에서 글꼴·빌드 설정·입력·반복 수를 고정해
+변경 전후를 비교한다. 시간은 성능 회귀의 절대 합격선으로 사용하지 않는다.
+
+```sh
+cargo run --locked --release --bin rhwp --features native-skia -- bench samples/para-001.hwp -n 5 --json
+inputs=$(mktemp -d)
+cp samples/hwpx/korean-public-institutions/kmcc-meeting-results-2026.hwpx \
+   samples/hwp/korean-public-institutions/nifs-fisheries-climate-2024-script-free.hwp "$inputs/"
+rhwp bench --batch "$inputs" --stages --tsv "$inputs/bench.tsv"
+```
+
+- `-n` 또는 `--iters`로 워밍업 1회를 제외한 측정 횟수를 정한다. 기본 3회이며 0은 1회로 처리한다.
+  기본 네 단계는 먼저 문서를 한 번 연다. SVG와 HWPX 직렬화는 별도 워밍업을 하지 않는다.
+  추가 여섯 단계는 측정과 같은 순서를 한 번 실행한 뒤부터 기록한다.
+- `--batch`는 하위 폴더까지 `.hwp`·`.hwpx`를 대소문자 구분 없이 찾아 경로순으로 측정한다.
+  `batch` 명령이 표준 입력에서 경로를 받는 방식과 구분한다.
+- 기본 표와 `--tsv`는 파일 크기, 쪽 수, 네 단계와 합계를 표시한다. TSV는 HWPX 출력 크기도 기록한다.
+  `parse`는 입력 바이트를 문서 모델로 바꾸는 시간이다. `layout`은 `max(0, median(load) − median(parse))`로 추정한다.
+  `render`는 전쪽 SVG 렌더, `serialize`는 HWPX 직렬화다. `total`은 이 네 값의 합이다.
+- `--stages`는 아래 여섯 단계를 별도 표로 출력한다. `--json`은 이 단계들을 자동으로 포함한다.
+  기존 `total`과 TSV 열은 유지한다. 쪽별로 잰 값은 회차마다 전쪽을 합산한 뒤 회차 간 중앙값을 구한다.
+  워밍업과 각 측정 회차에서 화면·인쇄·편집용 문서를 따로 열며 이 열기 비용은 추가 단계에서 제외한다.
+
+| 측정값 | 측정 구간 |
+|---|---|
+| `layerTree` | 기존 SVG가 채운 캐시를 공유하지 않는 문서에서 각 쪽의 Screen 레이어 트리를 처음 생성한다. |
+| `layerJson` | 방금 만든 트리를 그림·글꼴 포함 기본 옵션으로 JSON 직렬화한다. |
+| `skiaRaster` | 같은 트리로 배율 1의 CPU RGBA 픽셀을 만든다. 쪽 사이에 렌더러를 재사용하고 PNG 인코딩은 제외한다. |
+| `directPdf` | 전쪽 Print 트리, 사전 검사와 링크 처리를 포함해 Direct PDF를 한 번 생성한다. 호환 PDF로 재시도하지 않는다. |
+| `hitTest` | 첫 지원 본문 위치의 캐럿을 미리 구한 뒤 높이 중앙에서 한 번 조회한다. 준비된 쪽 캐시를 사용한다. |
+| `insertText` | 매회 같은 본문 위치에 ‘가’를 한 번 삽입한다. 변경 확인은 타이머 밖에서 수행하며 문서를 저장하지 않는다. |
+
+#### `bench --json` 결과 읽기
+
+표준 출력에는 여러 파일도 한 줄의 JSON 객체로 담는다. `schemaVersion`은 `"1.0"`, `metric`은 `"median"`,
+`unit`은 `"ms"`다. `iterations`는 실제 반복 수, `warmups`는 제외한 워밍업 수, `nativeSkia`는 기능 활성 여부,
+`note`는 비교 조건과 조판 추정식이다. 공통 출처 표지는 `untrustedContent: false`와 `untrustedFields: []`다.
+
+`samples`의 각 원소는 입력 경로 `source`, 입력과 HWPX 직렬화 결과의 바이트 수 `inputBytes`·`hwpxBytes`,
+쪽 수 `pageCount`와 다음 측정 결과를 담는다.
+
+- `position`은 0부터 세는 `section`·`paragraph`와 `scalarOffset: 0`, `cellPath: []`인 본문 위치다.
+  지원하는 위치가 없으면 `null`이다.
+- `timings`는 위 네 값과 `total`, 추가 여섯 값이다. 미측정 값은 `null`이며 같은 이름으로 `unavailable`에서
+  사유를 찾는다. `kind`는 `nativeSkiaDisabled`, `noBodyPosition`, `unsupportedHit`, `directPdfPreflight` 중 하나다.
+  Direct PDF 사전 검사 거절에는 원본의 0 기준 쪽 번호 `sourcePage`와 사유 `reason`이 함께 실린다.
+- `work`는 워밍업을 제외한 회차 순서의 배열이다. 각 원소는 측정한 추가 단계 이름별로 그 구간의
+  작업 횟수를 담는다. 0은 관측한 횟수이며, 미측정 단계에는 키가 없다.
+  각 구간에서 쪽 트리 복사(`pageTreeCopies`), 레이어 트리 생성(`layerTreeBuilds`), 본문 조판 문단(`typesetParagraphs`),
+  셀 유닛 계산 문단(`cellUnitParagraphs`), 문서 스냅샷 생성(`documentSnapshots`)을 센다.
+  타일 재생 횟수는 Native worker의 `tileReplays`에서 확인한다.
+
+`--json --tsv`는 TSV를 별도 파일에 쓰며 표준 출력에 경로 안내를 섞지 않는다. 잘못된 인자는 종료 코드 2,
+한 건이라도 실제 처리 오류가 발생하거나 TSV 쓰기가 실패하면 1이며 두 경우 모두 표준 출력은 비어 있다.
+일부 파일만 성공하면 그 파일들의 TSV가 남을 수 있다. 미측정 사유만 있는 경우는 정상 종료한다.
 
 ---
 

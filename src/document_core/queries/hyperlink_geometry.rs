@@ -5,7 +5,7 @@ use crate::document_core::{hyperlink::HyperlinkTarget, DocumentCore};
 use crate::error::HwpError;
 use crate::model::{
     control::{Control, FieldType},
-    hyperlink::{classify_destination, command_uri},
+    hyperlink::{classify_destination, command_bookmark, command_uri},
 };
 use crate::paint::{GroupKind, LayerNode, LayerNodeKind, PageLayerTree, PaintOp, RenderProfile};
 use crate::renderer::{
@@ -22,21 +22,24 @@ pub struct PageHyperlink {
     pub start: usize,
     pub end: usize,
     pub uri: String,
+    /// 문서 내부 책갈피 링크의 대상 이름. 종류 필드로 판정하므로 `?`로 시작하는 웹 주소는 `None`이다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bookmark: Option<String>,
     pub rect: BoundingBox,
 }
 
 impl PageHyperlink {
     pub fn pdf_link(&self) -> PdfLink {
         PdfLink {
-            uri: pdf_target_uri(&self.uri).into_owned(),
+            uri: pdf_target_uri(&self.uri, self.bookmark.as_deref()).into_owned(),
             rect: self.rect,
         }
     }
 }
 
-/// The decoded Hancom Command uses a question mark for an in-document bookmark.
-fn pdf_target_uri(uri: &str) -> Cow<'_, str> {
-    match uri.strip_prefix('?') {
+/// An in-document bookmark link targets the named destination of its bookmark.
+fn pdf_target_uri<'a>(uri: &'a str, bookmark: Option<&str>) -> Cow<'a, str> {
+    match bookmark {
         Some(name) => Cow::Owned(format!("#{name}")),
         None => Cow::Borrowed(uri),
     }
@@ -49,7 +52,8 @@ impl DocumentCore {
         page: u32,
         profile: RenderProfile,
     ) -> Result<Vec<PageHyperlink>, HwpError> {
-        self.hyperlinks_in_layer_tree(&self.build_page_layer_tree_with_profile(page, profile)?)
+        let tree = self.build_page_layer_tree_shared_with_profile(page, profile)?;
+        self.hyperlinks_in_layer_tree(&tree)
     }
 
     /// 이미 생성한 출력 트리를 재사용한다. glyph sidecar와 fallback을 이중으로 세지 않는다.
@@ -322,7 +326,8 @@ impl DocumentCore {
                             continue;
                         }
                         let uri = command_uri(&field.command);
-                        if classify_destination(&pdf_target_uri(&uri)).is_none() {
+                        let bookmark = command_bookmark(&field.command);
+                        if bookmark.is_none() && classify_destination(&uri).is_none() {
                             continue;
                         }
                         // 보이지 않는 반복 셀 조각에는 클릭 영역을 만들지 않는다.
@@ -361,6 +366,7 @@ impl DocumentCore {
                                 start,
                                 end,
                                 uri,
+                                bookmark,
                                 rect,
                             });
                         }

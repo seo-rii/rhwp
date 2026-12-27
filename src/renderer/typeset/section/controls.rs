@@ -443,11 +443,23 @@ impl TypesetEngine {
                                     crate::renderer::float_placement::overflow_para_object_next_page_placement(
                                         ctrl,
                                         host_top,
+                    para.text.is_empty()
+                                            && para.controls.iter().all(|c| matches!(c, Control::ColumnDef(_) | Control::SectionDef(_) | Control::Picture(_)))
+                                            && paragraphs.get(para_idx + 1).is_some_and(|next| {
+                                                next.text.is_empty() && matches!(next.controls.as_slice(), [Control::Table(_)])
+                                            }),
                                         st.available_height(),
                                         self.dpi,
                                     )
                                 })
                             {
+                                let (placement, target_page) = st.place_with_deferred_frames(
+                                    paragraphs,
+                                    (para_idx, ctrl_idx),
+                                    placement,
+                                    styles,
+                                    self.dpi,
+                                );
                                 st.defer_stored_frame(
                                     crate::renderer::typeset::DeferredStoredFrameControl {
                                         following_body_para_index: None,
@@ -455,26 +467,28 @@ impl TypesetEngine {
                                         para_index: para_idx,
                                         control_index: ctrl_idx,
                                         placement,
-                                        target_page: None,
+                                        target_page,
                                     },
                                 );
                                 continue;
                             }
                         }
-                        let routed =
-                            if crate::renderer::pagination::is_routable_anchored_picture_or_shape(
-                                ctrl,
-                            ) {
-                                crate::renderer::pagination::find_inline_control_target_page(
-                                    &st.pages,
-                                    &st.current_items,
-                                    para_idx,
-                                    ctrl_idx,
-                                    para,
-                                )
-                            } else {
-                                None
-                            };
+                        let routed = match ctrl {
+                            // 수식의 원시 제어 슬롯을 저장/재조판 줄 경계에 투영한다.
+                            // ComposedParagraph.inline_controls의 line_index는 모든
+                            // 개체가 0인 미계산 값이므로 실제 소유 줄로 쓸 수 없다.
+                            Control::Equation(eq) if eq.common.treat_as_char => {
+                                crate::renderer::pagination::find_inline_control_target_page_with_storage(
+                                    &st.pages, &st.current_items, para_idx, ctrl_idx, para, storage,
+                                )?
+                            }
+                            _ if crate::renderer::pagination::is_routable_anchored_picture_or_shape(ctrl) => {
+                                crate::renderer::pagination::find_inline_control_target_page_with_storage(
+                                    &st.pages, &st.current_items, para_idx, ctrl_idx, para, storage,
+                                )?
+                            }
+                            _ => None,
+                        };
                         let item = PageItem::Shape {
                             para_index: para_idx,
                             control_index: ctrl_idx,
@@ -532,6 +546,34 @@ impl TypesetEngine {
                                 || (st.pages.len(), st.current_column)
                                     == (picture_host_origin.0, picture_host_origin.1))
                         {
+                            if let Some(placement) =
+                                crate::renderer::float_placement::trailing_picture_gap_placement(
+                                    para,
+                                    &paragraphs[para_idx + 1..],
+                                    ctrl_idx,
+                                    picture_host_origin.2,
+                                    self.dpi,
+                                )
+                                .filter(|p| {
+                                    p.occupied_bottom <= st.available_height()
+                                        && p.table_top >= st.current_height
+                                })
+                            {
+                                st.record_paragraph_float_placement_with_storage(
+                                    (para_idx, ctrl_idx),
+                                    placement,
+                                    storage,
+                                )?;
+                                st.add_visible_float_exclusion(
+                                    super::super::VisibleFloatExclusion {
+                                        para_index: para_idx,
+                                        table_index: None,
+                                        top: placement.table_top,
+                                        bottom: placement.occupied_bottom,
+                                    },
+                                );
+                                continue;
+                            }
                             let host_style = styles.para_styles.get(para.para_shape_id as usize);
                             if let Some(placements) =
                                 crate::renderer::float_placement::stored_picture_stack_before_host(
@@ -740,40 +782,34 @@ impl TypesetEngine {
                                     continue;
                                 }
                             }
-                        // footnote-tbox-01.hwpx 의 글상자 안 각주 본문이 페이지 하단 영역
-                        // 에 누락되는 결함 정정. engine.rs (legacy) 는 이미 처리하나
-                        // typeset.rs (main, default) 만 누락 — feedback_image_renderer_paths_separate.
+                        // 독립 글상자와 묶음 안 글상자 모두 같은 쪽의 각주 영역에 등록한다.
                         if let Control::Shape(shape_obj) = ctrl {
-                            if let Some(text_box) =
-                                shape_obj.drawing().and_then(|d| d.text_box.as_ref())
-                            {
-                                for (tp_idx, tp) in text_box.paragraphs.iter().enumerate() {
-                                    for (tc_idx, tc) in tp.controls.iter().enumerate() {
-                                        if let Control::Footnote(fn_ctrl) = tc {
-                                            if !st.pages.is_empty() {
-                                                st.record_current_footnote_with_storage(
-                                                    FootnoteRef {
-                                                        column_index: 0,
-                                                        number: fn_ctrl.number,
-                                                        source: FootnoteSource::ShapeTextBox {
-                                                            para_index: para_idx,
-                                                            shape_control_index: ctrl_idx,
-                                                            tb_para_index: tp_idx,
-                                                            tb_control_index: tc_idx,
-                                                        },
-                                                        fragment: None,
-                                                    },
-                                                    storage,
-                                                )?;
-                                                let fn_height = estimate_footnote_note_height(
-                                                    fn_ctrl, self.dpi,
-                                                );
-                                                st.add_footnote_height(fn_height);
-                                            }
-                                        }
+                            crate::renderer::pagination::visit_shape_textbox_footnotes(
+                                shape_obj,
+                                |textbox_index, tb_para_index, tb_control_index, note| {
+                                    if !st.pages.is_empty() {
+                                        st.record_current_footnote_with_storage(
+                                            FootnoteRef {
+                                                column_index: 0,
+                                                number: note.number,
+                                                source: FootnoteSource::ShapeTextBox {
+                                                    para_index: para_idx,
+                                                    shape_control_index: ctrl_idx,
+                                                    textbox_index,
+                                                    tb_para_index,
+                                                    tb_control_index,
+                                                },
+                                                fragment: None,
+                                            },
+                                            storage,
+                                        )?;
+                                        st.add_footnote_height(estimate_footnote_note_height(
+                                            note, self.dpi,
+                                        ));
                                     }
-                                }
-                            }
+                                    Ok(())
+                                },
+                            )?;
                         }
                         // Task #409 v2: 비-TAC TopAndBottom + vert=Para Picture/Shape 는
                         // layout 에서 picture_footnote.rs:356 의 `y_offset + total_height`
@@ -862,10 +898,18 @@ impl TypesetEngine {
                                             + h
                                             + mb
                                     });
+                                // 음수 오프셋으로 문단 위끝 위에 걸친 몫은 흐름을 밀지 않는다
+                                // (빈 host 위에 통째로 올라간 머리 배너는 0 — 다음 문단 저장 vpos 가
+                                // host 줄 바로 뒤다, `topbottom_picture_overhang_above_para_px`).
+                                let overhang =
+                                    crate::renderer::float_placement::topbottom_picture_overhang_above_para_px(
+                                        &pic.common,
+                                        self.dpi,
+                                    );
                                 // 호스트 글줄은 이미 current_height에 들어 있다. 문단
                                 // 앵커에서 계산한 실제 끝까지 남은 띠만 예약한다.
                                 let advance = source_end.or(band_end_above_line).map_or(
-                                    (h + mb - absorbed_host_line).max(0.0) + host_line,
+                                    (h + mb - overhang - absorbed_host_line).max(0.0) + host_line,
                                     |end| (end - st.current_height).max(0.0),
                                 );
                                 Some((h, advance, hl, hr))
@@ -903,20 +947,28 @@ impl TypesetEngine {
                             // [Task #1079] 파일 vpos 가 이미 그림 공간을 반영(그림 para 줄
                             // 앞 gap ≥ 그림 높이)하면 VPOS_CORR sync 가 그 공간을 따르므로
                             // pushdown 가산은 이중 계상. gap 이 그림 높이 미만(파일 vpos
-                            // 미반영, Task #409 계열)일 때만 가산.
-                            const PUSHDOWN_GAP_TOL_PX: f64 = 8.0;
-                            let already_accounted = para_idx > 0 && {
-                                let v_cur = para.line_segs.first().map(|s| s.vertical_pos);
-                                let prev_end = crate::renderer::stored_previous_flow_end_hu(
-                                    paragraphs, para_idx,
-                                );
-                                match (v_cur, prev_end) {
-                                    (Some(vc), Some(pe)) if vc > pe => {
-                                        hwpunit_to_px((vc - pe) as i32, self.dpi)
-                                            >= obj_h - PUSHDOWN_GAP_TOL_PX
-                                    }
-                                    _ => false,
+                            // 미반영, Task #409 계열)일 때만 가산. gap 이 개체의 오프셋 + 높이를
+                            // 담는지는 배치와 같은 공용 판정을 쓴다.
+                            let already_accounted = match ctrl {
+                                Control::Picture(pic) => {
+                                    crate::renderer::stored_gap_holds_own_topbottom_object(
+                                        paragraphs,
+                                        para_idx,
+                                        &pic.common,
+                                        obj_h,
+                                        self.dpi,
+                                    )
                                 }
+                                Control::Shape(s) => {
+                                    crate::renderer::stored_gap_holds_own_topbottom_object(
+                                        paragraphs,
+                                        para_idx,
+                                        s.common(),
+                                        obj_h,
+                                        self.dpi,
+                                    )
+                                }
+                                _ => false,
                             };
                             // [#6888] 자기 앵커보다 아래로 떨어진 개체는 뒤따르는
                             // 문단을 밀지 않는다 — 판별은 공용 헬퍼에 둔다(배치와
@@ -1088,6 +1140,13 @@ impl TypesetEngine {
             .para_styles
             .get(para.para_shape_id as usize)
             .map_or(0.0, |style| style.spacing_after);
+        let spacing_after = crate::renderer::float_placement::paragraph_float_closing_spacing_after(
+            (st.profile.hwp5_stored_pagination_layout() || st.profile.hwpx_stored_layout())
+                && !st.profile.session_edited(),
+            para,
+            paragraphs.get(para_idx + 1),
+            spacing_after,
+        );
         st.finish_paragraph_float_flow(para_idx, spacing_after);
 
         Ok(())

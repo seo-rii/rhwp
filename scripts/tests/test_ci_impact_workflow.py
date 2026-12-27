@@ -525,6 +525,8 @@ class CiImpactWorkflowTests(unittest.TestCase):
             "TEST_ARCHIVE_E_1_RESULT": "skipped",
             "LINT_RESULT": "skipped",
             "NATIVE_SKIA_RESULT": "skipped",
+            "APPKIT_REQUIRED": "false",
+            "APPKIT_RESULT": "skipped",
             "FRONTEND_UNIT_RESULT": "success",
             "FRONTEND_PACKAGE_RESULT": "skipped",
             "PROMOTION_RESULT": "skipped",
@@ -557,6 +559,50 @@ class CiImpactWorkflowTests(unittest.TestCase):
             with self.subTest(output=output):
                 self.assertIn(f"      {output}:", self.preflight)
                 self.assertIn(default, self.preflight)
+
+    def test_appkit_reference_paths_and_renames(self) -> None:
+        step = self._step("Collect CI impact input", self.preflight)
+        classifier = step[step.index("function affectsAppKit("):step.index("function writeInput(")]
+        cases = [
+            [{"filename": "apps/AppKit/Package.swift"}],
+            [{"filename": "apps/Shared/insert-palette.json"}],
+            [{"filename": "bindings/swift/Sources/Rhwp/Rhwp.swift", "status": "removed"}],
+            [{"filename": "bindings/Native/Cargo.toml"}],
+            [{"filename": "bindings/Native/src/session.rs"}],
+            [{"filename": "other.swift", "previous_filename": "apps/AppKit/main.swift"}],
+            [{"filename": "apps/Gtk/main.rs"}, {"filename": "bindings/Native/tests/test.py"}],
+            [{"filename": "apps/AppKitOther/main.swift"}, {"filename": "src/lib.rs"}],
+            [],
+        ]
+        result = subprocess.check_output(
+            ["node", "-e", classifier + "console.log(JSON.stringify(" +
+             json.dumps(cases) + ".map(affectsAppKit)))"], text=True,
+        )
+        self.assertEqual(json.loads(result), [True] * 6 + [False] * 3)
+        self.assertIn("input.forceFullReason === 'collection-error' || affectsAppKit(input.files)", step)
+
+    def test_appkit_runs_only_for_ready_devel_pr_and_cannot_publish(self) -> None:
+        output = next(line for line in self.preflight.splitlines() if "appkit_required:" in line)
+        for condition in ("github.event_name == 'pull_request'", "github.base_ref == 'devel'",
+                          "github.event.pull_request.draft != true", "steps.finalize.outputs.fast_pass != 'true'",
+                          "steps.collect-impact.outputs.appkit_required != 'false'"):
+            self.assertIn(condition, output)
+        job = self._job("appkit-reference")
+        for setting in ("if: needs.preflight.outputs.appkit_required == 'true'",
+                        "runs-on: macos-15", "contents: read", "persist-credentials: false",
+                        "--features native-skia-metal -- -C strip=none", "apps/AppKit/check.sh"):
+            self.assertIn(setting, job)
+        for forbidden in ("secrets.", "upload-artifact", "contents: write", "id-token: write"):
+            self.assertNotIn(forbidden, job)
+
+    def test_required_appkit_build_must_succeed(self) -> None:
+        aggregate = self._job("build-and-test")
+        self.assertIn("      - appkit-reference", aggregate)
+        self.assertIn("needs['appkit-reference'].result", aggregate)
+        for state in ("failure", "cancelled", "skipped", "success"):
+            with self.subTest(state=state):
+                result = self._run_aggregate(APPKIT_REQUIRED="true", APPKIT_RESULT=state)
+                self.assertEqual(result.returncode == 0, state == "success", result.stdout + result.stderr)
 
     def test_preflight_collects_only_new_sample_docs_for_security_sweep(self) -> None:
         collect = self._step("Collect CI impact input", self.preflight)
@@ -677,6 +723,36 @@ class CiImpactWorkflowTests(unittest.TestCase):
         self.assertIn("npm --prefix rhwp-studio run test", package)
         self.assertIn("npm --prefix rhwp-studio run build", package)
 
+    def test_npm_cache_is_shared_and_only_trusted_regression_can_save(self) -> None:
+        unit = self._job("frontend-unit-gates")
+        package = self._job("frontend-package-gates")
+        for job in (unit, package):
+            setup = self._step("Set up Node.js", job)
+            self.assertIn("package-manager-cache: false", setup)
+            self.assertNotRegex(setup, r"(?m)^ *cache:")
+            self.assertIn("npm config get cache", self._step("Resolve npm cache directory", job))
+            restore = self._step("Restore frontend npm cache", job)
+            self.assertIn("uses: actions/cache/restore@", restore)
+            self.assertLess(job.index("Restore frontend npm cache"), job.index("npm --prefix"))
+        self.assertNotIn("actions/cache/save@", unit)
+        inputs = self._step("Restore frontend npm cache", unit)
+        self.assertIn("with: &frontend-npm-cache", inputs)
+        self.assertIn("with: *frontend-npm-cache", self._step("Restore frontend npm cache", package))
+        self.assertIn("node-cache-${{ runner.os }}-x64-npm-", inputs)
+        self.assertEqual(re.findall(r"'([^']+/package-lock.json)'", inputs), [
+            f"{directory}/package-lock.json" for directory in
+            ("rhwp-studio", "rhwp-chrome", "rhwp-firefox", "rhwp-vscode", "scripts/frontend-metrics")
+        ])
+        save = self._step("Save frontend npm cache", package)
+        self.assertIn("uses: actions/cache/save@", save)
+        for step in (inputs, save):
+            self.assertIn("path: ${{ steps.npm_cache_dir.outputs.path }}", step)
+        self.assertIn("key: ${{ steps.npm_cache.outputs.cache-primary-key }}", save)
+        condition = " ".join(save.split("if: >-", 1)[1].split("uses:", 1)[0].split())
+        self.assertEqual(condition, "github.event_name == 'workflow_dispatch' && inputs.release_grade != true && "
+                         "(github.ref == 'refs/heads/devel' || github.ref == 'refs/heads/main') && "
+                         "steps.npm_cache.outputs.cache-hit != 'true' && steps.npm_cache.outputs.cache-primary-key != ''")
+
     def test_frontend_package_install_uses_cache_first_without_implicit_audit(self) -> None:
         package = self._job("frontend-package-gates")
         install = self._step("Install frontend package dependencies", package)
@@ -709,7 +785,16 @@ class CiImpactWorkflowTests(unittest.TestCase):
         self.assertIn("frontend_canvas_required != 'true'", development)
         self.assertIn("--profile release --build-mode standard", optimized)
         self.assertIn("frontend_canvas_required == 'true'", browser)
-        self.assertIn("node scripts/frontend-canvas-gates.mjs", browser)
+        self.assertIn("node scripts/frontend-canvas-gates.mjs --with-studio", browser)
+        self.assertIn("CANVAS_CHROME_PATH: ${{ steps.frontend-canvas-chromium.outputs.path }}", browser)
+        for name, script in (
+            ("Run undo depth measurement gate (#5769)", "e2e:undo-depth"),
+            ("Run Studio responsive toolbar gate (#6118, #6138)", "e2e:responsive"),
+        ):
+            standalone = self._step(name, package)
+            self.assertIn("frontend_canvas_required != 'true'", standalone)
+            self.assertIn(f"npm run {script}", standalone)
+            self.assertNotIn("continue-on-error", standalone)
         self.assertIn("/output/frontend-canvas-build/build.json", browser)
         self.assertNotIn("continue-on-error", browser)
         for command in ("cargo build", "export-pdf", "RHWP_RENDER_DIFF_PDF"):
@@ -724,22 +809,22 @@ class CiImpactWorkflowTests(unittest.TestCase):
         for archive_name, target_group, expected_needs in (
             ("build-test-archive-a", "lib", "needs: [preflight]"),
             (
-                "build-test-archive-b",
+                "test-archive-b-shard-1",
                 "integration-b",
                 "needs: [preflight, resolve-nextest-duration-policy]",
             ),
             (
-                "build-test-archive-c",
+                "test-archive-c-shard-1",
                 "integration-c",
                 "needs: [preflight, resolve-nextest-duration-policy]",
             ),
             (
-                "build-test-archive-d",
+                "test-archive-d-shard-1",
                 "integration-d",
                 "needs: [preflight, resolve-nextest-duration-policy]",
             ),
             (
-                "build-test-archive-e",
+                "test-archive-e-shard-1",
                 "integration-e",
                 "needs: [preflight, resolve-nextest-duration-policy]",
             ),
@@ -774,6 +859,44 @@ class CiImpactWorkflowTests(unittest.TestCase):
             1,
             lint.count("node scripts/rust-test-suite-manifest.mjs --prepare"),
         )
+
+    def test_manual_and_tag_wasm_build_preserves_release_package(self) -> None:
+        job = self._job("wasm-build")
+        self.assertIn("    tags: ['v*']", self.workflow)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')", job)
+        self.assertIn("timeout-minutes: 35", job)
+        self.assertEqual(job.count("uses: actions/checkout@"), 1)
+        checkout = job.split("uses: actions/checkout@", 1)[1].split("\n      - ", 1)[0]
+        self.assertEqual(checkout.splitlines()[1:], [
+            "        with:",
+            "          sparse-checkout-cone-mode: false",
+            "          sparse-checkout: |",
+            "            /*",
+            "            !/mydocs/pr/assets/",
+        ])
+        self.assertNotIn("sudo rm -rf", job)
+        self.assertIn("run: wasm-pack build --target web --release", job)
+        upload = self._step("Upload WASM artifacts", job)
+        self.assertIn("uses: actions/upload-artifact@", upload)
+        self.assertIn("name: rhwp-wasm-pkg", upload)
+        self.assertIn("path: pkg/", upload)
+        self.assertIn("retention-days: 30", upload)
+
+    def test_native_skia_checkout_excludes_only_pr_asset_pngs(self) -> None:
+        job = self._job("native-skia-tests")
+        self.assertEqual(job.count("uses: actions/checkout@"), 1)
+        checkout = job.split("uses: actions/checkout@", 1)[1].split("\n      - ", 1)[0]
+        options = [
+            line.strip() for line in checkout.splitlines()[1:]
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        self.assertEqual(options, [
+            "with:",
+            "sparse-checkout-cone-mode: false",
+            "sparse-checkout: |",
+            "/*",
+            "!/mydocs/pr/assets/**/*.png",
+        ])
 
     def test_native_skia_prepares_derived_test_targets_before_cargo_commands(self) -> None:
         native_skia = self._job("native-skia-tests")
@@ -1152,28 +1275,16 @@ mod support;
         self.assertTrue({"skia_region_plan", "skia_host_surface"}.issubset(release_test))
 
     def test_rust_workers_wait_only_for_their_archive_partition(self) -> None:
-        for archive_label, index, partition in (
-            ("a", 1, "hash:1/1"),
-            ("b", 1, "hash:1/1"),
-            ("c", 1, "hash:1/1"),
-            ("d", 1, "hash:1/1"),
-        ):
-            job_name = f"test-archive-{archive_label}-shard-{index}"
-            with self.subTest(job=job_name):
-                    job = self._job(job_name)
-                    self.assertIn("needs.preflight.outputs.rust_required == 'true'", job)
-                    self.assertIn(
-                        f"needs: [preflight, build-test-archive-{archive_label}]", job
-                    )
-                    self.assertIn(
-                        f"needs['build-test-archive-{archive_label}'].result == 'success'",
-                        job,
-                    )
-                    self.assertIn(f"archive_label: {archive_label}", job)
-                    self.assertIn('filterset: "all()"', job)
-                    self.assertIn(f'partition: "{partition}"', job)
-                    self.assertNotIn("native-skia-tests", job)
-                    self.assertNotIn("native_skia_required", job)
+        self.assertIn("needs: [preflight, build-test-archive-a]", self._job("test-archive-a-shard-1"))
+        for label in "bcde":
+            worker = f"test-archive-{label}-shard-1"
+            gate = self._job(f"build-test-archive-{label}")
+            self.assertIn(f"needs: [preflight, {worker}]", gate)
+            self.assertIn(f"needs['{worker}'].result == 'success'", gate)
+            self.assertIn("needs.preflight.outputs.rust_required == 'true'", gate)
+            self.assertIn(f"archive_label: {label}", gate)
+            self.assertNotIn("native-skia-tests", gate)
+            self.assertNotIn("native_skia_required", gate)
         self.assertNotIn("test-slow-shard:", self.workflow)
 
     def test_aggregate_validates_expected_success_and_skipped_states(self) -> None:
@@ -1254,11 +1365,13 @@ mod support;
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_aggregate_accepts_canonical_promotion_only_after_gate_success(self) -> None:
-        accepted = self._run_aggregate(
-            CANONICAL_PROMOTION="true",
-            PROMOTION_RESULT="success",
-        )
-        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        for fast_pass in ("false", "true"):
+            accepted = self._run_aggregate(
+                FAST_PASS=fast_pass,
+                CANONICAL_PROMOTION="true",
+                PROMOTION_RESULT="success",
+            )
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
 
         rejected_cases = {
             "canonical-gate-skipped": {
@@ -1274,10 +1387,11 @@ mod support;
                 "PROMOTION_RESULT": "skipped",
             },
         }
-        for name, env in rejected_cases.items():
-            with self.subTest(case=name):
-                result = self._run_aggregate(**env)
-                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        for fast_pass in ("false", "true"):
+            for name, env in rejected_cases.items():
+                with self.subTest(case=name, fast_pass=fast_pass):
+                    result = self._run_aggregate(FAST_PASS=fast_pass, **env)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_aggregate_rejects_axis_result_mismatches(self) -> None:
         cases = {

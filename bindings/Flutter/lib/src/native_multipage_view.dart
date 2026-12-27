@@ -15,6 +15,7 @@ import 'native_editor_controller.dart';
 import 'native_editor_view.dart';
 import 'native_ffi.dart';
 import 'native_gpu_lifecycle.dart';
+import 'native_page_semantics.dart';
 import 'native_presentation.dart';
 import 'native_raster_surface.dart';
 import 'native_texture_view.dart';
@@ -225,6 +226,7 @@ class NativePagedDocumentView extends StatefulWidget {
 class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   late NativePagedViewportController _controller;
+  NativeEditorController? _editor;
   int? _reportedPage;
   bool _pageReportScheduled = false;
   double _touchZoom = 1;
@@ -771,8 +773,9 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
           next != null &&
           previous.$1 == next.$1 &&
           previous.$3 == next.$3;
+      final pageCountChanged = previous?.$4 != next?.$4;
       if (hold) {
-        if (previous.$4 != next.$4) {
+        if (pageCountChanged) {
           _touchRebase = (_layout ?? _controller._layout)?.anchorAt(
             _controller.scrollOffset,
           );
@@ -788,7 +791,11 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
         });
       }
       _identity = next;
-      _invalidate(metadata: true, retainTouch: hold);
+      _invalidate(
+        metadata: true,
+        retainTouch: hold,
+        pageCountChanged: pageCountChanged,
+      );
     });
     _invalidations = widget.document.rasterInvalidations.listen((_) {
       // Mobile retires pixels when the authoritative document changes, not
@@ -862,7 +869,11 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
     _retiring = Future.wait([prior, done.future]).then((_) {});
   }
 
-  void _invalidate({bool metadata = false, bool retainTouch = false}) {
+  void _invalidate({
+    bool metadata = false,
+    bool retainTouch = false,
+    bool pageCountChanged = false,
+  }) {
     if (!mounted) return;
     _androidCommandZoom = false;
     _androidScrollFrame = null;
@@ -874,7 +885,7 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
     final awaitCaret =
         retainTouch &&
         _followTouchCaret &&
-        _androidCaretNearEdge &&
+        (_androidCaretNearEdge || pageCountChanged) &&
         _touchGpuActive &&
         (gpu!.canDisplay || gpu.retainsPreviousFrame) &&
         _touchViewport != null;
@@ -2272,6 +2283,40 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
         : viewport;
   }
 
+  void _editorChanged(NativeEditorController? editor) {
+    _editor = editor;
+    widget.onControllerChanged?.call(editor);
+  }
+
+  void _activatePagePoint(int page, double x, double y) {
+    final editor = _editor;
+    if (editor == null) return;
+    unawaited(
+      editor
+          .point(page, x, y)
+          .then<void>((_) => editor.focusTextInput())
+          .catchError((Object _) {}),
+    );
+  }
+
+  void _revealSemantics(Rect rect) {
+    final height = _layout?.viewport.height;
+    if (!mounted || height == null) return;
+    final delta = rect.top < 0 || rect.height > height
+        ? rect.top
+        : math.max(0.0, rect.bottom - height);
+    if (delta != 0) _controller.scrollTo(_controller.scrollOffset + delta);
+  }
+
+  void _scrollSemantics(bool forward) {
+    final height = _layout?.viewport.height;
+    if (!mounted || height == null) return;
+    // Keep a little of the previous screen, as page scrolling does elsewhere.
+    _controller.scrollTo(
+      _controller.scrollOffset + (forward ? height : -height) * .8,
+    );
+  }
+
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
@@ -2432,7 +2477,7 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
                       ? _showTypingPreview
                       : null,
                   paintedTypingToken: _paintedTypingToken,
-                  onControllerChanged: widget.onControllerChanged,
+                  onControllerChanged: _editorChanged,
                   onPagePoint: widget.onPagePoint,
                   onPageContextMenu: widget.onPageContextMenu,
                   onTableSelectionProperties: widget.onTableSelectionProperties,
@@ -2442,6 +2487,15 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
                 )
               else
                 background(context),
+              if (NativePageSemantics.supports(widget.document))
+                NativePageSemantics(
+                  document: widget.document,
+                  pages: layout?.visiblePages ?? const {},
+                  pageCount: _controller.pageCount,
+                  onActivate: widget.editable ? _activatePagePoint : null,
+                  onReveal: _revealSemantics,
+                  onScroll: _scrollSemantics,
+                ),
               if (_cpuDeviceScale != null &&
                   layout != null &&
                   _cpuDeviceScale! < layout.deviceScale)

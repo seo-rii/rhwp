@@ -30,7 +30,17 @@ fn original_lines_with_signed_spacing(para: &Paragraph) -> bool {
         })
 }
 
-fn original_line_metrics_with(para: &Paragraph, spacing: impl Fn(&LineSeg) -> bool) -> bool {
+/// 문단 안에서 쪽을 넘겨 되감긴 줄도 받는다. 줄이 원본이고 전진이 양수인지만 확인한다.
+fn original_line_sources(para: &Paragraph) -> bool {
+    para.raw_break_type == 0
+        && original_line_boxes_with(para, |line| {
+            line.line_height
+                .checked_add(line.line_spacing)
+                .is_some_and(|advance| advance > 0)
+        })
+}
+
+fn original_line_boxes_with(para: &Paragraph, spacing: impl Fn(&LineSeg) -> bool) -> bool {
     !para.stored_text_partition_is_dirty()
         && !para.cell_format_vpos_dirty
         && !para.line_segs.is_empty()
@@ -40,6 +50,10 @@ fn original_line_metrics_with(para: &Paragraph, spacing: impl Fn(&LineSeg) -> bo
                 && line.line_height > 0
                 && spacing(line)
         })
+}
+
+fn original_line_metrics_with(para: &Paragraph, spacing: impl Fn(&LineSeg) -> bool) -> bool {
+    original_line_boxes_with(para, spacing)
         && para
             .line_segs
             .windows(2)
@@ -88,6 +102,69 @@ fn terminal_table_before_host_frame(
     if para_index.checked_add(1)? != paragraphs.len() {
         return None;
     }
+    table_before_closing_host_frame(
+        paragraphs,
+        para_index,
+        table,
+        control_index,
+        origin,
+        table_height,
+        styles,
+        dpi,
+    )
+}
+
+/// [#8481] 쪽을 닫는 빈 host 도 뒤 문단 없이 앞 줄 끝·표 바깥 상자로 인증한다. 뒤 문단의 저장
+/// 사다리가 host 줄 위로 되감겼으면(새 쪽·단의 시작) 그 줄은 이 프레임을 닫지 못하고, host 줄이
+/// 프레임의 마지막 줄이다. 1613000-202500122 79쪽: 캡션 줄 끝 2200 + (바깥 위 141 + 표 41652 +
+/// 바깥 아래 141) = host 줄 44134, 뒤 문단(쪽 나눔) 줄 1450; 한/글 Print 표 윗변 = 캡션 줄 끝 +
+/// 바깥 위 141HU. 반환하는 `occupied_bottom` 은 host 줄 원점(표 바깥 상자 끝)이다.
+pub(crate) fn stored_table_before_page_closing_host_frame(
+    paragraphs: &[Paragraph],
+    para_index: usize,
+    table: &Table,
+    control_index: usize,
+    origin: f64,
+    table_height: f64,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) -> Option<ParagraphFloatPlacement> {
+    let [host] = paragraphs.get(para_index)?.line_segs.as_slice() else {
+        return None;
+    };
+    let next = paragraphs.get(para_index.checked_add(1)?)?;
+    let rewound = original_line_metrics(next)
+        && next
+            .line_segs
+            .first()
+            .is_some_and(|line| line.vertical_pos < host.vertical_pos);
+    if !rewound || para_index == 0 {
+        return None;
+    }
+    let mut placement = table_before_closing_host_frame(
+        paragraphs,
+        para_index,
+        table,
+        control_index,
+        origin,
+        table_height,
+        styles,
+        dpi,
+    )?;
+    placement.occupied_bottom = placement.stored_host_origin?;
+    Some(placement)
+}
+
+fn table_before_closing_host_frame(
+    paragraphs: &[Paragraph],
+    para_index: usize,
+    table: &Table,
+    control_index: usize,
+    origin: f64,
+    table_height: f64,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) -> Option<ParagraphFloatPlacement> {
     let para = paragraphs.get(para_index)?;
     // [#8677] 셀의 유일한 문단이면 앞 줄 대신 셀 내용 위(0)가 표 바깥 상자의 시작이다
     // (docs#762 89쪽: 표만 담은 셀 문단, 호스트 줄 vpos 26096 = 표 바깥 상자 끝).
@@ -182,6 +259,7 @@ pub(crate) fn stored_table_before_host_frame(
         control_index,
         origin,
         table_height,
+        0.0,
         styles,
         dpi,
         false,
@@ -200,12 +278,17 @@ pub(crate) fn stored_table_before_host_frame(
     })
 }
 
-/// 첫 글자보다 앞에 저장된 표는 앞뒤 줄이 바깥 상자를 닫을 때만 같은 흐름을 쓴다.
+/// 글 있는 호스트 줄 앞에 저장된 표는 앞뒤 줄이 바깥 상자를 닫을 때만 같은 흐름을 쓴다. 칸의 첫
+/// 문단이면 앞 줄 대신 칸 내용 위(0)가 표 바깥 상자의 시작이다(문서 이슈 #1172 10쪽: 바깥 위
+/// 141 + 표 8720 + 바깥 아래 141 = 글줄 9002, 글줄 끝 10322 = 다음 문단).
+/// 위쪽 캡션은 바깥 위 여백과 표 본체 사이를 차지하므로 `caption_extent`(캡션 + 간격)로
+/// 같은 상자에 넣는다. 반환하는 `table_top` 은 캡션을 포함한 상자의 위끝이다.
 pub(crate) fn stored_visible_table_before_host_frame(
     cell: &Cell,
     para_index: usize,
     table: &Table,
     table_height: f64,
+    caption_extent: f64,
     styles: &ResolvedStyleSet,
     dpi: f64,
 ) -> Option<ParagraphFloatPlacement> {
@@ -219,6 +302,7 @@ pub(crate) fn stored_visible_table_before_host_frame(
         0,
         0.0,
         table_height,
+        caption_extent,
         styles,
         dpi,
         true,
@@ -243,22 +327,37 @@ fn stored_table_between_host_frames(
     control_index: usize,
     origin: f64,
     table_height: f64,
+    caption_extent: f64,
     styles: &ResolvedStyleSet,
     dpi: f64,
     visible_host: bool,
 ) -> Option<ParagraphFloatPlacement> {
     let para = paragraphs.get(para_index)?;
-    let previous = paragraphs.get(para_index.checked_sub(1)?)?;
-    let next = paragraphs.get(para_index.checked_add(1)?)?;
-    let [host] = para.line_segs.as_slice() else {
+    let previous = para_index
+        .checked_sub(1)
+        .and_then(|index| paragraphs.get(index));
+    if previous.is_none() && !visible_host {
         return None;
+    }
+    let next = paragraphs.get(para_index.checked_add(1)?)?;
+    // 글 있는 host 는 표 아래로 밀린 여러 줄을 가질 수 있다. 표 상자는 첫 줄 앞을, 다음 문단은
+    // 마지막 줄 뒤를 닫는다(07362 486쪽 칸 p[26]: 앞 끝 2564 + 283 + 5078 + 283 = 첫 줄 8208,
+    // 둘째 줄 9490 + 950 + 332 = 다음 문단 10772).
+    let (host, host_last) = match para.line_segs.as_slice() {
+        [host] => (host, host),
+        [host, .., last] if visible_host => (host, last),
+        _ => return None,
     };
     if !dpi.is_finite()
         || dpi <= 0.0
         || !origin.is_finite()
         || !table_height.is_finite()
         || table.common.height > i32::MAX as u32
-        || table.caption.is_some()
+        || !caption_extent.is_finite()
+        || caption_extent < 0.0
+        || table.caption.as_ref().is_some_and(|caption| {
+            !visible_host || caption.direction != crate::model::shape::CaptionDirection::Top
+        })
         || !is_para_topbottom_float(&table.common)
         || !table.common.flow_with_text
         || (table.common.vertical_offset as i32) < 0
@@ -269,14 +368,17 @@ fn stored_table_between_host_frames(
                 .chars()
                 .any(|ch| !ch.is_whitespace() && !ch.is_control())
                 || para.char_offsets.is_empty()
-                || para.control_text_positions().first().copied() != Some(0)
+                // 줄이 하나면 앵커가 글자 뒤에 있어도 표는 문단 위에서 자리를 잡는다. 표가 그
+                // 줄 앞에 있다는 근거는 아래 등식이다.
+                || (para.line_segs.len() > 1
+                    && para.control_text_positions().first().copied() != Some(0))
                 || table.common.vert_align != VertAlign::Top
                 || table.common.vertical_offset != 0
                 || table.outer_margin_top < 0
                 || table.outer_margin_bottom < 0))
         || control_index != 0
         || !matches!(para.controls.as_slice(), [Control::Table(_)])
-        || !previous.controls.is_empty()
+        || previous.is_some_and(|previous| !previous.controls.is_empty())
         || !(next.controls.is_empty()
             || (next.line_segs.len() == 1
                 && match next.controls.as_slice() {
@@ -295,7 +397,7 @@ fn stored_table_between_host_frames(
                     _ => false,
                 }))
         || !original_lines(para)
-        || !original_lines_with_signed_spacing(previous)
+        || previous.is_some_and(|previous| !original_lines_with_signed_spacing(previous))
         || !original_lines(next)
     {
         return None;
@@ -313,6 +415,9 @@ fn stored_table_between_host_frames(
             original_lines(paragraph)
                 // host 앞 문단들의 음수 줄간격은 아래 단조 vpos 검사가 받치는 저장 전진이다.
                 || (index < para_index && original_lines_with_signed_spacing(paragraph))
+                // 앞 문단보다 먼저 쪽을 넘긴 문단은 그 안에서 되감긴다. 이 표의 앞뒤 줄은 모두
+                // 되감긴 뒤의 축에 있으므로 줄의 출처만 확인한다.
+                || (index + 1 < para_index && original_line_sources(paragraph))
                 || (visible_host
                     && index == 0
                     && paragraph.raw_break_type == 0x02
@@ -324,15 +429,18 @@ fn stored_table_between_host_frames(
                         .is_some_and(|line| line.vertical_pos == 0)
                     && original_line_metrics(paragraph))
         });
+    // 앞 문단보다 먼저 되감긴 좌표(쪽을 넘어 이어진 칸의 새 사다리)는 이 표의 앞뒤 줄과 같은
+    // 축 안에 있다. 앞 문단·host 사이에서 되감기면 앞 프레임의 원점이라 거른다.
+    let previous_start = prefix.len()
+        - para.line_segs.len()
+        - previous.map_or(0, |previous| previous.line_segs.len());
     if !original_prefix
-        || prefix
-            .windows(2)
-            .any(|pair| pair[1].vertical_pos < pair[0].vertical_pos)
+        || prefix.windows(2).enumerate().any(|(index, pair)| {
+            pair[1].vertical_pos < pair[0].vertical_pos && index + 1 > previous_start
+        })
     {
         return None;
     }
-    let previous_line = previous.line_segs.last()?;
-    let previous_style = styles.para_styles.get(previous.para_shape_id as usize)?;
     let style = styles.para_styles.get(para.para_shape_id as usize)?;
     let next_style = styles.para_styles.get(next.para_shape_id as usize)?;
     if visible_host && (style.spacing_before != 0.0 || style.spacing_after != 0.0) {
@@ -343,18 +451,26 @@ fn stored_table_between_host_frames(
     let lead = hwpunit_to_px(i32::from(table.outer_margin_top), dpi);
     let tail = hwpunit_to_px(i32::from(table.outer_margin_bottom), dpi);
     let offset = hwpunit_to_px(table.common.vertical_offset as i32, dpi);
-    let outer = offset + lead + table_height + tail;
-    let previous_end = hwpunit_to_px(
-        previous_line
-            .vertical_pos
-            .checked_add(previous_line.line_height)?
-            .checked_add(previous_line.line_spacing)?,
-        dpi,
-    ) + previous_style.spacing_after
-        + style.spacing_before;
+    let outer = offset + lead + caption_extent + table_height + tail;
+    let previous_end = match previous {
+        Some(previous) => {
+            let line = previous.line_segs.last()?;
+            let previous_style = styles.para_styles.get(previous.para_shape_id as usize)?;
+            hwpunit_to_px(
+                line.vertical_pos
+                    .checked_add(line.line_height)?
+                    .checked_add(line.line_spacing)?,
+                dpi,
+            ) + previous_style.spacing_after
+        }
+        None => 0.0,
+    } + style.spacing_before;
     let source_host = hwpunit_to_px(host.vertical_pos, dpi);
-    let host_end = source_host
-        + hwpunit_to_px(host.line_height.checked_add(host.line_spacing)?, dpi)
+    let host_end = hwpunit_to_px(host_last.vertical_pos, dpi)
+        + hwpunit_to_px(
+            host_last.line_height.checked_add(host_last.line_spacing)?,
+            dpi,
+        )
         + style.spacing_after
         + next_style.spacing_before;
     if (table_height - declared).abs() > epsilon

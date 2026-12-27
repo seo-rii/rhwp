@@ -128,7 +128,10 @@ export class PageBorderDialog extends ModalDialog {
       borderRight: this.borderNoneCheck.checked ? noneBorder() : { ...this.borderEdits.Right },
       borderTop: this.borderNoneCheck.checked ? noneBorder() : { ...this.borderEdits.Top },
       borderBottom: this.borderNoneCheck.checked ? noneBorder() : { ...this.borderEdits.Bottom },
-      fillType: this.bgColorRadio.checked ? 'solid' : 'none',
+      // 둘 다 고르지 않았으면(그러데이션·그림 배경) 받은 종류를 되돌려 배경을 그대로 둔다.
+      fillType: this.bgColorRadio.checked ? 'solid'
+        : this.bgNoneRadio.checked ? 'none'
+        : this.settings.fillType,
       fillColor: this.bgColorInput.value,
       patternColor: this.bgPatternColorInput.value,
       patternType: parseInt(this.bgPatternSelect.value, 10),
@@ -175,12 +178,12 @@ export class PageBorderDialog extends ModalDialog {
     this.previewSvg.setAttribute('viewBox', '0 0 142 112');
     this.previewSvg.style.cssText = `width:142px;height:112px;grid-column:2;grid-row:2;background:${DOC_PAPER_COLOR};`;
     previewWrap.append(
-      this.sideButton('위쪽', 'Top', '2', '1'),
-      this.sideButton('왼쪽', 'Left', '1', '2'),
+      this.sideButton(t('ui.page.border.dialog.x5eb5531cd'), 'Top', '2', '1'),
+      this.sideButton(t('ui.page.border.dialog.x2df94c844'), 'Left', '1', '2'),
       this.previewSvg,
-      this.sideButton('오른쪽', 'Right', '3', '2'),
-      this.sideButton('아래쪽', 'Bottom', '2', '3'),
-      this.sideButton('모두', 'All', '3', '3'),
+      this.sideButton(t('ui.page.border.dialog.x16f66ac24'), 'Right', '3', '2'),
+      this.sideButton(t('ui.page.border.dialog.x0ab5e2c21'), 'Bottom', '2', '3'),
+      this.sideButton(t('ui.page.border.dialog.x3efcb4f10'), 'All', '3', '3'),
     );
     borderGrid.append(controls, previewWrap);
     border.appendChild(borderGrid);
@@ -211,13 +214,13 @@ export class PageBorderDialog extends ModalDialog {
     this.bgPatternSelect.className = 'dialog-select';
     // HWP 무늬 종류: -1=없음, 0~5 = ─ │ ＼ ／ ＋ × (#8978)
     [
-      ['-1', '무늬 없음'],
-      ['0', '가로선'],
-      ['1', '세로선'],
-      ['2', '역슬래시'],
-      ['3', '슬래시'],
-      ['4', '십자'],
-      ['5', 'X자'],
+      ['-1', t('ui.page.border.dialog.x54197371b')],
+      ['0', t('ui.page.border.dialog.xb8be4b0ba')],
+      ['1', t('ui.page.border.dialog.xcfe586d12')],
+      ['2', t('ui.page.border.dialog.xd19e25a46')],
+      ['3', t('ui.page.border.dialog.x8c2c7b7b0')],
+      ['4', t('ui.page.border.dialog.x3a1e4816d')],
+      ['5', t('ui.page.border.dialog.xccdf96ba9')],
     ].forEach(([value, text]) => {
       const option = document.createElement('option');
       option.value = value;
@@ -323,7 +326,8 @@ export class PageBorderDialog extends ModalDialog {
       .forEach(input => { input.checked = !(this.settings.hideBorder || this.settings.hideFill); });
 
     this.bgColorRadio.checked = this.settings.fillType === 'solid';
-    this.bgNoneRadio.checked = this.settings.fillType !== 'solid';
+    // 그러데이션·그림 배경을 '채우기 없음'으로 보이면 테두리만 바꿔 설정해도 배경이 지워진다.
+    this.bgNoneRadio.checked = this.settings.fillType === 'none';
     this.bgColorInput.value = this.settings.fillColor || '#ffffff';
     this.bgPatternColorInput.value = this.settings.patternColor || '#000000';
     this.bgPatternSelect.value = String(this.settings.patternType ?? -1);
@@ -403,15 +407,15 @@ export class PageBorderDialog extends ModalDialog {
     this.lineTypeSelect = document.createElement('select');
     this.lineTypeSelect.className = 'dialog-select';
     [
-      ['0', '없음'],
-      ['1', '실선'],
-      ['2', '파선'],
-      ['3', '점선'],
-      ['4', '일점 쇄선'],
-      ['5', '이점 쇄선'],
-      ['6', '긴 파선'],
-      ['8', '이중선'],
-      ['12', '물결선'],
+      ['0', t('ui.page.border.dialog.xd58fa73ad')],
+      ['1', t('ui.page.border.dialog.x38b4975ef')],
+      ['2', t('ui.page.border.dialog.x6ceb9caf3')],
+      ['3', t('ui.page.border.dialog.x563243ca4')],
+      ['4', t('ui.page.border.dialog.x5d4d14abe')],
+      ['5', t('ui.page.border.dialog.x32e575a5f')],
+      ['6', t('ui.page.border.dialog.xa132a7973')],
+      ['8', t('ui.page.border.dialog.xa4326bec8')],
+      ['12', t('ui.page.border.dialog.xb3e3bb937')],
     ].forEach(([value, text]) => {
       const option = document.createElement('option');
       option.value = value;

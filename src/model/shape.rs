@@ -271,6 +271,24 @@ pub enum HorzAlign {
     Outside,
 }
 
+impl HorzAlign {
+    /// 안쪽·바깥쪽을 쪽 번호의 홀짝에 따라 왼쪽·오른쪽으로 푼다.
+    ///
+    /// 한/글은 제본 여백 종류와 관계없이 홀수 쪽의 안쪽을 왼쪽, 짝수 쪽의 안쪽을
+    /// 오른쪽에 둔다(바깥쪽은 반대). 쪽 번호가 아직 정해지지 않은 조판 단계는 0을
+    /// 넘기며 홀수 쪽과 같게 푼다.
+    pub fn on_page(self, page_number: u32) -> Self {
+        let even_page = page_number != 0 && page_number.is_multiple_of(2);
+        match self {
+            HorzAlign::Inside if even_page => HorzAlign::Right,
+            HorzAlign::Inside => HorzAlign::Left,
+            HorzAlign::Outside if even_page => HorzAlign::Left,
+            HorzAlign::Outside => HorzAlign::Right,
+            other => other,
+        }
+    }
+}
+
 /// 크기 기준 (너비/높이)
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
 pub enum SizeCriterion {
@@ -299,6 +317,16 @@ pub enum TextWrap {
     InFrontOfText,
 }
 
+impl TextWrap {
+    pub(crate) fn paint_plane(self) -> u8 {
+        match self {
+            Self::BehindText => 1,
+            Self::InFrontOfText => 3,
+            _ => 2,
+        }
+    }
+}
+
 /// 텍스트가 흐르는 방향 (attr bit 24-25)
 ///
 /// HWPX `textFlow` 속성값과 대응한다.
@@ -314,6 +342,9 @@ pub enum TextFlow {
 /// 개체 요소 속성 (그리기 개체 공통)
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ShapeComponentAttr {
+    /// HWPX 그리기 개체의 href 원문. 링크 뒤의 옵션까지 한 속성으로 보존한다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
     /// SHAPE_COMPONENT 내 ctrl_id (라운드트립 보존용, 0이면 기본값 사용)
     pub ctrl_id: u32,
     /// ctrl_id가 2번 기록되는지 여부
@@ -406,6 +437,7 @@ impl ShapeComponentAttr {
 impl Default for ShapeComponentAttr {
     fn default() -> Self {
         Self {
+            href: None,
             ctrl_id: 0,
             is_two_ctrl_id: false,
             offset_x: 0,
@@ -454,6 +486,15 @@ impl ShapeComponentAttr {
             && matrix.iter().all(|v| v.is_finite())
             && self.render_sx * self.render_sy - self.render_b * self.render_c != 0.0
             && matrix != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    }
+
+    /// 저장된 현재 높이(HWPUNIT)를 부호 있는 값으로 읽는다.
+    ///
+    /// 사양(표 83)은 UINT32 로 적지만, 한/글은 렌더링 행렬의 세로 배율이 음수인
+    /// (세로로 뒤집힌) 개체에 `초기 높이 × 배율` 을 그대로 부호 있는 값으로 저장한다
+    /// (예: 초기 9159 × -2.995 → 0xFFFF_94D6 = -27434). 표시·조판 높이는 그 크기다.
+    pub(crate) fn signed_current_height_hu(&self) -> i32 {
+        self.current_height as i32
     }
 }
 
@@ -506,6 +547,9 @@ impl DrawingObjAttr {
 /// 글상자 (그리기 개체 내 텍스트)
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct TextBox {
+    /// HWPX drawText의 양식 편집 허용 여부.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub editable: bool,
     /// 열기 시 글꼴 줄 높이를 복원한 경우에만 원본 글줄로 렌더링 높이를 계산한다.
     #[serde(skip)]
     pub font_line_heights_refreshed: bool,
@@ -710,14 +754,58 @@ impl ShapeObject {
     /// `orgSz` 6768HU 인 글자처럼 글상자를 1284HU 줄에 놓는다(HWP5-nopassword hwpx 18쪽).
     pub fn flow_height_hu(&self) -> i32 {
         let attr = self.shape_attr();
-        let current = if attr.current_height_was_zero {
+        // 현재 크기는 회전 전 틀의 크기다. 회전한 개체의 흐름 외곽은 공통 크기
+        // (회전 뒤 외곽 상자)가 소유하므로 현재 높이를 더하지 않는다.
+        let current = if attr.current_height_was_zero || attr.rotation_angle != 0 {
             0
         } else {
-            attr.current_height as i32
+            attr.signed_current_height_hu()
+                .unsigned_abs()
+                .min(i32::MAX as u32) as i32
         };
         (self.common().height as i32)
             .max(current)
             .max(self.restricted_textbox_table_height_hu().unwrap_or(0))
+            .max(self.inline_textbox_stored_content_height_hu().unwrap_or(0))
+    }
+
+    /// 글자처럼 취급한 글상자가 저장 글줄과 위·아래 안 여백으로 차지하는 높이.
+    ///
+    /// 인쇄는 크기 보호가 없는 인라인 글상자를 내용 끝까지 늘려 그린다
+    /// (`expand_inline_textbox_to_content`). 한/글도 그 높이로 줄을 세운다 — 2009 교원능력평가
+    /// 여론조사 12쪽: 공통 높이 8657HU 인 글상자의 저장 글줄 끝 9600+1200 과 안 여백 283+283 의
+    /// 합 11366HU 가 개체만 있는 host 줄의 저장 높이와 같다. 줄 높이·기준선 정렬이 늘어난
+    /// 상자를 소비하도록 흐름 높이에 포함한다.
+    fn inline_textbox_stored_content_height_hu(&self) -> Option<i32> {
+        let common = self.common();
+        let drawing = self.drawing()?;
+        let text_box = drawing.text_box.as_ref()?;
+        let attr = &drawing.shape_attr;
+        if !common.treat_as_char
+            || common.size_protect
+            || attr.rotation_angle != 0
+            || attr.render_b != 0.0
+            || attr.render_c != 0.0
+            || text_box.list_attr & 0x07 != 0
+            || text_box.paragraphs.is_empty()
+            || text_box.paragraphs.iter().any(|para| {
+                para.line_segs.is_empty()
+                    || para.stored_text_partition_is_dirty()
+                    || para.line_segs.iter().any(|line| {
+                        line.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY
+                            != 0
+                    })
+            })
+        {
+            return None;
+        }
+        let content_end = text_box
+            .paragraphs
+            .iter()
+            .flat_map(|para| para.line_segs.iter())
+            .map(|line| line.vertical_pos.saturating_add(line.line_height))
+            .max()?;
+        content_end.checked_add(i32::from(text_box.margin_top) + i32::from(text_box.margin_bottom))
     }
 
     /// 첫 빈 앵커의 한 행 표를 글상자 안에 제한할 때 필요한 최소 프레임.
@@ -1067,6 +1155,29 @@ pub struct GroupShape {
     pub children: Vec<ShapeObject>,
     /// 캡션
     pub caption: Option<Caption>,
+    /// HWPX로 다시 저장할 때 `children` 사이의 제자리에 쓸 원문 개체. 원본 순서대로 놓인다.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preserved_children: Vec<PreservedGroupChild>,
+}
+
+impl GroupShape {
+    /// 이 묶음이나 안쪽 묶음에 원문으로만 보관한 자식이 있는지 여부.
+    pub fn has_preserved_children(&self) -> bool {
+        !self.preserved_children.is_empty()
+            || self
+                .children
+                .iter()
+                .any(|c| matches!(c, ShapeObject::Group(g) if g.has_preserved_children()))
+    }
+}
+
+/// 그리지는 못하지만 원문을 보관하는 묶음 자식(`hp:textart`, `hp:unknownObj`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PreservedGroupChild {
+    /// 원문 앞에 놓인 `children`의 개수.
+    pub after_children: usize,
+    /// 요소 전체의 원문.
+    pub xml: String,
 }
 
 /// 캡션 정보
@@ -1084,6 +1195,8 @@ pub struct Caption {
     pub max_width: HwpUnit,
     /// 캡션 폭에 마진 포함 여부 (가로 방향일 때만 사용)
     pub include_margin: bool,
+    /// 줄바꿈 방식 (LIST_HEADER bit 19~20: 0 BREAK, 1 SQUEEZE, 2 KEEP). 셀의 `line_wrap` 과 같다.
+    pub line_wrap: u8,
     /// 문단 리스트
     pub paragraphs: Vec<Paragraph>,
 }
@@ -1247,6 +1360,17 @@ pub enum OleDrawingAspect {
     DocPrint,
 }
 
+/// OLE 개체 종류 (HWP5 표 119 bit 16~21, HWPX `hp:ole@objectType`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub enum OleObjectType {
+    #[default]
+    Unknown,
+    Embedded,
+    Link,
+    Static,
+    Equation,
+}
+
 /// OLE 개체 (HWPTAG_SHAPE_COMPONENT_OLE)
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct OleShape {
@@ -1262,6 +1386,12 @@ pub struct OleShape {
     pub flags: u8,
     /// 표시 방식
     pub drawing_aspect: OleDrawingAspect,
+    /// 개체 종류
+    pub object_type: OleObjectType,
+    /// 모니커 할당 여부 (HWPX `hasMoniker`)
+    pub has_moniker: bool,
+    /// 수식 OLE 의 기준선. HWP5 bit 9~15 와 HWPX `eqBaseLine` 이 같은 값을 쓴다(0 은 기본값).
+    pub eq_baseline: u8,
     /// BinData 참조 ID (`BinData/BIN000N.OLE`)
     pub bin_data_id: u32,
     /// 프리뷰 이미지 (단계 4 이후 선택적 채움)
@@ -1289,6 +1419,74 @@ pub struct OleShape {
     /// 원산 파일 실측: id=2141242094 / instid=1067500271). 종전에는 `instid` 만
     /// 파싱해 재방출 `id` 가 instance_id(또는 "0")로 되쓰였다. HWP5 출신은 None.
     pub hwpx_ole_id: Option<u32>,
+}
+
+impl OleShape {
+    /// HWP5 OLE 속성(표 119)에서 모델이 해석하는 자리: 표시 방식·모니커·기준선·개체 종류.
+    const HWP5_PROPERTY_MASK: u32 = 0x003F_FFFF;
+
+    /// HWP5 OLE 속성(표 119)을 모델 필드로 옮긴다.
+    pub(crate) fn apply_hwp5_property(&mut self, property: u32) {
+        self.drawing_aspect = match property & 0xFF {
+            2 => OleDrawingAspect::Thumbnail,
+            4 => OleDrawingAspect::Icon,
+            8 => OleDrawingAspect::DocPrint,
+            _ => OleDrawingAspect::Content,
+        };
+        self.has_moniker = property & (1 << 8) != 0;
+        self.eq_baseline = ((property >> 9) & 0x7F) as u8;
+        self.object_type = match (property >> 16) & 0x3F {
+            1 => OleObjectType::Embedded,
+            2 => OleObjectType::Link,
+            3 => OleObjectType::Static,
+            4 => OleObjectType::Equation,
+            _ => OleObjectType::Unknown,
+        };
+    }
+
+    /// 모델 필드로 HWP5 OLE 속성(표 119)을 만든다. 해석하지 않는 비트는 읽은 레코드의 값을
+    /// 잇고, 모델이 읽은 값 그대로면 원본 속성을 그대로 돌려준다.
+    pub(crate) fn hwp5_property(&self) -> u32 {
+        let source = self
+            .raw_tag_data
+            .first_chunk::<4>()
+            .map(|bytes| u32::from_le_bytes(*bytes));
+        if let Some(property) = source {
+            let mut decoded = OleShape::default();
+            decoded.apply_hwp5_property(property);
+            if (
+                decoded.drawing_aspect,
+                decoded.has_moniker,
+                decoded.eq_baseline,
+                decoded.object_type,
+            ) == (
+                self.drawing_aspect,
+                self.has_moniker,
+                self.eq_baseline,
+                self.object_type,
+            ) {
+                return property;
+            }
+        }
+        let aspect: u32 = match self.drawing_aspect {
+            OleDrawingAspect::Content => 1,
+            OleDrawingAspect::Thumbnail => 2,
+            OleDrawingAspect::Icon => 4,
+            OleDrawingAspect::DocPrint => 8,
+        };
+        let object_type: u32 = match self.object_type {
+            OleObjectType::Unknown => 0,
+            OleObjectType::Embedded => 1,
+            OleObjectType::Link => 2,
+            OleObjectType::Static => 3,
+            OleObjectType::Equation => 4,
+        };
+        source.unwrap_or(0) & !Self::HWP5_PROPERTY_MASK
+            | aspect
+            | u32::from(self.has_moniker) << 8
+            | u32::from(self.eq_baseline & 0x7F) << 9
+            | object_type << 16
+    }
 }
 
 #[cfg(test)]

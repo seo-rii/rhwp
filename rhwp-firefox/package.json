@@ -1,6 +1,6 @@
 {
   "name": "rhwp-firefox",
-  "version": "0.9.1",
+  "version": "0.9.3",
   "description": "rhwp HWP 뷰어 & 에디터 — Firefox 확장 프로그램",
   "license": "MIT",
   "private": true,
@@ -12,7 +12,7 @@
     "clean": "rm -rf dist"
   },
   "devDependencies": {
-    "typescript": "^7.0.2",
-    "vite": "^8.4.0"
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
   }
 }
