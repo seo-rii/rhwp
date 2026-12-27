@@ -201,6 +201,13 @@ pub enum IrDifference {
         path: String,
         detail: String,
     },
+    /// 묶음에 원문으로 보관한 자식(글맵시 등)의 소실·변경·순서 불일치.
+    GroupPreservedObject {
+        section: usize,
+        paragraph: usize,
+        path: String,
+        detail: String,
+    },
     /// 필드 parameters / MEMO 본문 불일치 — 필드 보존 게이트 (#1391).
     ///
     /// `path` 는 `…field` (parameters) 또는 `…field.memo.p[k]` (본문 재귀).
@@ -209,6 +216,13 @@ pub enum IrDifference {
         paragraph: usize,
         path: String,
         detail: String,
+    },
+    /// HWPX의 선택 속성이 없어지거나 내용과 소유 경로가 달라졌다.
+    /// 매개변수에는 본문이나 링크가 들어갈 수 있어 경로와 요소 이름만 알린다.
+    HwpxProperty {
+        section: usize,
+        path: String,
+        element: &'static str,
     },
     /// 그림 크기 요소(curSz/imgRect/imgDim) 불일치 — 그림 크기 보존 게이트 (#1389).
     ///
@@ -246,12 +260,27 @@ pub enum IrDifference {
         path: String,
         detail: String,
     },
+    /// 수식 번호 범주(`numberingType`)·OLE 종류와 기준선처럼 화면에는 드러나지 않지만
+    /// 저장에서 고정값으로 바뀌던 개체 속성의 불일치.
+    ObjectStoredAttribute {
+        section: usize,
+        paragraph: usize,
+        path: String,
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for IrDifference {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use IrDifference::*;
         match self {
+            HwpxProperty {
+                section,
+                path,
+                element,
+            } => {
+                write!(f, "section[{section}]{path} hp:{element} differs")
+            }
             SectionCount { expected, actual } => {
                 write!(f, "section count: expected={} actual={}", expected, actual)
             }
@@ -353,6 +382,16 @@ impl std::fmt::Display for IrDifference {
                 "section[{}] paragraph[{}]{} caption: {}",
                 section, paragraph, path, detail
             ),
+            GroupPreservedObject {
+                section,
+                paragraph,
+                path,
+                detail,
+            } => write!(
+                f,
+                "section[{}] paragraph[{}]{} preserved objects: {}",
+                section, paragraph, path, detail
+            ),
             ObjectComment {
                 section,
                 paragraph,
@@ -411,6 +450,16 @@ impl std::fmt::Display for IrDifference {
             } => write!(
                 f,
                 "section[{}] paragraph[{}]{} flowWithText: {}",
+                section, paragraph, path, detail
+            ),
+            ObjectStoredAttribute {
+                section,
+                paragraph,
+                path,
+                detail,
+            } => write!(
+                f,
+                "section[{}] paragraph[{}]{} {}",
                 section, paragraph, path, detail
             ),
         }
@@ -589,10 +638,17 @@ pub fn strip_hwp3_to_hwpx_noise(
 /// 기하를 뜻하지 않으며, HWPX `hp:imgDim`의 원본 이미지 메타와도 동등 비교할 수 없다.
 /// 실제 물리 크기·자르기 차이가 함께 있으면 `detail`에 세미콜론으로 남으므로 절대 걷지
 /// 않는다. HWP3/HML 등 다른 출처에는 적용하지 않는다.
+///
+/// [`IrDifference::HwpxProperty`]도 뺀다. 이것은 비교 불능이 아니라 **아직 고치지 않은 손실**이다.
+/// 한글 2024는 라벨·프레젠테이션·그림 매개변수를 `CTRL_DATA`에, 광선·반사를 그림 레코드의
+/// 효과 정보에 쓰지만 rhwp의 HWP 저장은 아직 쓰지 않는다. HWPX 저장 검증을 넓히면서 HWP 변환의
+/// 판정까지 바꾸지 않도록 종전 판정을 유지한다. HWP 저장을 지원하면 이 예외를 지운다.
 pub fn strip_hwpx_to_hwp_noise(diff: IrDiff) -> IrDiff {
     let mut diff = strip_cross_format_noise(diff);
-    diff.differences
-        .retain(|difference| !is_hwpx_to_hwp_incomparable(difference));
+    diff.differences.retain(|difference| {
+        !is_hwpx_to_hwp_incomparable(difference)
+            && !matches!(difference, IrDifference::HwpxProperty { .. })
+    });
     diff
 }
 
@@ -600,7 +656,9 @@ fn is_cross_format_incomparable(d: &IrDifference) -> bool {
     match d {
         // HWPX verbatim parameters 소실 — 대상 포맷에 자리가 없다.
         IrDifference::FieldContent { detail, .. } => {
-            detail.contains("parameters:") && detail.contains("actual=None")
+            // metaTag 도 HWP5 에 자리가 없다(한글 2024 의 HWP 저장에서도 사라진다).
+            (detail.contains("parameters:") || detail.starts_with("metaTag:"))
+                && detail.contains("actual=None")
         }
         // 원본이 값을 안 가진 imgDim 만 — 다른 크기 필드가 섞여 있으면 남긴다.
         IrDifference::PictureSize { detail, .. } => {
@@ -621,14 +679,8 @@ fn is_hwp_to_hwpx_incomparable(d: &IrDifference) -> bool {
             if detail.starts_with(PREFIX) && detail.ends_with(SUFFIX) {
                 return true;
             }
-            // [#5866] 메모 승격의 의도된 정규화 두 건 — HWP5 원본은 command 만 갖고,
-            // 산출 HWPX 재파싱은 memo_field_children_xml 이 만든 파라미터 6종
-            // (Command 원문 포함)과 빈 subList 문단 1개를 갖는다. cnt·Command
-            // prefix 까지 고정해 다른 parameters 변화를 숨기지 않는다.
-            const MEMO_PREFIX: &str = r#"parameters: expected=None actual=Some("<hp:parameters cnt=\"6\" name=\"\"><hp:integerParam name=\"Prop\">0</hp:integerParam><hp:stringParam name=\"Command\">MEMO/"#;
-            if detail.starts_with(MEMO_PREFIX) {
-                return true;
-            }
+            // #5866의 빈 subList만 허용한다. 메모 매개변수는 원본 명령에서
+            // 합성한 전체 XML과 비교하므로 개수나 접두사로 차이를 지우지 않는다.
             detail == "memo paragraphs: expected=0 actual=1"
         }
         _ => false,
@@ -868,8 +920,17 @@ fn normalize_paragraph_like_hwpx_export(
     for index in collapsed.into_iter().rev() {
         para.remove_control_slot_like_hwpx_export(index);
     }
+    normalize_cell_line_tags(para);
     if super::section::line_segs_are_all_synthetic(&para.line_segs) {
         para.line_segs.clear();
+    }
+}
+
+fn normalize_cell_line_tags(para: &mut crate::model::paragraph::Paragraph) {
+    if super::section::publish_edited_cell_lines(para) {
+        for line in &mut para.line_segs {
+            line.tag &= !crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY;
+        }
     }
 }
 
@@ -968,6 +1029,22 @@ pub fn diff_documents(a: &Document, b: &Document) -> IrDiff {
             diff.push(IrDifference::SectionVisibility { section: i, detail });
         }
 
+        let (sa, sb) = (&a.sections[i].section_def, &b.sections[i].section_def);
+        for (element, changed) in [
+            (
+                "parameterset",
+                sa.hwpx_parameter_set != sb.hwpx_parameter_set,
+            ),
+            ("presentation", sa.hwpx_presentation != sb.hwpx_presentation),
+        ] {
+            if changed {
+                diff.push(IrDifference::HwpxProperty {
+                    section: i,
+                    path: "/secPr".into(),
+                    element,
+                });
+            }
+        }
         // 문단별 char_shapes 시퀀스 비교 (#1378) — run 분할 보존 게이트.
         // 본문 + 셀(Table)·글상자(Shape/TextBox)·각주/미주 내부 문단 재귀 (3단계 확장).
         let pp = ap.min(bp);
@@ -1084,6 +1161,12 @@ fn diff_table_caption(
         parts.push(format!(
             "fullSz: expected={} actual={}",
             a.include_margin, b.include_margin
+        ));
+    }
+    if a.line_wrap != b.line_wrap {
+        parts.push(format!(
+            "lineWrap: expected={} actual={}",
+            a.line_wrap, b.line_wrap
         ));
     }
     if a.width != b.width {
@@ -1552,6 +1635,34 @@ fn diff_paragraph_char_shapes(
         });
     }
 
+    // 필드가 감싸는 글자 범위와 앞 문단 필드를 닫는 표지 — 컨트롤이 남아 있어도 끝 표지의
+    // 순서가 바뀌면 값이 필드 밖으로 나간다.
+    let field_scope = |para: &crate::model::paragraph::Paragraph| {
+        let mut ranges: Vec<_> = para
+            .field_ranges
+            .iter()
+            .map(|fr| (fr.start_char_idx, fr.end_char_idx))
+            .collect();
+        ranges.sort_unstable();
+        let mut ends: Vec<_> = para
+            .orphan_field_ends
+            .iter()
+            .filter(|end| end.begin_id_ref != 0)
+            .map(|end| end.char_idx)
+            .collect();
+        ends.sort_unstable();
+        (ranges, ends)
+    };
+    let (scope_a, scope_b) = (field_scope(pa), field_scope(pb));
+    if scope_a != scope_b {
+        diff.push(IrDifference::FieldContent {
+            section,
+            paragraph,
+            path: path.to_string(),
+            detail: format!("fieldScope: expected={scope_a:?} actual={scope_b:?}"),
+        });
+    }
+
     // 인라인 슬롯 컨트롤 타입 시퀀스 비교 (#1379) — subList 컨트롤 소실 검출.
     // Bookmark 등 위치 정보가 없는 비슬롯 컨트롤은 제외 (serializer 가 문단 선두로
     // 재배치하므로 순서 비교가 성립하지 않음).
@@ -1582,6 +1693,13 @@ fn diff_paragraph_char_shapes(
     for (ci, (ctrl_a, ctrl_b)) in pa.controls.iter().zip(pb.controls.iter()).enumerate() {
         match (ctrl_a, ctrl_b) {
             (Control::Table(ta), Control::Table(tb)) => {
+                if ta.hwpx_label != tb.hwpx_label {
+                    diff.push(IrDifference::HwpxProperty {
+                        section,
+                        path: format!("/p[{paragraph}]{path}/ctrl[{ci}]tbl"),
+                        element: "label",
+                    });
+                }
                 // 표 page_break 비교 (#1393) — 방출은 PR #1405 정정, 게이트 회귀 봉인.
                 if ta.page_break != tb.page_break {
                     diff.push(IrDifference::TablePageBreak {
@@ -1636,6 +1754,13 @@ fn diff_paragraph_char_shapes(
             }
             // 그림 캡션 비교 (#1403) — 존재/속성/문단 수 + 내부 문단 재귀.
             (Control::Picture(pia), Control::Picture(pib)) => {
+                diff_picture_properties(
+                    diff,
+                    section,
+                    || format!("/p[{paragraph}]{path}/ctrl[{ci}]pic"),
+                    pia,
+                    pib,
+                );
                 // 그림 크기 요소 비교 (#1389) — curSz/imgRect/imgDim IR 보존 게이트.
                 if let Some(detail) = diff_picture_size(pia, pib) {
                     diff.push(IrDifference::PictureSize {
@@ -1684,6 +1809,19 @@ fn diff_paragraph_char_shapes(
             // 수식 설명 비교 (#1392) — equation 은 본문 텍스트 비교 대상이 아니므로
             // description 만 동승.
             (Control::Equation(ea), Control::Equation(eb)) => {
+                // HWP5 EQEDIT에서 생략된 글꼴은 빈 문자열과 표시 규칙이 다르다.
+                if ea.uses_implicit_legacy_font() != eb.uses_implicit_legacy_font() {
+                    diff.push(IrDifference::ObjectStoredAttribute {
+                        section,
+                        paragraph,
+                        path: format!("{path}/ctrl[{ci}]eq"),
+                        detail: format!(
+                            "implicitLegacyFont: expected={} actual={}",
+                            ea.uses_implicit_legacy_font(),
+                            eb.uses_implicit_legacy_font()
+                        ),
+                    });
+                }
                 if let Some(detail) = diff_table_caption(&ea.caption, &eb.caption) {
                     diff.push(IrDifference::ObjectCaption {
                         section,
@@ -1716,6 +1854,17 @@ fn diff_paragraph_char_shapes(
                         paragraph,
                         path: format!("{path}/ctrl[{ci}]eq"),
                         detail,
+                    });
+                }
+                if ea.common.numbering_type != eb.common.numbering_type {
+                    diff.push(IrDifference::ObjectStoredAttribute {
+                        section,
+                        paragraph,
+                        path: format!("{path}/ctrl[{ci}]eq"),
+                        detail: format!(
+                            "numberingType: expected={:?} actual={:?}",
+                            ea.common.numbering_type, eb.common.numbering_type
+                        ),
                     });
                 }
                 // [#1655] 수식 flowWithText 보존 게이트.
@@ -1757,6 +1906,17 @@ fn diff_paragraph_char_shapes(
                         ),
                     });
                 }
+                if fa.meta_tag != fb.meta_tag {
+                    diff.push(IrDifference::FieldContent {
+                        section,
+                        paragraph,
+                        path: format!("{path}/ctrl[{ci}]field"),
+                        detail: format!(
+                            "metaTag: expected={:?} actual={:?}",
+                            fa.meta_tag, fb.meta_tag
+                        ),
+                    });
+                }
                 if fa.memo_paragraphs.len() != fb.memo_paragraphs.len() {
                     diff.push(IrDifference::FieldContent {
                         section,
@@ -1776,10 +1936,40 @@ fn diff_paragraph_char_shapes(
                     .enumerate()
                 {
                     let p = format!("{path}/ctrl[{ci}]field.memo.p[{k}]");
+                    if qa.text != qb.text {
+                        diff.push(IrDifference::FieldContent {
+                            section,
+                            paragraph,
+                            path: p.clone(),
+                            detail: "memo text differs".into(),
+                        });
+                    }
                     diff_paragraph_char_shapes(diff, section, paragraph, &p, qa, qb);
                 }
             }
             _ => {}
+        }
+    }
+}
+
+fn diff_picture_properties(
+    diff: &mut IrDiff,
+    section: usize,
+    path: impl Fn() -> String,
+    a: &crate::model::image::Picture,
+    b: &crate::model::image::Picture,
+) {
+    for (element, changed) in [
+        ("glow", a.effects.glow != b.effects.glow),
+        ("reflection", a.effects.reflection != b.effects.reflection),
+        ("parameterset", a.hwpx_parameter_set != b.hwpx_parameter_set),
+    ] {
+        if changed {
+            diff.push(IrDifference::HwpxProperty {
+                section,
+                path: path(),
+                element,
+            });
         }
     }
 }
@@ -1794,6 +1984,9 @@ fn diff_shape_char_shapes(
     sb: &crate::model::shape::ShapeObject,
 ) {
     use crate::model::shape::ShapeObject;
+    if let (ShapeObject::Picture(a), ShapeObject::Picture(b)) = (sa, sb) {
+        diff_picture_properties(diff, section, || format!("/p[{paragraph}]{path}"), a, b);
+    }
     if let (Some(ta), Some(tb)) = (shape_text_box(sa), shape_text_box(sb)) {
         for (k, (qa, qb)) in ta.paragraphs.iter().zip(tb.paragraphs.iter()).enumerate() {
             let p = format!("{path}.tb.p[{k}]");
@@ -1827,7 +2020,45 @@ fn diff_shape_char_shapes(
             detail,
         });
     }
+    if let (ShapeObject::Ole(oa), ShapeObject::Ole(ob)) = (sa, sb) {
+        let stored = |ole: &crate::model::shape::OleShape| {
+            (
+                ole.object_type,
+                ole.eq_baseline,
+                ole.has_moniker,
+                ole.drawing_aspect,
+            )
+        };
+        // 차트는 `hp:chart` 로 저장되어 OLE 속성을 싣지 않는다.
+        if oa.chart_id_ref.is_none() && stored(oa) != stored(ob) {
+            diff.push(IrDifference::ObjectStoredAttribute {
+                section,
+                paragraph,
+                path: path.to_string(),
+                detail: format!(
+                    "objectType/eqBaseLine/hasMoniker/drawAspect: expected={:?} actual={:?}",
+                    stored(oa),
+                    stored(ob)
+                ),
+            });
+        }
+    }
     if let (ShapeObject::Group(ga), ShapeObject::Group(gb)) = (sa, sb) {
+        let (pa, pb) = (&ga.preserved_children, &gb.preserved_children);
+        if pa != pb {
+            let detail = if pa.len() != pb.len() {
+                format!("count expected={} actual={}", pa.len(), pb.len())
+            } else {
+                let k = pa.iter().zip(pb).position(|(a, b)| a != b);
+                format!("changed at [{}]", k.unwrap_or_default())
+            };
+            diff.push(IrDifference::GroupPreservedObject {
+                section,
+                paragraph,
+                path: path.to_string(),
+                detail,
+            });
+        }
         for (k, (c1, c2)) in ga.children.iter().zip(gb.children.iter()).enumerate() {
             let p = format!("{path}.child[{k}]");
             diff_shape_char_shapes(diff, section, paragraph, &p, c1, c2);
@@ -2349,6 +2580,7 @@ mod tests {
 
         let mut a = doc_with_control(Control::Unknown(UnknownControl {
             ctrl_id: 0x1234_5678,
+            ..Default::default()
         }));
         a.sections[0].paragraphs[0].controls.push(picture_control());
         let b = doc_with_control(picture_control());

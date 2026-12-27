@@ -33,7 +33,7 @@ pub(super) enum Role {
 pub(super) fn is_operator(text: &str) -> bool {
     matches!(
         text,
-        "+" | "-" | "=" | ":" | "<" | ">" | "×" | "÷" | "≤" | "≥"
+        "+" | "-" | "=" | ":" | "<" | ">" | "×" | "÷" | "≤" | "≥" | "∘"
     )
 }
 
@@ -103,6 +103,8 @@ fn glyph(ch: char, role: Role) -> Option<(char, u16)> {
             // 독립 Print의 일반 괄호는 ASCII glyph가 아닌 수학 PUA다.
             '(' => (0xe044, 398),
             ')' => (0xe045, 398),
+            // 독립 현대 Print에서 인라인 |와 vert는 수학용 U+E04D를 쓴다.
+            '|' => (0xe04d, 205),
             _ => return None,
         },
         Role::Greek => {
@@ -151,6 +153,11 @@ pub(crate) fn semantic_fallback_glyph(family: &str, encoded: char) -> Option<(ch
     use std::sync::OnceLock;
     type Mappings = BTreeMap<char, (char, bool)>;
     static MAPPINGS: OnceLock<(Mappings, Mappings)> = OnceLock::new();
+    // 구형 수식 face는 1em 슬롯의 뺄셈표를 '-' 코드에 둔다. 공개 글꼴의 같은 코드는
+    // 짧은 붙임표라, 원 face가 없을 때는 뜻이 같은 U+2212로 그린다.
+    if encoded == '-' && family.eq_ignore_ascii_case(super::legacy_glyphs::FONT_FAMILY) {
+        return Some(('−', false));
+    }
     if !(0xe000..=0xf8ff).contains(&(encoded as u32)) {
         return None;
     }
@@ -158,11 +165,14 @@ pub(crate) fn semantic_fallback_glyph(family: &str, encoded: char) -> Option<(ch
     if !hancom_eqn && !family.eq_ignore_ascii_case(FONT_FAMILY) {
         return None;
     }
+    if family.eq_ignore_ascii_case(FONT_FAMILY) && encoded == '\u{e05b}' {
+        return Some(('∫', false));
+    }
     let maps = MAPPINGS.get_or_init(|| {
         let build = |extended: bool| {
             let mut map = Mappings::new();
             let characters = ('A'..='Z').chain('a'..='z').chain('0'..='9').chain(
-                "+-= :<>×÷≤≥∴∵,.()αβγδεζηθικλμνξοπρστυφχψωΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ∑∏△․%".chars(),
+                "+-= :<>×÷≤≥∴∵,.()|αβγδεζηθικλμνξοπρστυφχψωΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ∑∏△․%".chars(),
             );
             for character in characters {
                 for role in [
@@ -199,6 +209,21 @@ pub(crate) fn semantic_fallback_glyph(family: &str, encoded: char) -> Option<(ch
 
 /// 원 face의 실제 공급 범위를 아는 표면이 그 face에 없는 PUA 대신 그릴 공개 문자.
 /// 원 face가 글리프를 가졌거나 의미 대응이 없으면 `None`이고 원 코드를 그대로 그린다.
+/// 실제 수식 face에 원본 연산자 코드가 있을 때만 원본 표시 상자를 선택한다.
+pub(crate) fn available_operator_glyph<'a>(
+    glyph: Option<&'a super::layout::LayoutBox>,
+    source_covers: Option<&dyn Fn(&str, char) -> bool>,
+) -> Option<&'a super::layout::LayoutBox> {
+    let glyph = glyph?;
+    let super::layout::LayoutKind::HancomGlyphs(run) = &glyph.kind else {
+        return None;
+    };
+    run.glyphs
+        .chars()
+        .all(|ch| source_covers.is_none_or(|covers| covers(run.font_family, ch)))
+        .then_some(glyph)
+}
+
 /// SVG·Canvas가 같은 판정을 쓴다.
 pub(crate) fn source_fallback_glyph(
     family: &str,
@@ -209,6 +234,78 @@ pub(crate) fn source_fallback_glyph(
 }
 
 const HANCOM_EQN_FAMILY: &str = "HancomEQN";
+
+/// 기울임이 윤곽 자체에 있는 단일 변수의 런과 원 코드, 공개 문자.
+pub(super) fn intrinsic_variable(
+    body: &super::layout::LayoutBox,
+) -> Option<(&GlyphRun, char, char)> {
+    let super::layout::LayoutKind::HancomGlyphs(run) = &body.kind else {
+        return None;
+    };
+    if run.font_family != FONT_FAMILY
+        || run.positions.as_slice() != [0.0]
+        || run.shears.as_slice() != [0.0]
+    {
+        return None;
+    }
+    let mut codes = run.glyphs.chars();
+    let code = codes.next()?;
+    let (ch, true) = semantic_fallback_glyph(run.font_family, code)? else {
+        return None;
+    };
+    codes.next().is_none().then_some((run, code, ch))
+}
+
+/// 윗장식 밑의 단일 이탤릭 변수는 일반 글꼴의 기울임체와 잉크 모양이 다르다.
+/// 원 face가 없을 때만 공개 수학 윤곽을 쓰고, 런의 원점과 전진은 그대로 둔다.
+#[cfg(any(feature = "native-skia", target_arch = "wasm32"))]
+pub(crate) fn accented_variable_outline(
+    kind: super::symbols::DecoKind,
+    body: &super::layout::LayoutBox,
+    bold: bool,
+    source_covers: &dyn Fn(&str, char) -> bool,
+) -> Option<Vec<super::GlyphOutlineCommand>> {
+    use super::symbols::DecoKind::{Acute, Arch, Check, Grave};
+    if bold || !matches!(kind, Acute | Arch | Check | Grave) {
+        return None;
+    }
+    let (run, code, ch) = intrinsic_variable(body)?;
+    if source_covers(run.font_family, code) {
+        return None;
+    }
+    super::variable_outline::commands_at_origin(
+        ch,
+        body.font_size,
+        body.baseline + run.baseline_shift,
+        true,
+    )
+}
+
+// 관계형. 합성 글리프 공급 여부, 굵기와 장식 종류에 따른 윤곽 선택을 검사한다.
+// 2026-12-16T11:21:13+09:00. 직전 e4980b42eef3 (2026-12-16T11:13:46+09:00).
+#[cfg(all(test, feature = "native-skia"))]
+#[test]
+fn accented_outline_requires_missing_intrinsic_glyph() {
+    use super::layout::{EqLayout, LayoutKind};
+    use super::symbols::DecoKind;
+    let equation = crate::model::control::Equation {
+        font_size: 9600,
+        font_name: FONT_FAMILY.into(),
+        version_info: "Equation Version 60".into(),
+        ..Default::default()
+    };
+    let layout = EqLayout::for_equation(&equation, 96.0);
+    let marked = layout.layout(&super::parser::parse("check x"));
+    let LayoutKind::Decoration { kind, body, .. } = &marked.kind else {
+        panic!("expected check decoration")
+    };
+    let missing = |_: &str, _: char| false;
+    let present = |family: &str, ch: char| family == FONT_FAMILY && ch == '\u{e0fc}';
+    assert!(accented_variable_outline(*kind, body, false, &missing).is_some());
+    assert!(accented_variable_outline(*kind, body, false, &present).is_none());
+    assert!(accented_variable_outline(*kind, body, true, &missing).is_none());
+    assert!(accented_variable_outline(DecoKind::Bar, body, false, &missing).is_none());
+}
 
 /// 낱 글리프 상자(`LayoutKind::FontGlyph`)의 원 face 글자를 대신 그릴 문자.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,13 +391,17 @@ pub(super) fn measure(
     pad: f64,
     font_family: &'static str,
 ) -> Option<GlyphRun> {
-    if font_family != "HancomEQN" && matches!(role, Role::Greek | Role::BigOperator) {
+    if font_family != "HancomEQN" && matches!(role, Role::Greek) {
         return None;
     }
     if text.is_empty() || !fs.is_finite() || fs <= 0.0 || !dpi.is_finite() || dpi <= 0.0 {
         return None;
     }
-    let logical_size = (fs * 48.0 / dpi).round().max(1.0) * 2.0;
+    let logical_size = if font_family == "HancomEQN" {
+        (fs * 48.0 / dpi).round().max(1.0) * 2.0
+    } else {
+        f64::from(super::font_frame_metrics::logical_size_at_dpi(fs, dpi)?)
+    };
     let mut glyphs = String::new();
     let mut positions = Vec::new();
     let mut shears = Vec::new();
@@ -425,6 +526,8 @@ pub(crate) fn used_font_families(
                 pending.push(sup);
             }
             LayoutKind::BigOp { sub, sup, .. } => {
+                // The original operator glyph is optional. All renderers retain
+                // the public operator fallback when that font is unavailable.
                 pending.extend(sub.as_deref());
                 pending.extend(sup.as_deref());
             }

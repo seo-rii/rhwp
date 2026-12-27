@@ -8,6 +8,7 @@
 
 - 기여 구현과 제출은 [CONTRIBUTING.md](CONTRIBUTING.md)의 변경 범위별 절차를 따른다.
   외부 기여자에게 메인터너 전용 review/오늘할일 문서를 제출 조건으로 요구하지 않는다.
+- Studio 신규 메뉴·툴바·명령·대화상자·상태 및 오류 문구는 동일 변경에 한국어와 영문 카탈로그를 함께 추가한다. 내부 ID와 문서 값은 보존하고, 두 언어에서 실제 표시와 동작을 검증한다. [i18n 지침](rhwp-studio/src/i18n/README.md#신규-메뉴ui-추가-시-필수-검토)을 따른다.
 - 저장 파서·직렬화기의 필드나 레코드 배치 변경은 이전 rhwp 릴리스 저장본을 영향받는 배치별로
   열고 편집·재저장한 뒤 값의 보존을 확인한다. [기여자 반복 저장 검증](CONTRIBUTING.md#편집저장열기-기능과-반복-저장-검증)을 따른다.
 - 메인터너 검토, merge와 후속 처리는
@@ -187,9 +188,10 @@ CI 성공으로 대체하지 않는다. 후퇴·필수 증거 부족이 남으�
   (`scripts/`·`pkg/`·`rhwp-studio/`가 함께 있는 디렉터리)**에서
   `CARGO_TARGET_DIR="${rhwp_review_target_dir:?기본 작업공간에서 공용 target 경로를 먼저 고정하세요}" scripts/wasm-pack-locked.sh --target web --out-dir pkg`를
   실행한다. `rhwp-studio/` 안에서 실행하면 wrapper 경로와 출력 `pkg/`가 모두 달라져 실패하거나
-  개발 서버가 이전 bundle을 읽는다. 이 wrapper가 루트 기본 `pkg/` web package를 만든 뒤 `rhwp.js`와 `rhwp_bg.wasm`을
-  `rhwp-studio/public/`에도 자동 동기화한다. SHA-256 일치와 브라우저 새로고침 뒤 실제
-  동작을 확인한다. target 산출물만 만든 상태는 Studio 반영 검증이 아니다.
+  개발 서버가 이전 bundle을 읽는다. Vite의 기본 `@wasm`은 저장소 루트 `pkg/`를
+  직접 읽는다. `public/`을 직접 제공하는 배포 경로는 빌드 뒤 `scripts/sync_studio_wasm.py`로
+  명시적으로 동기화한다. 브라우저 새로고침 뒤 실제 수신 WASM의 SHA-256을 빌드 산출물과
+  대조하고 동작을 확인한다. target 산출물만 만든 상태는 Studio 반영 검증이 아니다.
 
 ## 수정 전에 확정할 것
 
@@ -208,6 +210,11 @@ CI 성공으로 대체하지 않는다. 후퇴·필수 증거 부족이 남으�
   포함된 라이선스 확인 테스트 자원을 명시적으로 공급한다. 설치 여부에 따라 검사를 조용히
   건너뛰지 않는다. 독립 Print 시각 측정에 사용한 글꼴 환경은 별도로 기록한다.
   전체·집중 회귀는 [최소 글꼴 환경](mydocs/manual/pr_review/local_validation.md#회귀-테스트의-최소-글꼴-환경)에서 실행하고 실제 노출된 글꼴을 확인한다.
+  macOS 격리 프로필은 공식 테스트 fixture(예: `ttfs/redistributable/happiness-sans/HappinessSansVF.ttf`)의
+  실제 읽기를 허용하고 개인 글꼴은 차단한다. 전체 컴파일 전에 양쪽 파일 접근과 글꼴 노출 목록,
+  `review_font_preflight.py isolated`의 성공을 확인한다.
+  보호문서 일괄 실행 계획에는 `linked_images`도 이관한다. `sample10` WASM의 연결 그림 3개를
+  전쪽 실행 전에 확인하며 [Visual Sweep 지침](mydocs/manual/verification/visual_sweep_guide.md)을 따른다.
   OTF를 포함한 글꼴 파일은 출처·라이선스·재배포 권한과 필요한 고지 절차를 확인하기 전에는
   저장소나 배포물에 넣지 않는다. 시스템에 설치돼 있다는 사실은 배포 허가가 아니다.
 - 새 회귀 테스트 파일은 **첫 줄부터** 실제 시각 측정 결과와 근거를 주석으로 기록한다.
@@ -372,6 +379,8 @@ SHA-256·이전/보존 경로·활성 유지/제거 목록·복원 조건을 기
   PDF와 rhwp의 표 괘선·문단 시작·그림 경계를 같은 좌표계에서 대조하고 위치 차이는 먼저 고친다(#7359 p14).
   `RHWP_FONT_PATH`의 모든 경로가 존재하고 입력 face를 공급하는지 확인한다. 존재하지 않는 과거 font
   경로의 fallback은 예외가 아니라 올바른 글꼴 공급으로 재실행할 사유다.
+  동명 전체판·소형판의 실제 사용 글리프와 폭을 확인하고 필요한 원본 프로그램 하나를 기준·후보에 공급한다.
+  [동명 글꼴과 실제 사용 글리프 확인](mydocs/manual/verification/visual_sweep_guide.md#동명-글꼴과-실제-사용-글리프-확인)을 따른다.
   직접 판독에서 큰 차이가 남으면 비용이 큰 전체 회귀를 시작하기 전에 원인을 수정하고 다시
   캡처한다. 작은 정렬 불변식의 PASS로 외곽선·뒤 문단·줄바꿈 차이를 승인하지 않는다.
   기준 입력을 재생성할 때는 기존 실패 입력을 보존하고 바뀐 저장 정보를 공개하며, 새 입력의

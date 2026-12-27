@@ -13,11 +13,21 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 thread_local! {
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+    static THREAD_SKIA_REPLAY_INDEXES: Cell<u64> = const { Cell::new(0) };
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+    static THREAD_SKIA_CONTENT_DIGESTS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+    static THREAD_SKIA_FAMILY_ENUMERATIONS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+    static THREAD_SKIA_FONT_SOURCE_COPIES: Cell<u64> = const { Cell::new(0) };
     static THREAD_PAGE_TREE_COPIES: Cell<u64> = const { Cell::new(0) };
+    static THREAD_LAYER_TREE_COPIES: Cell<u64> = const { Cell::new(0) };
     static THREAD_LAYER_TREE_BUILDS: Cell<u64> = const { Cell::new(0) };
     static THREAD_TYPESET_PARAGRAPHS: Cell<u64> = const { Cell::new(0) };
     static THREAD_DOCUMENT_SNAPSHOTS: Cell<u64> = const { Cell::new(0) };
     static THREAD_CELL_UNIT_PARAGRAPHS: Cell<u64> = const { Cell::new(0) };
+    static THREAD_TABLE_ROW_HEIGHT_SOLVES: Cell<u64> = const { Cell::new(0) };
     static THREAD_PAGE_TREE_BUILDS: Cell<u64> = const { Cell::new(0) };
     static THREAD_EQUATION_FRAME_LAYOUTS: Cell<u64> = const { Cell::new(0) };
     static THREAD_EQUATION_KEY_COPIES: Cell<u64> = const { Cell::new(0) };
@@ -87,8 +97,63 @@ impl std::ops::AddAssign for WorkCounters {
     }
 }
 
+/// 현재 스레드에서 Skia 글꼴 원본 전체를 메모리 Data로 복사한 횟수다.
+/// 파일 매핑과 공유 참조 복제, 호환성을 위한 개별 face 재포장은 제외한다.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub fn thread_skia_font_source_copies() -> u64 {
+    THREAD_SKIA_FONT_SOURCE_COPIES.with(Cell::get)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub(crate) fn record_skia_font_source_copy() {
+    THREAD_SKIA_FONT_SOURCE_COPIES.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+/// 호출 스레드에서 기본 서체 관리자의 시스템 family 목록을 열거한 횟수.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub fn thread_skia_family_enumerations() -> u64 {
+    THREAD_SKIA_FAMILY_ENUMERATIONS.with(Cell::get)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub(crate) fn record_skia_family_enumeration() {
+    THREAD_SKIA_FAMILY_ENUMERATIONS.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+/// 같은 불변 쪽과 재생 모드에서 재사용할 수 있는 색인의 실제 생성 횟수.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub fn thread_skia_replay_indexes() -> u64 {
+    THREAD_SKIA_REPLAY_INDEXES.with(Cell::get)
+}
+
+/// 정적 그림과 글리프 키를 위해 원본을 읽어 digest를 계산한 횟수.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub fn thread_skia_content_digests() -> u64 {
+    THREAD_SKIA_CONTENT_DIGESTS.with(Cell::get)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub(crate) fn record_skia_replay_index() {
+    THREAD_SKIA_REPLAY_INDEXES.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub(crate) fn record_skia_content_digest() {
+    THREAD_SKIA_CONTENT_DIGESTS.with(|count| count.set(count.get().saturating_add(1)));
+}
+
 pub(crate) fn record_page_tree_copy() {
     THREAD_PAGE_TREE_COPIES.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+/// 현재 스레드가 소유한 레이어 트리 전체를 복제한 횟수다. Arc 복제는 제외한다.
+/// 기존 벤치 JSON의 작업량 스키마와 독립적으로 구간 양 끝의 차이를 읽는다.
+pub fn thread_layer_tree_copies() -> u64 {
+    THREAD_LAYER_TREE_COPIES.with(Cell::get)
+}
+
+pub(crate) fn record_layer_tree_copy() {
+    THREAD_LAYER_TREE_COPIES.with(|count| count.set(count.get().saturating_add(1)));
 }
 
 pub(crate) fn record_layer_tree_build() {
@@ -107,6 +172,16 @@ pub(crate) fn record_document_snapshot() {
 pub(crate) fn record_cell_unit_paragraphs(paragraphs: usize) {
     THREAD_CELL_UNIT_PARAGRAPHS
         .with(|count| count.set(count.get().saturating_add(paragraphs as u64)));
+}
+
+/// 호출 스레드에서 측정 원장 없이 표의 행 높이를 실제로 푼 횟수다.
+/// 표를 빌린 범위 안에서 이미 푼 값을 돌려준 질의는 제외한다.
+pub fn thread_table_row_height_solves() -> u64 {
+    THREAD_TABLE_ROW_HEIGHT_SOLVES.with(Cell::get)
+}
+
+pub(crate) fn record_table_row_height_solve() {
+    THREAD_TABLE_ROW_HEIGHT_SOLVES.with(|count| count.set(count.get().saturating_add(1)));
 }
 
 /// `DocumentCore::build_page_tree` (비캐시 빌드) 호출 누적.

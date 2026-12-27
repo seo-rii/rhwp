@@ -9,6 +9,8 @@ use crate::model::image::ImageEffect;
 use crate::paint::{ResolvedImageKind, ResolvedImagePayload};
 use crate::renderer::render_tree::ImageNode;
 
+pub(super) const MIN_JPEG_RGB_BYTES: usize = 4000;
+
 /// 기본 Print 압축의 고색수 품질 판정은 원본 팔레트와 요청 품질을 소비한다.
 /// 사전 RGB555 변환이나 다른 인코더 진입점이 이 판정을 대신하지 않는다.
 pub(super) fn quality_for_palette(quality: u8, source_colors: usize) -> u8 {
@@ -82,11 +84,14 @@ pub(crate) fn print_device_image_payload(
     width_points: f64,
     logical_size_points: (f64, f64),
     in_shape_group: bool,
+    print_png_rgb555: Option<bool>,
 ) -> Option<ResolvedImagePayload> {
     // 묶음의 원본 그림은 자식 창이 아니라 전체 자원을 Print에 싣는 독립 계약이다.
     // 묶음 재생의 clip·행렬은 기존 경로를 보존한다.
     if !in_shape_group {
-        if let Some(payload) = super::print_bitmap_window::payload(image, width_points, None) {
+        if let Some(payload) =
+            super::print_bitmap_window::payload(image, width_points, print_png_rgb555)
+        {
             return Some(payload);
         }
     }
@@ -188,14 +193,8 @@ pub(crate) fn print_device_image_payload(
             super::print_window::SourceWindow::for_image(image, header.width, header.height)?;
         let (visible, _) =
             super::print_tone::decode_transfer_pixels(source, format, Some(window.bounds))?;
-        let mut colors = HashSet::with_capacity(1025);
-        for pixel in visible.pixels() {
-            colors.insert([pixel[0], pixel[1], pixel[2]]);
-            if colors.len() > 1024 {
-                break;
-            }
-        }
-        quality_for_palette(quality, colors.len())
+        let count = count_colors(visible.pixels().map(|p| [p[0], p[1], p[2]]));
+        quality_for_palette(quality, count)
     } else {
         quality
     };
@@ -238,16 +237,33 @@ fn encode(payload: &ResolvedImagePayload, quality: u8) -> Option<Vec<u8>> {
         _ => return None,
     };
     let (rgba, _) = super::print_tone::decode_transfer_pixels(&payload.data, format, None)?;
-    if rgba.as_raw().len() / 4 * 3 < 4000 || rgba.pixels().any(|pixel| pixel[3] != 255) {
+    if rgba.as_raw().len() / 4 * 3 < MIN_JPEG_RGB_BYTES
+        || rgba.pixels().any(|pixel| pixel[3] != 255)
+    {
         return None;
     }
     encode_rgb(image::DynamicImage::ImageRgba8(rgba).to_rgb8(), quality)
 }
 
 pub(super) fn palette_len(rgb: &image::RgbImage) -> usize {
+    palette_len_bytes(rgb.as_raw())
+}
+
+pub(super) fn palette_len_bytes(rgb: &[u8]) -> usize {
+    count_colors(
+        rgb.chunks_exact(3)
+            .map(|pixel| [pixel[0], pixel[1], pixel[2]]),
+    )
+}
+
+fn count_colors(pixels: impl Iterator<Item = [u8; 3]>) -> usize {
     let mut colors = HashSet::with_capacity(1025);
-    for pixel in rgb.pixels() {
-        colors.insert([pixel[0], pixel[1], pixel[2]]);
+    let mut previous = None;
+    for rgb in pixels {
+        if previous.replace(rgb) == Some(rgb) {
+            continue;
+        }
+        colors.insert(rgb);
         if colors.len() > 1024 {
             break;
         }
@@ -261,7 +277,7 @@ pub(super) fn encode_rgb(rgb: image::RgbImage, quality: u8) -> Option<Vec<u8>> {
         u16::try_from(rgb.width()).ok()?,
         u16::try_from(rgb.height()).ok()?,
     );
-    if rgb.as_raw().len() < 4000 || palette_len(&rgb) < 32 {
+    if rgb.as_raw().len() < MIN_JPEG_RGB_BYTES || palette_len(&rgb) < 32 {
         return None;
     }
     let mut data = Vec::new();

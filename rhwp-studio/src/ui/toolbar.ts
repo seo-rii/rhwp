@@ -18,11 +18,11 @@ interface FontMenuEntry {
 const BASE_FONTS = ['함초롬바탕', '함초롬돋움', '맑은 고딕', '나눔고딕', '바탕', '돋움', '궁서'];
 
 const FONT_MENU_CATEGORIES: ReadonlyArray<{ id: FontMenuCategory; label: string }> = [
-  { id: 'all', label: t('dialog.toolbar.label') },
-  { id: 'current', label: t('dialog.toolbar.label.xd6736f') },
-  { id: 'document', label: t('dialog.toolbar.label.x59330b') },
-  { id: 'fontSets', label: t('dialog.toolbar.label.xfef286') },
-  { id: 'system', label: t('dialog.toolbar.label.x8a1767') },
+  { id: 'all', get label() { return t('dialog.toolbar.label'); } },
+  { id: 'current', get label() { return t('dialog.toolbar.label.xd6736f'); } },
+  { id: 'document', get label() { return t('dialog.toolbar.label.x59330b'); } },
+  { id: 'fontSets', get label() { return t('dialog.toolbar.label.xfef286'); } },
+  { id: 'system', get label() { return t('dialog.toolbar.label.x8a1767'); } },
 ];
 
 /** 서식 도구 모음 (style-bar) 컨트롤러 */
@@ -285,31 +285,9 @@ export class Toolbar {
       }
 
       const langVal = this.fontLang.value;
-      if (langVal === 'all') {
-        // 전체 언어 일괄 적용
-        const fontId = this.wasm.findOrCreateFontId(name);
-        if (fontId >= 0) {
-          this.eventBus.emit('format-char', { fontId } as CharProperties);
-        }
-      } else {
-        // 특정 언어만 적용 (fontIds 배열)
-        const langIdx = parseInt(langVal, 10);
-        const fontId = this.wasm.findOrCreateFontIdForLang(langIdx, name);
-        if (fontId >= 0 && this.lastFontFamilies) {
-          // 현재 fontIds를 기반으로 해당 언어만 교체
-          const ids: number[] = [];
-          for (let i = 0; i < 7; i++) {
-            if (i === langIdx) {
-              ids.push(fontId);
-            } else {
-              // 다른 언어는 현재 글꼴 ID 유지 (기존 값 조회)
-              const existingName = this.lastFontFamilies[i] || this.lastFontFamilies[0];
-              ids.push(this.wasm.findOrCreateFontIdForLang(i, existingName));
-            }
-          }
-          this.eventBus.emit('format-char', { fontIds: ids } as CharProperties);
-        }
-      }
+      const families = Array.from({ length: 7 }, (_, slot) => langVal === 'all' || slot === Number(langVal) ? name : null);
+      const fontSlotIds = this.wasm.resolveFontSlotIds(families);
+      if (fontSlotIds) this.eventBus.emit('format-char', { fontSlotIds } as CharProperties);
     });
 
     // 언어 선택 변경 시 해당 언어의 글꼴명을 드롭다운에 표시
@@ -384,6 +362,7 @@ export class Toolbar {
     actRow.className = 'sb-hl-palette-actions';
     const btnNone = document.createElement('button');
     btnNone.textContent = t('dialog.toolbar.btnNone.text');
+    btnNone.setAttribute('data-i18n', 'dialog.toolbar.btnNone.text');
     btnNone.addEventListener('mousedown', (e) => {
       e.preventDefault();
     });
@@ -395,10 +374,12 @@ export class Toolbar {
     });
     const btnOther = document.createElement('button');
     btnOther.textContent = t('dialog.toolbar.btnOther.text');
+    btnOther.setAttribute('data-i18n', 'dialog.toolbar.btnOther.text');
     const hiddenPicker = document.createElement('input');
     hiddenPicker.type = 'color';
     hiddenPicker.tabIndex = -1;
     hiddenPicker.setAttribute('aria-label', t('dialog.toolbar.setupHighlightPicker.label'));
+    hiddenPicker.setAttribute('data-i18n-aria-label', 'dialog.toolbar.setupHighlightPicker.label');
     hiddenPicker.value = this.highlightColor;
     hiddenPicker.style.cssText = 'position:absolute;width:0;height:0;opacity:0;';
     btnOther.addEventListener('mousedown', (e) => {
@@ -852,10 +833,12 @@ export class Toolbar {
     if (fontSets.length === 0) return;
 
     // 기존 optgroup 제거 (재호출 대비)
-    this.fontName.querySelectorAll('optgroup[label="대표 글꼴"]').forEach(g => g.remove());
+    this.fontName.querySelectorAll('optgroup[data-font-set-group]').forEach(g => g.remove());
 
     const group = document.createElement('optgroup');
-    group.label = '대표 글꼴';
+    group.dataset.fontSetGroup = '';
+    group.label = t('ui.toolbar.xae6b05b8c');
+    group.setAttribute('data-i18n-label', 'ui.toolbar.xae6b05b8c');
 
     for (const fs of fontSets) {
       const opt = document.createElement('option');

@@ -638,6 +638,7 @@ fn sweep_paragraph(base: &str, a: &Paragraph, b: &Paragraph, out: &mut Divergenc
         rebuilt_source_line_frame: _,
         // 렌더 흐름 투영 전의 원점은 원본 IR 속성이 아니다.
         layout_stored_first_origin: _,
+        layout_owns_row_height: _,
         // 로드 후 재구성된 본문 축의 조판 전용 출처는 원본 IR 비교 대상이 아니다.
         layout_rebased_body_axis: _,
         // [#5961] 저장 lineseg 의 축 보정폭 — 출처 컨테이너가 결정하는 IR 전용 부수
@@ -647,6 +648,9 @@ fn sweep_paragraph(base: &str, a: &Paragraph, b: &Paragraph, out: &mut Divergenc
         text,
         char_offsets,
         literal_figure_spaces,
+        // HWPX 자체의 unknownch는 원래 코드를 담지만, HWP5에서 변환한 □는
+        // 한글도 리터럴로 쓴다(#6873). 형식 간 비교에서는 표시 문자를 text로 비교한다.
+        unpaired_surrogates: _,
         nb_space_control_indices,
         char_shapes,
         line_segs,
@@ -670,8 +674,10 @@ fn sweep_paragraph(base: &str, a: &Paragraph, b: &Paragraph, out: &mut Divergenc
         cell_vpos_reset: _,
         stored_flow_shifted: _,
         cell_lines_edited: _,
+        created_table_cell: _,
         // 행 메트릭의 출처와 계산한 번호는 직렬화 원문에 없는 파생값이다.
         layout_space_metrics: _,
+        layout_lines_from_load: _,
         hwp3_saved_space_corrections: _,
         layout_object_projection: _,
         source_terminal_inline_shape_line: _,
@@ -948,6 +954,7 @@ fn sweep_caption_paragraphs(
 /// 표 — `..` 없는 철저 구조 분해. 필드가 추가되면 컴파일이 깨진다.
 fn sweep_table(base: &str, a: &Table, b: &Table, out: &mut DivergenceCollector) {
     let Table {
+        hwpx_label,
         attr,
         row_count,
         col_count,
@@ -979,6 +986,7 @@ fn sweep_table(base: &str, a: &Table, b: &Table, out: &mut DivergenceCollector) 
         };
     }
     f!(attr);
+    f!(hwpx_label);
     f!(row_count);
     f!(col_count);
     f!(cell_spacing);
@@ -1045,6 +1053,7 @@ fn sweep_cell(base: &str, a: &Cell, b: &Cell, out: &mut DivergenceCollector) {
         is_header,
         raw_list_extra,
         field_name,
+        sub_list_metatag,
         dirty_flag,
     } = a;
 
@@ -1069,6 +1078,7 @@ fn sweep_cell(base: &str, a: &Cell, b: &Cell, out: &mut DivergenceCollector) {
     f!(is_header);
     f!(raw_list_extra);
     f!(field_name);
+    f!(sub_list_metatag);
     f!(dirty_flag);
 
     sweep_paragraphs(

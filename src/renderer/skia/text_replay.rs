@@ -399,11 +399,13 @@ impl SkiaTextReplay<'_> {
                     (fs as f32, r as f32)
                 };
                 let pdf_bullet_font = std::cell::OnceCell::new();
+                let pdf_middle_dot_font = std::cell::OnceCell::new();
                 let has_ratio = style.has_horizontal_ratio();
                 let shaped_spans = if suppress_glyphs {
                     Vec::new()
                 } else {
                     super::text_shaping::prepare_shaped_spans(
+                        text,
                         &clusters,
                         visual_positions.as_ref(),
                         self.text_shaper,
@@ -458,7 +460,14 @@ impl SkiaTextReplay<'_> {
                         crate::renderer::stroke_pattern::char_outline_stroke(style.outline_type)
                     })
                     .flatten();
-                let draw_text_pass = |color: Color, stroke_width: Option<f32>, dx: f32, dy: f32| {
+                let draw_text_pass = |color: Color,
+                                      stroke_width: Option<f32>,
+                                      effect: Option<_>| {
+                    let [dx, dy]: [f32; 2] = effect.unwrap_or_default();
+                    // Even a zero-offset shadow is a separate decorative pass.
+                    // Explicit stroke already draws the glyph as text in PDF.
+                    let semantic_fill =
+                        self.pdf_fonts.is_some() && effect.is_none() && style.text_paint.is_none();
                     let mut text_paint = Paint::default();
                     text_paint.set_anti_alias(true);
                     text_paint.set_color(color);
@@ -515,6 +524,7 @@ impl SkiaTextReplay<'_> {
                             }
                             continue;
                         }
+                        let pdf_source = semantic_fill.then_some(*cluster);
                         let painted = visual_positions
                             .as_ref()
                             .map(|p| p.mirrored(cluster, *char_idx))
@@ -592,7 +602,9 @@ impl SkiaTextReplay<'_> {
                                     canvas.draw_path(&outline.detach(), &text_paint);
                                 }
                                 crate::renderer::implicit_symbol::InkShape::Ring { inner }
-                                | crate::renderer::implicit_symbol::InkShape::Frame { inner } => {
+                                | crate::renderer::implicit_symbol::InkShape::Frame {
+                                    inner, ..
+                                } => {
                                     let (irx, iry) = (rx * inner, ry * inner);
                                     let hole = skia_safe::Rect::from_xywh(
                                         (cx - irx) as f32,
@@ -622,10 +634,11 @@ impl SkiaTextReplay<'_> {
                                     == Some(&'\u{f09f}')
                             {
                                 if let Some(font) = pdf_bullet_font.get_or_init(|| {
-                                    super::pdf_fonts::semantic_bullet_font(
+                                    super::pdf_fonts::semantic_symbol_font(
                                         self.font_mgr,
                                         self.bundled_typefaces,
                                         font_size,
+                                        '•',
                                     )
                                 }) {
                                     let mut semantic_paint = Paint::default();
@@ -701,6 +714,32 @@ impl SkiaTextReplay<'_> {
                                     * crate::renderer::render_tree::MIDDLE_DOT_RADIUS_EM as f32,
                                 &dot_paint,
                             );
+                            // #10180: vector paint still owns the visible ink. Publish
+                            // the original Unicode character once in Direct PDF's text layer.
+                            if semantic_fill {
+                                if let Some(font) = pdf_middle_dot_font.get_or_init(|| {
+                                    super::pdf_fonts::semantic_symbol_font(
+                                        self.font_mgr,
+                                        self.bundled_typefaces,
+                                        font_size,
+                                        '·',
+                                    )
+                                }) {
+                                    let mut font = font.clone();
+                                    let width = font.measure_str("·", None).0;
+                                    if width > 0.0 && advance > 0.0 {
+                                        font.set_scale_x(advance / width);
+                                    }
+                                    let mut semantic_paint = Paint::default();
+                                    semantic_paint.set_alpha(0);
+                                    canvas.draw_str(
+                                        "·",
+                                        (char_x, y as f32),
+                                        &font,
+                                        &semantic_paint,
+                                    );
+                                }
+                            }
                             continue;
                         }
                         // [#6127] 한컴 합성 PUA 기호(사각 안 숫자 등) 평문 폴백 —
@@ -878,6 +917,7 @@ impl SkiaTextReplay<'_> {
                                         (char_x, char_y),
                                         glyph_paint,
                                         self.raster_target,
+                                        pdf_source,
                                     ) {
                                         canvas.draw_str(
                                             glyph_text,
@@ -951,6 +991,7 @@ impl SkiaTextReplay<'_> {
                                     (char_x + fit_dx, char_y),
                                     glyph_paint,
                                     self.raster_target,
+                                    pdf_source,
                                 ) {
                                     fonts::draw_positioned_cluster(
                                         canvas,
@@ -1014,24 +1055,29 @@ impl SkiaTextReplay<'_> {
                         draw_text_pass(
                             colorref_to_skia(style.shadow_color, 1.0),
                             None,
-                            shadow_x as f32,
-                            shadow_y as f32,
+                            Some([shadow_x as f32, shadow_y as f32]),
                         );
                     }
                     if let Some((width, _)) = &outline {
                         draw_text_pass(
                             colorref_to_skia(style.color, 1.0),
                             Some(*width as f32),
-                            0.0,
-                            0.0,
+                            None,
                         );
                     }
-                    if style.emboss {
-                        draw_text_pass(Color::WHITE, None, -1.0, -1.0);
-                        draw_text_pass(Color::from_argb(255, 96, 96, 96), None, 1.0, 1.0);
-                    } else if style.engrave {
-                        draw_text_pass(Color::from_argb(255, 96, 96, 96), None, -1.0, -1.0);
-                        draw_text_pass(Color::WHITE, None, 1.0, 1.0);
+                    for (offset, color) in crate::paint::text_relief::passes(
+                        style.emboss,
+                        style.engrave,
+                        f64::from(font_size),
+                    )
+                    .into_iter()
+                    .flatten()
+                    {
+                        draw_text_pass(
+                            colorref_to_skia(color, 1.0),
+                            None,
+                            Some([offset as f32; 2]),
+                        );
                     }
                     if let Some(explicit) = style.text_paint {
                         let p = explicit.paint;
@@ -1039,18 +1085,16 @@ impl SkiaTextReplay<'_> {
                             draw_text_pass(
                                 colorref_to_skia(style.color, f32::from(p.fill_alpha) / 255.0),
                                 None,
-                                0.0,
-                                0.0,
+                                None,
                             );
                         }
                         draw_text_pass(
                             colorref_to_skia(p.stroke_color, f32::from(p.stroke_alpha) / 255.0),
                             Some(explicit.width as f32),
-                            0.0,
-                            0.0,
+                            None,
                         );
                     } else if outline.is_none() {
-                        draw_text_pass(colorref_to_skia(style.color, 1.0), None, 0.0, 0.0);
+                        draw_text_pass(colorref_to_skia(style.color, 1.0), None, None);
                     }
                 }
 
@@ -1077,7 +1121,12 @@ impl SkiaTextReplay<'_> {
                             for (dy_em, width_em) in multi_lines {
                                 lines.styled(
                                     start_x,
-                                    y as f32 + font_size * *dy_em as f32,
+                                    y as f32
+                                        + font_size * *dy_em as f32
+                                        + crate::renderer::text_decoration::bottom_underline_shift(
+                                            style,
+                                            font_size as f64,
+                                        ) as f32,
                                     end_x,
                                     color,
                                     (font_size * *width_em as f32).max(0.3),
@@ -1086,13 +1135,15 @@ impl SkiaTextReplay<'_> {
                                 );
                             }
                         } else {
-                            let line_y = match style.underline {
-                                UnderlineType::Top => y as f32 - font_size + 1.0,
-                                _ => y as f32
-                                    + font_size
-                                        * crate::renderer::text_decoration::UNDERLINE_BASELINE_RATIO
-                                            as f32,
-                            };
+                            let line_y =
+                                match style.underline {
+                                    UnderlineType::Top => y as f32 - font_size + 1.0,
+                                    _ => y as f32
+                                        + crate::renderer::text_decoration::bottom_underline_offset(
+                                            style,
+                                            font_size as f64,
+                                        ) as f32,
+                                };
                             lines.shape(start_x, line_y, end_x, color, style.underline_shape);
                         }
                     }

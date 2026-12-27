@@ -24,14 +24,44 @@ impl LayoutEngine {
         &self,
         table: &Table,
         styles: &ResolvedStyleSet,
-    ) -> Option<crate::renderer::height_measurer::MeasuredTable> {
-        if self.profile.get().hwp3_layout()
-            || !table.cells.iter().any(|cell| {
-                crate::renderer::float_placement::has_reflow_block_cell_host(&cell.paragraphs)
-            })
+    ) -> Option<std::sync::Arc<crate::renderer::height_measurer::MeasuredTable>> {
+        let profile = self.profile.get();
+        let column_spacing = self.section_column_spacing_hu.get();
+        // 같은 조판 범위에서 후보 행·병합 셀마다 표 전체를 재측정하지 않는다.
+        // 원장은 표와 스타일의 borrow가 끝나면 사라진다.
+        if let Some(measured) =
+            self.table_row_heights
+                .get_reflow_block(table, styles, profile, column_spacing)
         {
-            return None;
+            return measured;
         }
+        let measured = if !profile.hwp3_layout()
+            && table.cells.iter().any(|cell| {
+                crate::renderer::float_placement::has_reflow_block_cell_host(&cell.paragraphs)
+            }) {
+            let measure = self.measure_table_for_row_frames(table, styles);
+            measure
+                .row_frame_heights
+                .is_some()
+                .then(|| std::sync::Arc::new(measure))
+        } else {
+            None
+        };
+        self.table_row_heights.put_reflow_block(
+            table,
+            styles,
+            profile,
+            column_spacing,
+            measured.clone(),
+        );
+        measured
+    }
+
+    pub(in crate::renderer::layout) fn measure_table_for_row_frames(
+        &self,
+        table: &Table,
+        styles: &ResolvedStyleSet,
+    ) -> crate::renderer::height_measurer::MeasuredTable {
         let profile = self.profile.get();
         let measurer = crate::renderer::height_measurer::HeightMeasurer::new(self.dpi)
             .with_stored_geometry_policy(profile.stored_geometry_policy())
@@ -42,9 +72,7 @@ impl LayoutEngine {
         if let Some(spacing) = self.section_column_spacing_hu.get() {
             measurer.set_section_column_spacing_hu(spacing);
         }
-        let measured = measurer.measure_table(table, 0, 0, styles);
-        measured.row_frame_heights.as_ref()?;
-        Some(measured)
+        measurer.measure_table(table, 0, 0, styles)
     }
 
     /// 셀 단위 나눔의 페이지 초과 여부는 호스트 밴드와 부동 자식 프레임을 구분한다.

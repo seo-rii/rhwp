@@ -27,9 +27,6 @@ import type { CellPathEntry, DocumentPosition } from '@/core/types';
 const inTable = (ctx: EditorContext) => ctx.inTable;
 const inTableOrCellSelection = (ctx: EditorContext) => ctx.inTable || ctx.inCellSelectionMode;
 const hasMultiCellSelection = (ctx: EditorContext) => ctx.hasMultiCellSelection;
-// HWP/HWPX cannot persist independent per-row or per-column geometry. Keep
-// commands that require that representation unavailable at command routing.
-const localTableGeometryCanPersist = () => false;
 
 type CellRange = { startRow: number; startCol: number; endRow: number; endCol: number };
 type TableDimensions = { rowCount: number; colCount: number; cellCount: number };
@@ -136,13 +133,13 @@ function stub(id: string, label: string, icon?: string, shortcut?: string): Comm
 
 function blockCalcCommand(
   id: string,
-  label: string,
+  labelKey: string,
   func: BlockCalculationFunction,
   shortcut: string,
 ): CommandDef {
   return {
     id,
-    label,
+    get label() { return t(labelKey); },
     shortcutLabel: shortcut,
     canExecute: inTable,
     execute(services) {
@@ -299,7 +296,7 @@ function applyTableDeleteRowColumn(
   if (!ctx) return;
   const { ih, pos, cellInfo } = ctx;
   const nested = isNestedPath(pos.cellPath);
-  safeTableOp(() => ih.executeOperation({
+  const deleted = safeTableOp(() => ih.executeOperation({
     kind: 'snapshot',
     operationType: mode === 'row' ? 'deleteTableRow' : 'deleteTableColumn',
     operation: (wasm) => {
@@ -326,6 +323,8 @@ function applyTableDeleteRowColumn(
       return { ...pos, charOffset: 0, ...corrected };
     },
   }), '줄/칸 지우기');
+  // 셀 선택 표시는 DOM 오버레이라 구조가 바뀌어도 스스로 사라지지 않는다.
+  if (deleted) ih.exitCellSelectionMode();
   restoreEditorFocus(ih);
 }
 
@@ -363,14 +362,60 @@ function createTableInCell(
   };
 }
 
+function equalizeSelectedCellBlock(services: CommandServices, axis: 'width' | 'height'): void {
+  const ih = services.getInputHandler();
+  if (!ih) return;
+  const selection = ih.getResolvedCellSelection();
+  const ctx = ih.getCellTableContext();
+  if (!selection || selection.cellIndices.length < 2 || !ctx || hasNonRectangularCellSelection(ih)) return;
+  const { range } = selection;
+  const { sec, ppi, ci, cellPath } = ctx;
+  const cursor = ih.getCursorPosition();
+  const nested = isNestedPath(cellPath);
+  const sameTable = cursor.sectionIndex === sec && cursor.parentParaIndex === ppi
+    && cursor.controlIndex === ci
+    && (nested ? isSameNestedTablePath(cellPath, cursor.cellPath) : !isNestedPath(cursor.cellPath));
+  const cursorCell = cursor.cellPath?.at(-1)?.cellIndex ?? cursor.cellIndex;
+  const keepCursor = sameTable && cursorCell !== undefined && selection.cellIndices.includes(cursorCell);
+  const oldCell = keepCursor ? cursorCell! : selection.cellIndices[0];
+  const paraIndex = keepCursor ? cursor.cellPath?.at(-1)?.cellParaIndex ?? cursor.cellParaIndex ?? 0 : 0;
+  let changed = false;
+  const succeeded = safeTableOp(() => ih.executeOperation({
+    kind: 'snapshot',
+    operationType: 'equalizeTableCellSizes',
+    operation: (wasm) => {
+      const { startRow, startCol, endRow, endCol } = range;
+      const result = nested
+        ? wasm.equalizeTableCellSizesByPath(sec, ppi, cellPath!, startRow, startCol, endRow, endCol, axis)
+        : wasm.equalizeTableCellSizes(sec, ppi, ci, startRow, startCol, endRow, endCol, axis);
+      if (!result.ok) throw new Error('셀 크기를 같게 맞출 수 없습니다.');
+      if (!result.changed) return null;
+      const cellIndex = result.cellMap[oldCell];
+      const targetPath = cellPath && withCellPathTarget(cellPath, cellIndex, paraIndex);
+      changed = true;
+      return {
+        sectionIndex: sec, parentParaIndex: ppi, controlIndex: ci,
+        paragraphIndex: paraIndex, charOffset: keepCursor ? cursor.charOffset : 0,
+        cellIndex: targetPath?.[0].cellIndex ?? cellIndex,
+        cellParaIndex: targetPath?.[0].cellParaIndex ?? paraIndex,
+        cellPath: targetPath,
+        ...(nested && cursor.isTextBox ? { isTextBox: true } : {}),
+      };
+    },
+  }), '셀 크기를 같게 맞추기');
+  if (succeeded && changed) ih.exitCellSelectionMode();
+}
+
 export const tableCommands: CommandDef[] = [
-  { id: 'table:create', label: t('command.table.create.label'), icon: 'icon-table',
+  { id: 'table:create', get label() { return t('command.table.create.label'); }, icon: 'icon-table',
+    shortcutLabel: 'Ctrl+M,T',
     opensDialog: true,
     // [#8262] 표 칸 안에서도 만든다(깊이 무관). 글상자 안은 아직 받지 않는다.
     canExecute: (ctx) => ctx.hasDocument,
     execute(services, params) {
       const ih = services.getInputHandler();
       if (!ih) return;
+      if (ih.isInSeparateCaretSpace?.() || (ih as any).cursor?.isInHeaderFooter?.() || (ih as any).cursor?.isInFootnote?.()) return;
       const pos = ih.getCursorPosition();
       if (pos.isTextBox) return;
       const inCell = pos.parentParaIndex !== undefined;
@@ -379,6 +424,7 @@ export const tableCommands: CommandDef[] = [
       dialog.onApply = (rows, cols, options?: TableCreateOptions) => {
         const ih2 = services.getInputHandler();
         if (!ih2) return;
+        if (ih2.isInSeparateCaretSpace?.() || (ih2 as any).cursor?.isInHeaderFooter?.() || (ih2 as any).cursor?.isInFootnote?.()) return;
         safeTableOp(() => ih2.executeOperation({
           kind: 'snapshot',
           operationType: 'createTable',
@@ -419,7 +465,8 @@ export const tableCommands: CommandDef[] = [
   {
     id: 'table:cell-props',
     opensDialog: true,
-    label: t('command.table.cellProps.label'),
+    get label() { return t('command.table.cellProps.label'); },
+    shortcutLabel: 'P',
     canExecute: (ctx) => ctx.inTable || ctx.inCellSelectionMode || ctx.inTableObjectSelection,
     execute(services) {
       const ih = services.getInputHandler();
@@ -443,7 +490,7 @@ export const tableCommands: CommandDef[] = [
   {
     id: 'table:border-each',
     opensDialog: true,
-    label: t('command.table.borderEach.registryLabel'),
+    get label() { return t('command.table.borderEach.registryLabel'); },
     canExecute: inTable,
     execute(services) {
       const ih = services.getInputHandler();
@@ -468,7 +515,7 @@ export const tableCommands: CommandDef[] = [
   {
     id: 'table:border-one',
     opensDialog: true,
-    label: t('command.table.borderOne.registryLabel'),
+    get label() { return t('command.table.borderOne.registryLabel'); },
     canExecute: hasMultiCellSelection,
     execute(services) {
       const ih = services.getInputHandler();
@@ -493,7 +540,7 @@ export const tableCommands: CommandDef[] = [
   {
     id: 'table:insert-row-col',
     opensDialog: true,
-    label: t('command.table.insertRowCol.label'),
+    get label() { return t('command.table.insertRowCol.label'); },
     shortcutLabel: 'Alt+Enter',
     canExecute: inTable,
     execute(services) {
@@ -508,7 +555,7 @@ export const tableCommands: CommandDef[] = [
   {
     id: 'table:delete-row-col',
     opensDialog: true,
-    label: t('command.table.deleteRowCol.label'),
+    get label() { return t('command.table.deleteRowCol.label'); },
     shortcutLabel: 'Alt+Delete',
     canExecute: inTable,
     execute(services) {
@@ -522,7 +569,7 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:insert-row-above',
-    label: t('command.table.insertRowAbove.registryLabel'),
+    get label() { return t('command.table.insertRowAbove.registryLabel'); },
     canExecute: inTable,
     execute(services) {
       applyTableInsertRowColumn(services, 'row-above', 1);
@@ -530,7 +577,7 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:insert-row-below',
-    label: t('command.table.insertRowBelow.registryLabel'),
+    get label() { return t('command.table.insertRowBelow.registryLabel'); },
     canExecute: inTable,
     execute(services) {
       applyTableInsertRowColumn(services, 'row-below', 1);
@@ -538,7 +585,7 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:insert-col-left',
-    label: t('command.table.insertColLeft.registryLabel'),
+    get label() { return t('command.table.insertColLeft.registryLabel'); },
     canExecute: inTable,
     execute(services) {
       applyTableInsertRowColumn(services, 'col-left', 1);
@@ -546,7 +593,7 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:insert-col-right',
-    label: t('command.table.insertColRight.registryLabel'),
+    get label() { return t('command.table.insertColRight.registryLabel'); },
     canExecute: inTable,
     execute(services) {
       applyTableInsertRowColumn(services, 'col-right', 1);
@@ -554,7 +601,7 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:delete-row',
-    label: t('command.table.deleteRow.registryLabel'),
+    get label() { return t('command.table.deleteRow.registryLabel'); },
     canExecute: inTable,
     execute(services) {
       applyTableDeleteRowColumn(services, 'row');
@@ -562,7 +609,7 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:delete-col',
-    label: t('command.table.deleteCol.registryLabel'),
+    get label() { return t('command.table.deleteCol.registryLabel'); },
     canExecute: inTable,
     execute(services) {
       applyTableDeleteRowColumn(services, 'col');
@@ -571,7 +618,7 @@ export const tableCommands: CommandDef[] = [
   {
     id: 'table:cell-split',
     opensDialog: true,
-    label: t('command.table.cellSplit.label'),
+    get label() { return t('command.table.cellSplit.label'); },
     shortcutLabel: 'S',
     canExecute: inTable,
     execute(services) {
@@ -641,7 +688,7 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:cell-merge',
-    label: t('command.table.cellMerge.label'),
+    get label() { return t('command.table.cellMerge.label'); },
     shortcutLabel: 'M',
     canExecute: (ctx) => ctx.inCellSelectionMode,
     execute(services) {
@@ -695,7 +742,7 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:transpose-copy',
-    label: t('command.table.transposeCopy.label'),
+    get label() { return t('command.table.transposeCopy.label'); },
     canExecute: (ctx) => ctx.inCellSelectionMode,
     execute(services) {
       const ih = services.getInputHandler();
@@ -722,7 +769,7 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:transpose-paste',
-    label: t('command.table.transposePaste.label'),
+    get label() { return t('command.table.transposePaste.label'); },
     canExecute: (ctx) => ctx.hasDocument && ctx.hasTableTransposeClipboard,
     execute(services) {
       const ih = services.getInputHandler();
@@ -839,7 +886,7 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:split',
-    label: t('command.table.split.registryLabel'),
+    get label() { return t('command.table.split.registryLabel'); },
     shortcutLabel: 'Ctrl+M,A',
     canExecute: (ctx) => ctx.inTable,
     execute(services) {
@@ -908,7 +955,7 @@ export const tableCommands: CommandDef[] = [
     // 한컴 용어는 '붙이기'(attach)지만 의미는 다음 표와의 행 병합이라
     // WASM API 는 mergeTableWithNext, 이벤트는 TablesMerged 를 쓴다.
     id: 'table:attach',
-    label: t('command.table.attach.registryLabel'),
+    get label() { return t('command.table.attach.registryLabel'); },
     shortcutLabel: 'Ctrl+M,Z',
     canExecute: (ctx) => ctx.inTable || ctx.inTableObjectSelection,
     execute(services) {
@@ -944,7 +991,7 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:delete',
-    label: t('command.table.delete.registryLabel'),
+    get label() { return t('command.table.delete.registryLabel'); },
     canExecute: (ctx) => ctx.inTable || ctx.inTableObjectSelection,
     execute(services) {
       const ih = services.getInputHandler();
@@ -971,7 +1018,7 @@ export const tableCommands: CommandDef[] = [
       }
       if (pos.parentParaIndex === undefined || pos.controlIndex === undefined) return;
       const nested = isNestedPath(pos.cellPath);
-      safeTableOp(() => ih.executeOperation({
+      const deleted = safeTableOp(() => ih.executeOperation({
         kind: 'snapshot',
         operationType: 'deleteTable',
         operation: (wasm) => {
@@ -984,11 +1031,12 @@ export const tableCommands: CommandDef[] = [
           return { sectionIndex: pos.sectionIndex, paragraphIndex: pos.parentParaIndex!, charOffset: 0 };
         },
       }), '표 지우기');
+      if (deleted) ih.exitCellSelectionMode();
     },
   },
   {
     id: 'table:caption-toggle',
-    label: t('command.table.captionToggle.registryLabel'),
+    get label() { return t('command.table.captionToggle.registryLabel'); },
     canExecute: (ctx) => ctx.inTable || ctx.inTableObjectSelection,
     execute(services) {
       const ih = services.getInputHandler();
@@ -1035,37 +1083,37 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:cell-height-equal',
-    label: t('command.table.cellHeightEqual.label'),
+    get label() { return t('command.table.cellHeightEqual.label'); },
     shortcutLabel: 'H',
-    canExecute: localTableGeometryCanPersist,
-    execute() {},
+    canExecute: hasMultiCellSelection,
+    execute(services) { equalizeSelectedCellBlock(services, 'height'); },
   },
   {
     id: 'table:cell-width-equal',
-    label: t('command.table.cellWidthEqual.label'),
+    get label() { return t('command.table.cellWidthEqual.label'); },
     shortcutLabel: 'W',
-    canExecute: localTableGeometryCanPersist,
-    execute() {},
+    canExecute: hasMultiCellSelection,
+    execute(services) { equalizeSelectedCellBlock(services, 'width'); },
   },
   {
     id: 'table:formula',
-    label: t('command.table.formula.registryLabel'),
+    get label() { return t('command.table.formula.registryLabel'); },
     shortcutLabel: 'Ctrl+M,F',
     canExecute: inTable,
     execute(services) { openFormulaDialog(services); },
   },
   {
     id: 'table:block-formula',
-    label: t('command.table.blockFormula.label'),
+    get label() { return t('command.table.blockFormula.label'); },
     canExecute: inTable,
     execute(services) { openFormulaDialog(services); },
   },
-  blockCalcCommand('table:block-sum', t('command.table.blockSum.label'), 'SUM', 'Ctrl+Shift+S'),
-  blockCalcCommand('table:block-avg', t('command.table.blockAvg.label'), 'AVERAGE', 'Ctrl+Shift+A'),
-  blockCalcCommand('table:block-product', t('command.table.blockProduct.label'), 'PRODUCT', 'Ctrl+Shift+P'),
+  blockCalcCommand('table:block-sum', 'command.table.blockSum.label', 'SUM', 'Ctrl+Shift+S'),
+  blockCalcCommand('table:block-avg', 'command.table.blockAvg.label', 'AVERAGE', 'Ctrl+Shift+A'),
+  blockCalcCommand('table:block-product', 'command.table.blockProduct.label', 'PRODUCT', 'Ctrl+Shift+P'),
   {
     id: 'table:thousand-sep',
-    label: t('command.table.thousandSep.label'),
+    get label() { return t('command.table.thousandSep.label'); },
     canExecute: inTable,
     execute(services) {
       const ih = services.getInputHandler();
@@ -1115,7 +1163,7 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:decimal-add',
-    label: t('command.table.decimalAdd.label'),
+    get label() { return t('command.table.decimalAdd.label'); },
     canExecute: inTable,
     execute(services) {
       const ih = services.getInputHandler();
@@ -1161,7 +1209,7 @@ export const tableCommands: CommandDef[] = [
   },
   {
     id: 'table:decimal-remove',
-    label: t('command.table.decimalRemove.label'),
+    get label() { return t('command.table.decimalRemove.label'); },
     canExecute: inTable,
     execute(services) {
       const ih = services.getInputHandler();

@@ -134,6 +134,7 @@ impl TypesetEngine {
             .set_render_normalization_overlay(std::sync::Arc::clone(&self.render_normalization));
         let _geometry_rows = layout_engine.table_rows_scope(row_geometry_table);
         let _host_rows = layout_engine.table_rows_scope(table);
+        let _row_heights = layout_engine.table_row_heights_scope(table, styles);
         layout_engine.remember_stored_frame_rows(row_geometry_table, &mt.row_heights);
         // [Task #993] rowspan(row_span>1) 셀이 걸친 행 — 컷 모델(advance_row_cut)은
         // row_span==1 셀만 다루므로 rowspan 셀 높이를 측정하지 못한다. 구현계획서
@@ -750,6 +751,17 @@ impl TypesetEngine {
                     // 첫 조각 예산(`host_before_overhead`)은 이미 그 여백을 예약하므로 원점도
                     // 같이 연다(70833 12쪽 `pi=83`: 한/글 2020 괘선 275.06px = 제목 줄 상단
                     // 235.6 + 오프셋 23.79 + 바깥 위 1.88 + 캡션 2.67 + 캡션 간격 11.33).
+                    // 칸 단위로 나뉘어도 저장 글줄이 표 위의 독립된 띠를 소유하면
+                    // 첫 조각의 바깥 여백은 표 몫이다. for_first_fragment가 제거한
+                    // 여백을 공통 원점에 복원해 행 예산과 배치가 한 번씩만 쓰게 한다.
+                    let independent_cellbreak_host = table.layout_page_break()
+                        == crate::model::table::TablePageBreak::CellBreak
+                        && host_owns_opening_line
+                        && table.common.flow_with_text
+                        && !table.common.allow_overlap
+                        && crate::renderer::float_placement::stored_independent_table_frame_host(
+                            para, table,
+                        );
                     if !keeps_empty_outer_box
                         && (crate::renderer::float_placement::stored_hwpx_cut_owns_outer_frame(
                             st.profile.hwpx_stored_layout() && !st.profile.hwp5_origin_hwpx() && !st.profile.session_edited(),
@@ -776,7 +788,8 @@ impl TypesetEngine {
                     ) || ((st.profile.hwp5_stored_pagination_layout()
                         || st.profile.hwpx_stored_layout())
                         && !st.profile.session_edited()
-                        && matches!(table.layout_page_break(), crate::model::table::TablePageBreak::RowBreak)
+                        && (independent_cellbreak_host
+                            || matches!(table.layout_page_break(), crate::model::table::TablePageBreak::RowBreak))
                         && crate::renderer::float_placement::ParagraphFloatPlacement::stored_host_lines_are_valid(
                             para, table, ctrl_idx,
                         )) || (para_has_non_whitespace_text(para)
@@ -1137,19 +1150,55 @@ impl TypesetEngine {
             self.stored_truncated_head_row_px(st, table)
                 .unwrap_or(first_row)
         };
-        // CellBreak keeps a single cell's measured contents together even when
-        // they exceed a fresh page. The ordinary first-row deferral moves that
-        // unit once and the scanner then emits the whole row; paint owns the
-        // paper boundary. A recorded internal split still owns its source cuts.
+        // #10179: a repeated multi-row heading is an indivisible opening
+        // band when it fits a fresh column. A partial heading on the preceding
+        // page would be painted again by the continuation without any body row.
+        let split_unit_h = if st.profile.hwp5_stored_pagination_layout()
+            && !st.profile.session_edited()
+            && table.repeat_header
+            && !stored_declares_table_split
+            && !table.common.treat_as_char
+            && !para_has_visible_text(para)
+            && is_para_topbottom_float(&table.common)
+        {
+            let header = row_geometry_table.leading_header_rows();
+            if header.len() > 1 && header.len() < row_count {
+                let heading_height = header
+                    .iter()
+                    .map(|&r| mt.row_heights[r].max(cut_row_h[r]))
+                    .sum::<f64>()
+                    + cs * (header.len() - 1) as f64;
+                if heading_height <= (base_available - first_frag_overhead).max(0.0) {
+                    split_unit_h.max(heading_height)
+                } else {
+                    split_unit_h
+                }
+            } else {
+                split_unit_h
+            }
+        } else {
+            split_unit_h
+        };
+        // CellBreak keeps the opening single-cell row together even when it
+        // exceeds a fresh page. Subsequent ordinary rows may be carried at row
+        // boundaries if they fit a fresh page. A recorded internal split still
+        // owns its source cuts, and paint owns clipping at the paper boundary.
         let fresh_row_budget = (base_available - first_frag_overhead).max(0.0);
         let keep_oversized_cell = atomic_rule_applies
             && cell_unit_row_is_atomic_here(table)
-            && row_count == 1
             && table.col_count == 1
-            && table.cells.len() == 1
+            && table.cells.len() == row_count
+            && table
+                .cells
+                .iter()
+                .all(|cell| cell.row_span == 1 && cell.col_span == 1)
             && cut_row_h
                 .first()
-                .is_some_and(|&height| height > fresh_row_budget);
+                .is_some_and(|&height| height > fresh_row_budget)
+            && cut_row_h
+                .iter()
+                .skip(1)
+                .all(|&height| height <= fresh_row_budget);
         let can_intra_split = can_intra_split && !keep_oversized_cell;
         // [#8081] 이월 판정에서 표 자신의 각주 예약을 되돌릴지. 한/글은 각주를 앵커 줄과
         // 함께 옮긴다 — 첫 단위(위 `split_unit_h`) 안에 각주 앵커가 하나도 없으면 그 각주는
@@ -1320,7 +1369,18 @@ impl TypesetEngine {
                 layout_engine.reflow_cellbreak_row_host_band_height(row_geometry_table, 0, styles);
             let atomic_band_h = atomic_host_band_h.unwrap_or(split_unit_h);
             let unit_fits_fresh_page = atomic_band_h <= fresh_row_budget;
-            let intra_row_cut_here = !atomic_rule_applies || !unit_fits_fresh_page;
+            let first_row_is_repeated_header = row_geometry_table.repeat_header
+                && row_geometry_table
+                    .cells
+                    .iter()
+                    .any(|cell| cell.row == 0 && cell.is_header);
+            // 반복할 첫 제목 행을 쪼개면 다음 쪽의 시작 행도 0이 되어 제목 전체를
+            // 반복할 수 없다. 새 단에 들어가는 행은 통째로 넘긴다. 저장된 내부 분할과
+            // 새 단보다 높은 행은 기존 컷을 사용한다.
+            let keep_opening_header =
+                first_row_is_repeated_header && row_count > 1 && !stored_declares_table_split;
+            let intra_row_cut_here =
+                !(atomic_rule_applies || keep_opening_header) || !unit_fits_fresh_page;
             let first_row_splittable = (first_block_is_single_row || !first_block_protected)
                 && can_intra_split
                 && intra_row_cut_here
@@ -1429,11 +1489,6 @@ impl TypesetEngine {
             // 머리 행은 본문 행 없이 쪽 끝에 홀로 남지 않는다 — 다음 조각이 같은 머리 행을 다시
             // 그리므로 그 조각은 머리만 두 번 나오는 빈 조각이다(한/글 2020: 1740000 중간보고서
             // 59쪽 31×6 표, 첫 행 머리 행이 남은 30.9px 에 내용이 들어도 표 전체가 60쪽에서 시작).
-            let first_row_is_repeated_header = row_geometry_table.repeat_header
-                && row_geometry_table
-                    .cells
-                    .iter()
-                    .any(|cell| cell.row == 0 && cell.is_header);
             // 저장 줄이 앞 문단보다 위로 되감기면 한/글은 이 호스트를 다음 쪽에서 시작했다 — 그
             // 기록이 쪽 경계다(경찰대학 발전방안 57→58쪽 <표 19> 4×3 표: 호스트 vpos 6198 <
             // 앞 문단 49523, 남은 25.3px 에 첫 행 내용이 들어도 표는 58쪽에서 시작).
@@ -1849,7 +1904,7 @@ impl TypesetEngine {
                             + 0.5
                 })
         });
-        if row_count > 1 && preceded_by_same_para_float {
+        if row_count > 1 && is_para_topbottom_float(&table.common) && preceded_by_same_para_float {
             // 선언 상자가 앞 형제와 겹쳐 그 아래로 밀린 표는 세로 오프셋을 밀림에 이미 썼고,
             // 빈 host 줄은 스택 전체 뒤에 온다 — 이 표만의 바닥 예약을 따로 두지 않는다
             // (성북구 자원순환집행계획 pi261: 1×1 표 아래 5×2 표, 한/글 2020 Print 22쪽에

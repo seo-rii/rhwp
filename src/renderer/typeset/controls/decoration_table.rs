@@ -17,6 +17,65 @@ pub(in crate::renderer::typeset) struct OverlayContinuation {
     pub body_clip: Option<f64>,
 }
 
+pub(super) fn whole_overlay_moves_to_next_page(
+    para: &Paragraph,
+    table: &Table,
+    ft: &FormattedTable,
+    next: Option<&Paragraph>,
+    origin: f64,
+    available: f64,
+    profile: crate::model::provenance::LayoutCompatibilityProfile,
+    dpi: f64,
+) -> bool {
+    use crate::model::shape::{TextWrap, VertAlign, VertRelTo};
+    use crate::model::table::TablePageBreak;
+    let common = &table.common;
+    if profile.session_edited()
+        || !profile.hwp5_stored_pagination_layout()
+        || common.treat_as_char
+        || !common.flow_with_text
+        || common.vert_rel_to != VertRelTo::Para
+        || common.vert_align != VertAlign::Top
+        || !matches!(
+            common.text_wrap,
+            TextWrap::InFrontOfText | TextWrap::BehindText
+        )
+        || table.caption.is_some()
+    {
+        return false;
+    }
+    let (Some(anchor), Some(first)) = (
+        para.line_segs.last(),
+        next.and_then(|p| p.line_segs.first()),
+    ) else {
+        return false;
+    };
+    if super::super::is_synthetic_line_seg(anchor)
+        || super::super::is_synthetic_line_seg(first)
+        || !super::super::stored_line_restarts_page(anchor, first)
+    {
+        return false;
+    }
+    let height = ft.effective_height
+        + hwpunit_to_px(
+            i32::from(table.outer_margin_top) + i32::from(table.outer_margin_bottom),
+            dpi,
+        );
+    let offset = hwpunit_to_px(
+        crate::renderer::float_placement::signed_hwpunit(common.vertical_offset),
+        dpi,
+    );
+    let room = available - origin - offset;
+    // HWP5 raw 분할값 2는 RowBreak이다. 첫 행조차 들어가지 않는 경우에는
+    // 잘못된 '분할 안 함' 가정 없이 같은 저장 쪽 경계를 따른다.
+    let no_row_fits = match table.layout_page_break() {
+        TablePageBreak::None => true,
+        TablePageBreak::RowBreak => ft.row_heights.first().is_some_and(|height| *height > room),
+        _ => false,
+    };
+    no_row_fits && offset >= 0.0 && height > 0.0 && height <= available && height > room
+}
+
 fn row_contains_cell_overlay(table: &Table, row: usize) -> bool {
     table.cells.iter().any(|cell| {
         usize::from(cell.row) == row
@@ -54,14 +113,26 @@ pub(super) fn continuation(
     // 않는다 — table-ipc/table-complex(본문 안, 한컴 기준 PDF)·온새미로 표지 틀(꼬리말 영역까지,
     // 한컴 2020·2024: 다음 쪽 본문 무이동). 이 식을 용지 기준 표에 쓰면 본문 시작만큼
     // 표가 아래에 있다고 오판해 본문 안의 표를 잘랐고, 잘린 행은 다음 쪽 표에 가려 사라졌다.
-    // 쪽 기준 표도 본문 영역 기준의 절대 위치라 같은 규칙을 따른다(한컴 출력 미확인).
-    if !matches!(
-        table.common.vert_rel_to,
-        crate::model::shape::VertRelTo::Para
-    ) {
-        return None;
-    }
-    let anchor_y = current_height + hwpunit_to_px(table.common.vertical_offset as i32, dpi);
+    // 쪽 기준 위 정렬·RowBreak 표는 한컴 2020 인쇄에서 본문 끝을 넘는 행을
+    // 다음 쪽으로 이월했다. 문단 흐름 높이를 더하지 않고 본문 기준 위치로 계산한다.
+    use crate::model::shape::{VertAlign, VertRelTo};
+    use crate::model::table::TablePageBreak;
+    let offset = hwpunit_to_px(table.common.vertical_offset as i32, dpi);
+    let anchor_y = match table.common.vert_rel_to {
+        VertRelTo::Para => current_height + offset,
+        VertRelTo::Page
+            if table.common.vert_align == VertAlign::Top
+                && table.common.flow_with_text
+                && table.layout_page_break() == TablePageBreak::RowBreak =>
+        {
+            offset
+                + hwpunit_to_px(
+                    i32::from(table.outer_margin_top) + i32::from(table.outer_margin_bottom),
+                    dpi,
+                )
+        }
+        _ => return None,
+    };
     let room = base_available_height() - anchor_y;
     if room > 0.0 && ft.effective_height > room {
         // `cumulative_heights` 는 접두합(len = 행 수 + 1)이다 —

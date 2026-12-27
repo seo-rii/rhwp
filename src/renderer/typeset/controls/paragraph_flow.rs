@@ -155,6 +155,13 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
             crate::renderer::hwpunit_to_px(line.line_height.max(0), engine.dpi)
         });
     let host_col_w = st.prepare_table_paragraph_column(tac_line_probe, para_idx);
+    if tac_line_probe > 0.0 {
+        let spacing_before = styles
+            .para_styles
+            .get(para.para_shape_id as usize)
+            .map_or(0.0, |style| style.spacing_before);
+        st.resolve_computed_float_table_line(para_idx, spacing_before, tac_line_probe);
+    }
     if st.place_mixed_host_line(para_idx, para, styles, measured_tables, engine.dpi) {
         return Ok(());
     }
@@ -332,36 +339,61 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
         && st.table_control_page().has_items
     {
         let px = |hu: i32| crate::renderer::hwpunit_to_px(hu, engine.dpi);
-        let block_tables: Vec<_> =
-            storage.collect(para.controls.iter().filter_map(|c| match c {
-                Control::Table(t) => Some(t),
+        let block_tables: Vec<_> = storage.collect(para.controls.iter().enumerate().filter_map(
+            |(ci, c)| match c {
+                Control::Table(t) => Some((ci, t)),
                 _ => None,
-            }))?;
+            },
+        ))?;
         let header_block_need = if block_tables.is_empty() {
             None
         } else {
-            block_tables.iter().try_fold(fmt.height_for_fit, |need, t| {
-                let v_off = px(t.common.vertical_offset as i32);
-                (!t.common.treat_as_char
-                    && matches!(
-                        t.common.text_wrap,
-                        crate::model::shape::TextWrap::TopAndBottom
-                    )
-                    && matches!(t.common.vert_rel_to, crate::model::shape::VertRelTo::Para)
-                    && (fmt.height_for_fit..fmt.total_height).contains(&v_off))
-                .then(|| {
-                    need.max(
-                        v_off
-                            + px(t.outer_margin_top as i32)
-                            + px(t.common.height as i32)
-                            + px(t.outer_margin_bottom as i32),
-                    )
+            block_tables
+                .iter()
+                .try_fold(fmt.height_for_fit, |need, (_, t)| {
+                    let v_off = px(t.common.vertical_offset as i32);
+                    (!t.common.treat_as_char
+                        && matches!(
+                            t.common.text_wrap,
+                            crate::model::shape::TextWrap::TopAndBottom
+                        )
+                        && matches!(t.common.vert_rel_to, crate::model::shape::VertRelTo::Para)
+                        && (fmt.height_for_fit..fmt.total_height).contains(&v_off))
+                    .then(|| {
+                        need.max(
+                            v_off
+                                + px(t.outer_margin_top as i32)
+                                + px(t.common.height as i32)
+                                + px(t.outer_margin_bottom as i32),
+                        )
+                    })
                 })
+        };
+        // 저장된 표 높이는 행 합보다 작을 수 있다(서울 중구 별표 5: 표 62708, 행 합 103335). 나눌 수
+        // 있는 표의 실제 행이 새 쪽에도 다 들어가지 않으면 "작은 표" 묶음이 아니다. 한/글 2020은 그런
+        // 표를 제목 아래에서 시작해 행 경계에서 나눈다.
+        let rows_exceed_page = || {
+            block_tables.iter().any(|&(ci, t)| {
+                !matches!(
+                    t.layout_page_break(),
+                    crate::model::table::TablePageBreak::None
+                ) && measured_tables
+                    .iter()
+                    .find(|m| m.para_index == para_idx && m.control_index == ci)
+                    .and_then(|m| m.cumulative_heights.last())
+                    .is_some_and(|&rows| {
+                        px(t.common.vertical_offset as i32)
+                            + px(t.outer_margin_top as i32)
+                            + rows
+                            + px(t.outer_margin_bottom as i32)
+                            > st.base_available_height()
+                    })
             })
         };
         if let Some(need) = header_block_need {
             if st.decoration_table_flow_height() + need > st.available_height()
                 && need <= st.base_available_height()
+                && !rows_exceed_page()
             {
                 st.advance_column_or_new_page_with_storage(storage)?;
             }
@@ -415,6 +447,11 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
             )
         })
         .flatten();
+    // 연속된 두 표가 함께 놓일 때만 문단 시작 높이를 기준으로 삼는다.
+    let mut offset_line_top = crate::renderer::float_placement::offset_float_before_inline_line_hu(
+        para, next_para, engine.dpi,
+    )
+    .map(|distance| para_start_height + crate::renderer::hwpunit_to_px(distance, engine.dpi));
     let mut para_float_lanes = FloatLaneSet::new();
 
     let preserve_split_pair_order = engine.profile.get().hwp5_stored_pagination_layout()
@@ -492,6 +529,16 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
         match ctrl {
             Control::Table(table) => {
                 if table.common.treat_as_char {
+                    if let Some(line_top) = offset_line_top.take().filter(|_| {
+                        st.flow_table_page_count() == page_count_before
+                            && st.current_height >= para_start_height
+                    }) {
+                        if line_top > st.current_height {
+                            st.align_flow_to(line_top);
+                        }
+                        // 뒤의 높이 상한은 인라인 줄에만 적용한다.
+                        height_before = st.current_height;
+                    }
                     if let Some(top) = inline_line_top_below_float.take() {
                         let line_top = st.tac_height_page().vpos_col_anchor
                             + crate::renderer::hwpunit_to_px(top, engine.dpi);

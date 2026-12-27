@@ -20,9 +20,30 @@ pub(in crate::renderer::typeset) fn place(
     composed: Option<&ComposedParagraph>,
     styles: &ResolvedStyleSet,
 ) -> bool {
-    if st.following_wrap_active()
+    let table_mismatches_band = st.following_wrap_active()
         && has_table
-        && !wrap_match::classify(para, paragraphs, page_def, st.following_wrap_band()).matched
+        && !wrap_match::classify(para, paragraphs, page_def, st.following_wrap_band()).matched;
+    let table_starts_new_page = table_mismatches_band
+        && !para.stored_text_partition_is_dirty()
+        && !para.cell_format_vpos_dirty
+        && para
+            .line_segs
+            .first()
+            .is_some_and(|line| !crate::renderer::typeset::is_synthetic_line_seg(line))
+        && wrap_tail::mismatch_starts_new_page(
+            para,
+            paragraphs,
+            para_idx,
+            st.following_wrap_has_items(),
+            st.following_wrap_column_count(),
+        );
+    if table_starts_new_page {
+        // #9660: 저장 첫 줄이 새 쪽으로 되감긴 경우도 이전 띠를 먼저 닫는다.
+        // #10693: 띠만 닫고 쪽을 넘기지 않으면, 저장 줄 0 을 상자 위끝으로 쓰는 표가 이미 찬
+        // 앞쪽 맨 위에 겹친다. 글 문단의 매칭 실패(아래 갈래)와 같이 새 쪽에서 시작한다.
+        st.end_following_wrap_before(para_idx);
+        st.advance_column_or_new_page();
+    } else if table_mismatches_band
         && stored_line_starts_below_square_frame(
             para,
             paragraphs.get(st.following_wrap_band().anchor_para),

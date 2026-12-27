@@ -17,6 +17,7 @@ use crate::model::header_footer::HeaderFooterApply;
 use crate::model::page::{ColumnDef, PageAreas};
 use crate::model::paragraph::{ColumnBreakType, Paragraph};
 use crate::model::style::Alignment;
+use crate::paint::input_cost::{descendants_bytes, layer_bytes, page_bytes};
 use crate::paint::{
     resolve_embedded_font_face_index, EmbeddedFontFace, LayerBuilder, LayerOutputOptions,
     PageLayerTree, RenderProfile,
@@ -50,11 +51,24 @@ use std::sync::Arc;
 const MAX_EMBEDDED_FONT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EMBEDDED_FONT_BYTES_PER_PAGE: usize = 64 * 1024 * 1024;
 const FOCUSED_PAGE_REPAINT_PAD: f64 = 3.0;
+const LAYER_PROFILE_MASK: u16 = 0b11 << 5;
 
-#[derive(Debug, Clone, Copy)]
+fn layer_profile_bits(profile: RenderProfile) -> u16 {
+    let bits = match profile {
+        RenderProfile::FastPreview => 0,
+        RenderProfile::Screen => 1,
+        RenderProfile::Print => 2,
+        RenderProfile::HighQuality => 3,
+    };
+    bits << 5
+}
+
+#[derive(Debug)]
 pub(crate) struct FocusedPageTreePatch {
     pub(crate) page_index: u32,
     pub(crate) dirty_rect: BoundingBox,
+    /// 이 패치에서 실제로 삽입한 첫 글자의 평면 셀 조회 결과.
+    pub(crate) start_rect_json: Option<String>,
 }
 
 fn focused_partial_repaint_alignment_is_safe(
@@ -94,6 +108,7 @@ fn focused_partial_repaint_style_is_safe(style: &TextStyle) -> bool {
 #[derive(Clone)]
 struct CachedFocusedTailLine {
     page_index: usize,
+    cell_bbox: Option<BoundingBox>,
     line_node_id: u32,
     line_bbox: BoundingBox,
     run_x: f64,
@@ -125,6 +140,7 @@ fn focused_flat_cell_context_matches(
 #[allow(clippy::too_many_arguments)]
 fn collect_cached_focused_tail_lines(
     node: &RenderNode,
+    cell_bbox: Option<&BoundingBox>,
     page_index: usize,
     section_idx: usize,
     parent_para_idx: usize,
@@ -212,6 +228,7 @@ fn collect_cached_focused_tail_lines(
                     {
                         output.push(CachedFocusedTailLine {
                             page_index,
+                            cell_bbox: cell_bbox.copied(),
                             line_node_id: node.id,
                             line_bbox: node.bbox,
                             run_x: child.bbox.x,
@@ -231,9 +248,18 @@ fn collect_cached_focused_tail_lines(
         }
     }
 
+    // 이미 탐색하는 경로의 셀 경계를 함께 보존한다. 조합 시작점을 위해
+    // 패치한 뒤 쪽 트리를 처음부터 다시 순회하지 않는다.
+    let cell_bbox = match &node.node_type {
+        RenderNodeType::TableCell(cell) => {
+            (cell.model_cell_index == Some(cell_idx as u32)).then_some(&node.bbox)
+        }
+        _ => cell_bbox,
+    };
     for child in &node.children {
         collect_cached_focused_tail_lines(
             child,
+            cell_bbox,
             page_index,
             section_idx,
             parent_para_idx,
@@ -308,38 +334,82 @@ pub(crate) fn paragraph_text_with_equations(para: &Paragraph) -> String {
     output
 }
 
-fn load_bounded_embedded_font_bytes(
-    contents: &[crate::model::bin_data::BinDataContent],
-    font_ids: &[u16],
-    per_font_limit: usize,
-    page_limit: usize,
-) -> std::collections::HashMap<u16, Vec<u8>> {
-    let mut bytes_by_id = std::collections::HashMap::new();
-    let mut attempted_ids = std::collections::HashSet::new();
-    let mut loaded_bytes = 0usize;
+/// 동일 문서의 조판, 레이어, 메타파일과 SVG가 내장 글꼴 원본을 공유한다.
+/// BinData 세대 교체나 공개 IR 가변 접근 때 비운다. 실패는 보관하지 않는다.
+#[derive(Default)]
+pub(crate) struct EmbeddedFontCache {
+    entries: std::cell::RefCell<EmbeddedFontEntries>,
+}
 
-    for &font_id in font_ids {
-        if !attempted_ids.insert(font_id) {
-            continue;
+#[derive(Default)]
+struct EmbeddedFontEntries {
+    bytes: std::collections::HashMap<(u16, usize), Arc<[u8]>>,
+    size: usize,
+}
+
+impl EmbeddedFontCache {
+    fn load_bounded(
+        &self,
+        contents: &[crate::model::bin_data::BinDataContent],
+        font_ids: &[u16],
+        per_font_limit: usize,
+        page_limit: usize,
+    ) -> std::collections::HashMap<u16, Arc<[u8]>> {
+        let mut bytes_by_id = std::collections::HashMap::new();
+        let mut attempted_ids = std::collections::HashSet::new();
+        let mut loaded_bytes = 0usize;
+
+        for &font_id in font_ids {
+            if !attempted_ids.insert(font_id) {
+                continue;
+            }
+            let remaining = page_limit.saturating_sub(loaded_bytes);
+            let load_limit = per_font_limit.min(remaining);
+            if load_limit == 0 {
+                break;
+            }
+            // OLE 정규화 전의 길이 제한도 같을 때만 같은 결과를 쓴다.
+            let key = (font_id, load_limit);
+            let cached = self.entries.borrow().bytes.get(&key).cloned();
+            let bytes = if let Some(bytes) = cached {
+                bytes
+            } else {
+                let Some(content) = contents.iter().find(|content| content.id == font_id) else {
+                    continue;
+                };
+                // 예약·취소 확인이 필요한 컨테이너와 외부 가변 리졸버는 매번 읽는다.
+                let reusable = match &content.data {
+                    crate::model::bin_data::BinDataBytes::Lazy { resolver, .. } => {
+                        resolver.allows_document_cache()
+                    }
+                    crate::model::bin_data::BinDataBytes::Loaded(_) => true,
+                };
+                let Some(bytes) = content
+                    .data
+                    .load_limited_shared(load_limit)
+                    .filter(|bytes| !bytes.is_empty())
+                else {
+                    continue;
+                };
+                let mut cache = self.entries.borrow_mut();
+                if reusable
+                    && cache.bytes.len() < 256
+                    && cache.size + bytes.len() <= MAX_EMBEDDED_FONT_BYTES_PER_PAGE
+                {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = cache.bytes.entry(key)
+                    {
+                        entry.insert(Arc::clone(&bytes));
+                        cache.size += bytes.len();
+                    }
+                }
+                bytes
+            };
+            loaded_bytes = loaded_bytes.saturating_add(bytes.len());
+            bytes_by_id.insert(font_id, bytes);
         }
-        let remaining = page_limit.saturating_sub(loaded_bytes);
-        let load_limit = per_font_limit.min(remaining);
-        if load_limit == 0 {
-            break;
-        }
-        let Some(bytes) = contents
-            .iter()
-            .find(|content| content.id == font_id)
-            .and_then(|content| content.data.load_limited(load_limit))
-            .filter(|bytes| !bytes.is_empty())
-        else {
-            continue;
-        };
-        loaded_bytes = loaded_bytes.saturating_add(bytes.len());
-        bytes_by_id.insert(font_id, bytes);
+
+        bytes_by_id
     }
-
-    bytes_by_id
 }
 
 fn collect_exact_font_slots_from_paragraphs(
@@ -362,6 +432,7 @@ fn collect_exact_font_slots_from_paragraphs(
 pub(crate) enum ExactFontSlotSelection<'a> {
     All,
     NativePua(&'a crate::renderer::style_resolver::ResolvedStyleSet),
+    MissingAlphabeticMetric(&'a crate::renderer::style_resolver::ResolvedStyleSet),
     LiteralFigureSpace,
     Tab(&'a crate::model::document::DocInfo),
     Shadow(
@@ -370,6 +441,11 @@ pub(crate) enum ExactFontSlotSelection<'a> {
             std::collections::HashMap<ExactFontSlot, std::collections::BTreeSet<char>>,
         >,
     ),
+}
+
+fn is_extended_alphabetic_metric_candidate(ch: char) -> bool {
+    matches!(ch, '\u{0100}'..='\u{024F}' | '\u{0370}'..='\u{052F}' | '\u{1E00}'..='\u{1FFF}')
+        && ch.is_alphabetic()
 }
 
 pub(crate) fn collect_exact_font_slots_from_paragraphs_selected(
@@ -392,6 +468,10 @@ pub(crate) fn collect_exact_font_slots_from_paragraphs_selected(
         }
         *remaining_work_units -= 1;
         let has_selected_runs = match selection {
+            ExactFontSlotSelection::MissingAlphabeticMetric(_) => paragraph
+                .text
+                .chars()
+                .any(is_extended_alphabetic_metric_candidate),
             ExactFontSlotSelection::Tab(info) => {
                 paragraph.text.contains('\t')
                     && (paragraph
@@ -431,6 +511,31 @@ pub(crate) fn collect_exact_font_slots_from_paragraphs_selected(
                         ExactFontSlotSelection::NativePua(_) => run.text.chars().any(|ch| {
                             crate::renderer::native_pua_fonts::SUPPORTED_SYMBOLS.contains(&ch)
                         }),
+                        ExactFontSlotSelection::MissingAlphabeticMetric(styles) => styles
+                            .char_styles
+                            .get(run.char_style_id as usize)
+                            .is_some_and(|style| {
+                                if !style.source_ttf_for_lang(run.lang_index) {
+                                    return false;
+                                }
+                                let family = style
+                                    .metric_face_for_lang(run.lang_index)
+                                    .unwrap_or_else(|| style.font_family_for_lang(run.lang_index));
+                                let primary = family.split(',').next().unwrap_or(family).trim();
+                                let metric = crate::renderer::font_metrics_data::find_metric(
+                                    primary,
+                                    style.bold,
+                                    style.italic,
+                                );
+                                run.text.chars().any(|ch| {
+                                    // The legacy metric tables omit extended Latin, Greek and Cyrillic.
+                                    // Ask for the original program only when the actual run needs an omitted letter.
+                                    is_extended_alphabetic_metric_candidate(ch)
+                                        && metric.as_ref().is_none_or(|found| {
+                                            found.metric.get_width(ch).is_none()
+                                        })
+                                })
+                            }),
                         ExactFontSlotSelection::LiteralFigureSpace => run.literal_figure_space,
                         ExactFontSlotSelection::Tab(_) => run.text.contains('\t'),
                         ExactFontSlotSelection::Shadow(info, _) => info
@@ -1076,6 +1181,7 @@ fn insert_hwp3_title_filler_page(result: &mut PaginationResult, section_index: u
         page_index: 0,
         page_number: 1,
         page_number_restarted: false,
+        page_number_parity: None,
         section_index,
         layout: first_page.layout.clone(),
         column_contents: Vec::new(),
@@ -1425,7 +1531,7 @@ impl DocumentCore {
                 embedded_font_ids.push(bin_data_id);
             }
         }
-        let font_bytes_by_id = load_bounded_embedded_font_bytes(
+        let font_bytes_by_id = self.embedded_font_cache.load_bounded(
             &self.document.bin_data_content,
             &embedded_font_ids,
             MAX_EMBEDDED_FONT_BYTES,
@@ -1543,14 +1649,41 @@ impl DocumentCore {
         profile: RenderProfile,
         read: impl FnOnce(&PageRenderTree) -> Result<T, HwpError>,
     ) -> Result<T, HwpError> {
-        if !profile.shows_editor_visuals() && (self.show_control_codes || !self.show_pictures) {
-            // The screen cache can contain placeholders or spacing for editor marks.
-            let tree = self.build_page_tree_with_header_footer_override(page_num, None, false);
-            self.layout_engine
-                .set_show_control_codes(self.show_control_codes);
-            return read(&tree?);
+        let tree = if profile.shows_editor_visuals() {
+            self.shared_page_tree_cached(page_num)?
+        } else {
+            self.shared_print_page_tree(page_num, true)?
+        };
+        read(&tree)
+    }
+
+    /// Print와 HighQuality는 편집 표시를 제외한 같은 트리를 쓴다. 앞쪽의 인쇄
+    /// 순서를 계산할 때도 이 슬롯을 읽되, 글꼴 조회와 레이어 생성 사이에 요청 쪽을 밀어내지 않는다.
+    fn shared_print_page_tree(
+        &self,
+        page_num: u32,
+        remember: bool,
+    ) -> Result<Arc<PageRenderTree>, HwpError> {
+        if !self.show_control_codes && self.show_pictures {
+            let screen = self.shared_page_tree_cached(page_num)?;
+            if screen.frame.editor_guide_lines.is_empty() {
+                return Ok(screen);
+            }
         }
-        self.with_page_tree_cached(page_num, read)
+        if let Some((cached, tree)) = self.print_page_tree_cache.borrow().as_ref() {
+            if *cached == page_num {
+                return Ok(Arc::clone(tree));
+            }
+        }
+        let result = self.build_page_tree_with_header_footer_override(page_num, None, false);
+        self.layout_engine.set_show_editor_visuals(true);
+        self.layout_engine
+            .set_show_control_codes(self.show_control_codes);
+        let tree = Arc::new(result?);
+        if remember {
+            *self.print_page_tree_cache.borrow_mut() = Some((page_num, Arc::clone(&tree)));
+        }
+        Ok(tree)
     }
 
     pub(crate) fn build_canvas_page_layer_tree_shared_with_profile(
@@ -1573,10 +1706,8 @@ impl DocumentCore {
                 }
                 (prefix.len() - 1, prefix.last().copied().unwrap_or(0))
             };
-            let (count, _) =
-                self.with_profile_page_tree(previous as u32, RenderProfile::Print, |tree| {
-                    Ok(LayerBuilder::page_print_alpha_count(tree))
-                })?;
+            let tree = self.shared_print_page_tree(previous as u32, false)?;
+            let (count, _) = LayerBuilder::page_print_alpha_count(&tree);
             self.print_alpha_prefix
                 .borrow_mut()
                 .push(order.wrapping_add(count));
@@ -1589,12 +1720,9 @@ impl DocumentCore {
             PrintSolidFillPrefix::NoFillBefore(next) => next,
         };
         for previous in next..page {
-            let filled = self.with_profile_page_tree(previous, RenderProfile::Print, |tree| {
-                Ok(LayerBuilder::node_has_print_solid_fill(
-                    &tree.root,
-                    self.hangul2024_compat,
-                ))
-            })?;
+            let tree = self.shared_print_page_tree(previous, false)?;
+            let filled =
+                LayerBuilder::node_has_print_solid_fill(&tree.root, self.hangul2024_compat);
             if filled {
                 self.print_solid_fill_prefix
                     .set(PrintSolidFillPrefix::FirstFillOn(previous));
@@ -1660,21 +1788,14 @@ impl DocumentCore {
             .layer_output_options_fingerprint(profile, crate::paint::LayerJsonOptions::default());
         // Native가 빌린 쪽별 공급은 문서에 등록한 글꼴 세대와 다르다.
         if supplied_fonts.is_none() {
-            if let Some(variants) = self.page_layer_tree_cache.borrow().get(idx) {
-                if let Some((_, tree)) = variants.iter().find(|(value, _)| *value == fingerprint) {
-                    return Ok(Arc::clone(tree));
-                }
+            if let Some(tree) = self
+                .page_layer_tree_cache
+                .borrow()
+                .get_variant(idx, fingerprint)
+            {
+                return Ok(tree);
             }
         }
-        let prior_print_alpha_order = if profile == RenderProfile::Print
-            && page_num != 0
-            && self.with_profile_page_tree(page_num, profile, |tree| {
-                Ok(LayerBuilder::page_print_alpha_count(tree).1)
-            })? {
-            self.print_alpha_order_before(page_num)?
-        } else {
-            0
-        };
         let show_editor_visuals = profile.shows_editor_visuals();
         let output_options = LayerOutputOptions {
             show_paragraph_marks: show_editor_visuals && self.show_paragraph_marks,
@@ -1684,6 +1805,14 @@ impl DocumentCore {
             debug_overlay: show_editor_visuals && self.debug_overlay,
         };
         let layer_tree = self.with_profile_page_tree(page_num, profile, |tree| {
+            let prior_print_alpha_order = if profile == RenderProfile::Print
+                && page_num != 0
+                && LayerBuilder::page_print_alpha_count(tree).1
+            {
+                self.print_alpha_order_before(page_num)?
+            } else {
+                0
+            };
             let mut used_font_slots = Vec::new();
             let mut nodes = vec![&tree.root];
             while let Some(node) = nodes.pop() {
@@ -1744,7 +1873,7 @@ impl DocumentCore {
                     embedded_font_ids.push(bin_data_id);
                 }
             }
-            let font_bytes_by_id = load_bounded_embedded_font_bytes(
+            let font_bytes_by_id = self.embedded_font_cache.load_bounded(
                 &self.document.bin_data_content,
                 &embedded_font_ids,
                 MAX_EMBEDDED_FONT_BYTES,
@@ -1852,7 +1981,11 @@ impl DocumentCore {
                         || crate::paint::text_shadow::needs_font_metrics(&tree.root)
                         || crate::paint::dot_leader::needs_font_program(&tree.root))
                 {
-                    metafile_fonts::with_document_fonts(paint_fonts, &self.document)
+                    metafile_fonts::with_document_fonts(
+                        paint_fonts,
+                        &self.document,
+                        &self.embedded_font_cache,
+                    )
                 } else {
                     paint_fonts.clone()
                 })
@@ -1870,26 +2003,32 @@ impl DocumentCore {
                 .with_hancom2024_print_bitmap(self.hangul2024_compat)
                 .with_print_png_rgb555(self.print_png_rgb555)
                 .with_print_bmp_full_color(self.print_bmp_full_color)
+                .with_fill_only_hairline_picture_borders(
+                    self.print_job_context
+                        .as_ref()
+                        .is_some_and(|job| job.fill_only_hairline_picture_borders),
+                )
                 .with_output_options(output_options)
                 .with_bin_data_epoch(self.bin_data_epoch)
                 .with_prior_print_solid_fill(prior_print_solid_fill)
                 .with_prior_print_alpha_order(prior_print_alpha_order)
                 .with_hangul2024_print(hangul2024_print)
                 .with_print_crop_marks(self.document.print_crop_marks());
-            Ok(builder.build_with_print_footer(tree, &embedded_fonts, print_footer))
+            Ok(builder.build_with_print_footer(
+                tree,
+                &embedded_fonts,
+                print_footer,
+                Some(&self.image_resource_pool),
+            ))
         })?;
         let layer_tree = Arc::new(layer_tree);
         if supplied_fonts.is_none() {
-            let mut cache = self.page_layer_tree_cache.borrow_mut();
-            if cache.len() <= idx {
-                cache.resize_with(idx + 1, Vec::new);
-            }
-            let variants = &mut cache[idx];
-            variants.retain(|(value, _)| *value != fingerprint);
-            if variants.len() >= 4 {
-                variants.remove(0);
-            }
-            variants.push((fingerprint, Arc::clone(&layer_tree)));
+            self.page_layer_tree_cache.borrow_mut().insert_variant(
+                idx,
+                fingerprint,
+                &layer_tree,
+                layer_bytes(&layer_tree),
+            );
         }
         Ok(layer_tree)
     }
@@ -1948,12 +2087,21 @@ impl DocumentCore {
         page_num: u32,
         profile: RenderProfile,
     ) -> Result<String, HwpError> {
-        let layer_tree = self.build_page_layer_tree_with_profile(page_num, profile)?;
+        let layer_tree = self.build_page_layer_tree_shared_with_profile(page_num, profile)?;
         self.render_layer_tree_svg(&layer_tree)
     }
 
     fn render_layer_tree_svg(&self, layer_tree: &PageLayerTree) -> Result<String, HwpError> {
-        self.render_layer_tree_svg_with_limit(layer_tree, None)
+        self.render_layer_tree_svg_with_limit(layer_tree, None, false)
+    }
+
+    /// 호환 PDF의 중간 SVG. 화면과 잉크는 같고 낱말 사이 공백을 글자층에 남긴다.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_layer_tree_svg_for_pdf(
+        &self,
+        layer_tree: &PageLayerTree,
+    ) -> Result<String, HwpError> {
+        self.render_layer_tree_svg_with_limit(layer_tree, None, true)
     }
 
     pub(crate) fn render_page_svg_bounded(
@@ -1962,14 +2110,15 @@ impl DocumentCore {
         maximum: usize,
         reservation: std::sync::Arc<dyn crate::storage::Reservation>,
     ) -> Result<String, HwpError> {
-        let tree = self.build_page_layer_tree_with_profile(page, RenderProfile::Screen)?;
-        self.render_layer_tree_svg_with_limit(&tree, Some((maximum, reservation)))
+        let tree = self.build_page_layer_tree_shared_with_profile(page, RenderProfile::Screen)?;
+        self.render_layer_tree_svg_with_limit(&tree, Some((maximum, reservation)), false)
     }
 
     fn render_layer_tree_svg_with_limit(
         &self,
         layer_tree: &PageLayerTree,
         limit: Option<(usize, std::sync::Arc<dyn crate::storage::Reservation>)>,
+        pdf_text_layer: bool,
     ) -> Result<String, HwpError> {
         let profile = layer_tree.profile;
 
@@ -1989,13 +2138,16 @@ impl DocumentCore {
         // embedded-only 경로가 담당하므로 시스템 font file I/O는 발생하지 않는다.
         renderer.inner_mut().font_embed_mode = crate::renderer::svg::FontEmbedMode::Style;
         renderer.inner_mut().annotate_metric_font = self.annotate_metric_font;
+        renderer.inner_mut().pdf_text_layer = pdf_text_layer;
         renderer.render_page(layer_tree)?;
 
         // [#2524/#3126] print/profile SVG도 브라우저가 문서 내장 폰트를 직접
         // 해석할 수 있게 원본 font bytes를 data URI로 포함한다. Layer SVG가
         // TextRun fallback을 재생하더라도 Blink에서 두부(□)가 되지 않는다.
-        let style_css =
-            crate::renderer::svg::generate_embedded_font_style(renderer.inner(), &embedded_fonts);
+        let style_css = crate::renderer::svg::embedded_font_style_from_sources(
+            renderer.inner(),
+            &embedded_fonts,
+        );
         if !style_css.is_empty() {
             let insert = crate::renderer::svg::svg_font_style_element(&style_css);
             renderer.inner_mut().insert_output_style(&insert);
@@ -2077,30 +2229,143 @@ impl DocumentCore {
         profile: RenderProfile,
         options: &crate::renderer::pdf::PdfExportOptions,
     ) -> Result<crate::renderer::pdf::SvgPdfExport, HwpError> {
+        self.render_pages_pdf_native_with_fontdb(page_nums, profile, options, None)
+    }
+
+    /// Export selected pages with a caller-owned reusable font inventory.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_pages_pdf_native_with_context(
+        &self,
+        page_nums: &[u32],
+        context: &crate::renderer::pdf::PdfExportContext,
+    ) -> Result<Vec<u8>, HwpError> {
+        self.render_pages_pdf_native_with_fontdb(
+            page_nums,
+            RenderProfile::Print,
+            context.options(),
+            Some(context.fontdb()),
+        )
+        .map(|export| export.bytes)
+    }
+
+    /// #6757. 준비 관측에는 PDF가 없고, 완료 관측은 반환한 PDF의 SHA-256에 결속된다.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn observe_pdf_fonts_native(
+        &self,
+        page_nums: &[u32],
+        profile: RenderProfile,
+        options: &crate::renderer::pdf::PdfExportOptions,
+        prepare: bool,
+    ) -> Result<(Option<Vec<u8>>, serde_json::Value), HwpError> {
+        use crate::renderer::pdf::{self, font_observation::Observer};
+        if page_nums.is_empty() || !options.embed_text {
+            return Err(HwpError::RenderError(
+                "글꼴 관측에는 호환 PDF의 텍스트 임베딩이 필요합니다.".into(),
+            ));
+        }
+        let traces = page_nums
+            .iter()
+            .map(|&page| self.pdf_layout_trace(page, profile))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut observer = Observer::new(traces);
+        let mut svgs = Vec::with_capacity(page_nums.len());
+        let mut links = Vec::with_capacity(page_nums.len());
+        let mut destinations = Vec::with_capacity(page_nums.len());
+        for &page in page_nums {
+            let tree = self.build_page_layer_tree_shared_with_profile(page, profile)?;
+            svgs.push(self.render_layer_tree_svg_for_pdf(&tree)?);
+            if !prepare {
+                links.push(self.pdf_links_in_layer_tree(&tree)?);
+                destinations.push(self.bookmarks_in_layer_tree(&tree)?);
+            }
+        }
+        let bytes = if prepare {
+            observer
+                .prepare(&svgs, options)
+                .map_err(HwpError::RenderError)?;
+            None
+        } else {
+            let export = pdf::svgs_to_pdf_annotations_impl(
+                &svgs,
+                &links,
+                options,
+                pdf::svg2pdf_to_chunk,
+                &destinations,
+                &self.pdf_outline_for_pages(page_nums),
+                None,
+                Some(&mut observer),
+            )
+            .map_err(HwpError::RenderError)?;
+            Some(export.bytes)
+        };
+        let result = observer
+            .finish(bytes.as_deref())
+            .map_err(HwpError::RenderError)?;
+        Ok((bytes, result))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_pages_pdf_native_with_fontdb(
+        &self,
+        page_nums: &[u32],
+        profile: RenderProfile,
+        options: &crate::renderer::pdf::PdfExportOptions,
+        fontdb: Option<&std::sync::Arc<usvg::fontdb::Database>>,
+    ) -> Result<crate::renderer::pdf::SvgPdfExport, HwpError> {
         if page_nums.is_empty() {
             return Err(HwpError::RenderError(
                 "PDF export requires at least one page".to_string(),
             ));
         }
 
-        let mut svg_pages = Vec::with_capacity(page_nums.len());
+        use crate::renderer::pdf::{SvgPdfPages, PDF_FONT_SNAPSHOT_BYTES};
+
+        // Validate the entire selection before starting PDF conversion.
+        for &page in page_nums {
+            self.find_page(page)?;
+        }
+
+        let mut pages = SvgPdfPages::new(page_nums.len(), options, fontdb);
+        // Keep the working set of short or reordered selections available for reuse.
+        let one_pass =
+            page_nums.len() >= 64 && page_nums.windows(2).all(|pair| pair[0] + 1 == pair[1]);
+        // Avoid concurrent file-backed font copies until a font is cached.
+        if one_pass && !options.font_paths.is_empty() {
+            pages.enable_text_workers();
+        }
+        let mut released = 0usize;
         let mut page_links = Vec::with_capacity(page_nums.len());
         let mut destinations = Vec::with_capacity(page_nums.len());
         for &page_num in page_nums {
-            let tree = self.build_page_layer_tree_with_profile(page_num, profile)?;
-            svg_pages.push(self.render_layer_tree_svg(&tree)?);
+            let tree = self.build_page_layer_tree_shared_with_profile(page_num, profile)?;
+            // Print may consult the previous tree for paint order. Release it only
+            // after building its successor, without invalidating page generations.
+            let before = released;
+            if one_pass && page_num != page_nums[0] {
+                let previous = (page_num - 1) as usize;
+                released = released
+                    .saturating_add(self.page_tree_cache.borrow_mut().evict_bytes(previous));
+                released = released.saturating_add(
+                    self.page_layer_tree_cache
+                        .borrow_mut()
+                        .evict_bytes(previous),
+                );
+            }
+            // Offer a single snapshot only once the evictions cover its cost.
+            let snapshot_font =
+                before < PDF_FONT_SNAPSHOT_BYTES && released >= PDF_FONT_SNAPSHOT_BYTES;
+            let svg = self.render_layer_tree_svg_for_pdf(&tree)?;
             destinations.push(self.bookmarks_in_layer_tree(&tree)?);
             page_links.push(self.pdf_links_in_layer_tree(&tree)?);
+            drop(tree);
+            pages
+                .queue_document_page(svg, snapshot_font)
+                .map_err(HwpError::RenderError)?;
         }
         let outline = self.pdf_outline_for_pages(page_nums);
-        crate::renderer::pdf::svgs_to_pdf_with_document_navigation(
-            &svg_pages,
-            &page_links,
-            &destinations,
-            &outline,
-            options,
-        )
-        .map_err(HwpError::RenderError)
+        pages
+            .finish(&page_links, &destinations, &outline)
+            .map_err(HwpError::RenderError)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2232,6 +2497,45 @@ impl DocumentCore {
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+    fn direct_pdf_figure_description(
+        &self,
+        image: &crate::renderer::render_tree::ImageNode,
+    ) -> Option<String> {
+        if image.fill_mode.is_some()
+            || image.header_footer_ref.is_some()
+            || image.external_path.is_some()
+            || image.cell_context.is_some()
+            || image.cell_index.is_some()
+            || image.cell_para_index.is_some()
+            || image.outer_table_control_index.is_some()
+        {
+            return None;
+        }
+        let section = self.document.sections.get(image.section_index?)?;
+        let para = section.paragraphs.get(image.para_index?)?;
+        let Control::Picture(picture) = para.controls.get(image.control_index?)? else {
+            return None;
+        };
+        if picture.image_attr.bin_data_id != image.bin_data_id {
+            return None;
+        }
+
+        // Do not turn source paths, generated file metadata or control
+        // characters embedded in an object description into alternative text.
+        let description = picture.common.description.trim();
+        if description.is_empty()
+            || description.len() > 4096
+            || description.contains(['/', '\\'])
+            || description.chars().any(char::is_control)
+            || description.starts_with("원본 그림의 이름")
+            || description.starts_with("그림의 이름")
+        {
+            return None;
+        }
+        Some(description.to_owned())
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
     fn render_pages_pdf_direct_with_source_diagnostic<E>(
         &self,
         page_nums: &[u32],
@@ -2260,6 +2564,7 @@ impl DocumentCore {
                 destinations: &destinations,
                 outline: &outline,
                 source_pages: page_nums,
+                figure_alt: Some(&|image| self.direct_pdf_figure_description(image)),
             },
             options,
         )
@@ -2289,7 +2594,7 @@ impl DocumentCore {
     /// SVG `@font-face` 직접 임베딩용. 미설치 임베디드 폰트(bitmap 등)가
     /// `local()` 폴백으로 chrome 두부가 되던 문제 해소. 동일 face 명이 여러
     /// 언어 슬롯에 있으면 첫 항목만 담는다.
-    fn collect_embedded_font_bytes_by_name(&self) -> std::collections::HashMap<String, Vec<u8>> {
+    fn collect_embedded_font_bytes_by_name(&self) -> std::collections::HashMap<String, Arc<[u8]>> {
         let mut ids = Vec::new();
         let mut name_id: Vec<(String, u16)> = Vec::new();
         for fonts in &self.document.doc_info.font_faces {
@@ -2305,7 +2610,7 @@ impl DocumentCore {
         if ids.is_empty() {
             return std::collections::HashMap::new();
         }
-        let bytes_by_id = load_bounded_embedded_font_bytes(
+        let bytes_by_id = self.embedded_font_cache.load_bounded(
             &self.document.bin_data_content,
             &ids,
             MAX_EMBEDDED_FONT_BYTES,
@@ -2345,7 +2650,7 @@ impl DocumentCore {
         font_paths: &[std::path::PathBuf],
         profile: RenderProfile,
     ) -> Result<String, HwpError> {
-        let tree = self.build_page_layer_tree_with_profile(page_num, profile)?;
+        let tree = self.build_page_layer_tree_shared_with_profile(page_num, profile)?;
         let mut renderer = SvgLayerRenderer::new();
         renderer.inner_mut().source_font_coverage = self.legacy_font_outlines.pua_coverage.clone();
         let embedded_fonts = self.collect_embedded_font_bytes_by_name();
@@ -2365,7 +2670,7 @@ impl DocumentCore {
         if font_embed_mode != crate::renderer::svg::FontEmbedMode::None {
             // [#2524] 문서 임베디드(BinData) 폰트를 face명 → bytes 로 수집해
             // @font-face 직접 임베딩에 쓴다(미설치 임베디드 폰트 chrome 두부 해소).
-            let style_css = crate::renderer::svg::generate_font_style(
+            let style_css = crate::renderer::svg::font_style_from_sources(
                 renderer.inner(),
                 font_paths,
                 &embedded_fonts,
@@ -2395,7 +2700,8 @@ impl DocumentCore {
 
     /// Canvas 렌더링 (네이티브 에러 타입)
     pub fn render_page_canvas_native(&self, page_num: u32) -> Result<u32, HwpError> {
-        let tree = self.build_page_layer_tree(page_num)?;
+        let tree =
+            self.build_page_layer_tree_shared_with_profile(page_num, RenderProfile::Screen)?;
         let mut renderer = CanvasRenderer::new();
         renderer.render_page(&tree)?;
         Ok(renderer.command_count() as u32)
@@ -2443,7 +2749,7 @@ impl DocumentCore {
                 "지원하지 않는 CanvasKit replay mode입니다: {mode}. allowed modes: default, compat"
             ))
         })?;
-        let tree = self.build_page_layer_tree_with_profile(page_num, profile)?;
+        let tree = self.build_page_layer_tree_shared_with_profile(page_num, profile)?;
         let plan = analyze_canvaskit_replay_plan(&tree, mode);
         serde_json::to_string(&plan).map_err(|error| {
             HwpError::RenderError(format!(
@@ -2458,8 +2764,8 @@ impl DocumentCore {
         profile: RenderProfile,
     ) -> Result<String, HwpError> {
         use crate::renderer::canvaskit_policy::{
-            analyze_canvaskit_document_preflight, estimate_canvaskit_page_lowering_work,
-            CanvasKitBoundedWorkCount, CanvasKitPreflightPageBuild, CanvasKitReplayMode,
+            analyze_canvaskit_document_pages, estimate_canvaskit_page_lowering_work,
+            CanvasKitBoundedWorkCount, CanvasKitDocumentPreflightLimits, CanvasKitReplayMode,
         };
 
         let mode = CanvasKitReplayMode::from_str(mode).ok_or_else(|| {
@@ -2467,11 +2773,12 @@ impl DocumentCore {
                 "지원하지 않는 CanvasKit replay mode입니다: {mode}. allowed modes: default, compat"
             ))
         })?;
-        let preflight = analyze_canvaskit_document_preflight(
+        let preflight = analyze_canvaskit_document_pages(
             self.page_count(),
             mode,
             profile,
-            |page_index, remaining_work_units| -> Result<CanvasKitPreflightPageBuild, HwpError> {
+            CanvasKitDocumentPreflightLimits::FIXED,
+            |page_index, remaining_work_units| -> Result<_, HwpError> {
                 let prelower_work = self.with_page_tree_cached(page_index, |tree| {
                     Ok(estimate_canvaskit_page_lowering_work(
                         tree,
@@ -2479,13 +2786,10 @@ impl DocumentCore {
                     ))
                 })?;
                 let CanvasKitBoundedWorkCount::Complete(prelower_work_units) = prelower_work else {
-                    return Ok(CanvasKitPreflightPageBuild::WorkLimitExceeded);
+                    return Ok(None);
                 };
-                let tree = self.build_page_layer_tree_with_profile(page_index, profile)?;
-                Ok(CanvasKitPreflightPageBuild::Complete {
-                    tree: Box::new(tree),
-                    prelower_work_units,
-                })
+                let tree = self.build_page_layer_tree_shared_with_profile(page_index, profile)?;
+                Ok(Some((tree, prelower_work_units)))
             },
         );
         serde_json::to_string(&preflight).map_err(|error| {
@@ -2500,7 +2804,8 @@ impl DocumentCore {
         use crate::renderer::layer_renderer::LayerRasterRenderer;
         use crate::renderer::skia::SkiaLayerRenderer;
 
-        let layer_tree = self.build_page_layer_tree(page_num)?;
+        let layer_tree =
+            self.build_page_layer_tree_shared_with_profile(page_num, RenderProfile::Screen)?;
         SkiaLayerRenderer::new().render_png(&layer_tree)
     }
 
@@ -2513,7 +2818,7 @@ impl DocumentCore {
         profile: RenderProfile,
         font_paths: &[std::path::PathBuf],
     ) -> Result<crate::renderer::raster_pixels::RasterPixels, HwpError> {
-        let tree = self.build_page_layer_tree_with_profile(page_num, profile)?;
+        let tree = self.build_page_layer_tree_shared_with_profile(page_num, profile)?;
         crate::renderer::skia::SkiaLayerRenderer::new()
             .with_font_paths(font_paths)
             .render_pixels_at_width(&tree, width, Default::default())
@@ -2530,7 +2835,8 @@ impl DocumentCore {
         use crate::renderer::layer_renderer::LayerRasterRenderer;
         use crate::renderer::skia::SkiaLayerRenderer;
 
-        let layer_tree = self.build_page_layer_tree(page_num)?;
+        let layer_tree =
+            self.build_page_layer_tree_shared_with_profile(page_num, RenderProfile::Screen)?;
         SkiaLayerRenderer::new()
             .with_font_paths(font_paths)
             .render_png(&layer_tree)
@@ -2566,7 +2872,7 @@ impl DocumentCore {
 /// PNG 바이트에 pHYs chunk 를 삽입한다 (IHDR 직후, 첫 IDAT 직전).
 /// pHYs chunk: 4-byte X ppm + 4-byte Y ppm + 1-byte unit(1=meter).
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn inject_png_phys(png: Vec<u8>, dpi: f64) -> Vec<u8> {
+pub(crate) fn inject_png_phys(png: Vec<u8>, dpi: f64) -> Vec<u8> {
     const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
     const IHDR_DATA_LEN: usize = 13;
 
@@ -2745,29 +3051,29 @@ impl DocumentCore {
         // (주보 p2 실측: 15.2ms/회, JSON 1.05MB). 출력옵션 지문이 다르면 미스.
         let idx = page_num as usize;
         let fp = self.layer_output_options_fingerprint(profile, options);
-        if let Some(variants) = self.layer_tree_json_cache.borrow().get(idx) {
-            if let Some((_, json)) = variants.iter().find(|(f, _)| *f == fp) {
-                return Ok(json.clone());
-            }
+        if let Some(json) = self.layer_tree_json_cache.borrow().get_variant(idx, fp) {
+            return Ok(json);
         }
         let json = self
-            .build_canvas_page_layer_tree_with_profile(page_num, profile)?
+            .build_canvas_page_layer_tree_shared_with_profile(page_num, profile)?
             .to_json_with_options(options);
-        {
-            // 토글(투명선/잘림보기 등) 왕복이 매번 미스가 되지 않도록 페이지당
-            // 옵션 변형 4개까지 보관 (초과 시 가장 오래된 변형 제거).
-            let mut cache = self.layer_tree_json_cache.borrow_mut();
-            if cache.len() <= idx {
-                cache.resize_with(idx + 1, Vec::new);
-            }
-            let variants = &mut cache[idx];
-            variants.retain(|(f, _)| *f != fp);
-            if variants.len() >= 4 {
-                variants.remove(0);
-            }
-            variants.push((fp, json.clone()));
-        }
+        self.layer_tree_json_cache
+            .borrow_mut()
+            .insert_variant(idx, fp, &json, json.len());
         Ok(json)
+    }
+
+    /// Only small, keyed Screen JSON entries participate in the Studio object cache.
+    #[cfg(feature = "wasm-api")]
+    pub(crate) fn screen_layer_tree_serial(&self, page: u32, omit_font_bytes: bool) -> Option<u64> {
+        let options = crate::paint::LayerJsonOptions {
+            omit_image_bytes: true,
+            omit_font_bytes,
+        };
+        let fp = self.layer_output_options_fingerprint(RenderProfile::Screen, options);
+        self.layer_tree_json_cache
+            .borrow()
+            .variant_serial(page as usize, fp, 2 * 1024 * 1024)
     }
 
     /// [Task #2222] 레이어 출력옵션 5종과 profile의 비트 지문 — JSON 캐시 키.
@@ -2777,18 +3083,12 @@ impl DocumentCore {
         profile: RenderProfile,
         options: crate::paint::LayerJsonOptions,
     ) -> u16 {
-        let profile_bits: u16 = match profile {
-            RenderProfile::FastPreview => 0,
-            RenderProfile::Screen => 1,
-            RenderProfile::Print => 2,
-            RenderProfile::HighQuality => 3,
-        };
         u16::from(self.show_paragraph_marks)
             | (u16::from(self.show_control_codes) << 1)
             | (u16::from(self.show_transparent_borders) << 2)
             | (u16::from(self.clip_enabled) << 3)
             | (u16::from(self.debug_overlay) << 4)
-            | (profile_bits << 5)
+            | layer_profile_bits(profile)
             | (u16::from(options.omit_image_bytes) << 7)
             | (u16::from(options.omit_font_bytes) << 8)
     }
@@ -3658,7 +3958,7 @@ impl DocumentCore {
 
     /// 단일 구역의 SectionDef 필드를 JSON에서 업데이트 (재조판 없이)
     fn apply_section_def_json(&mut self, section_idx: usize, json: &str) -> Result<(), HwpError> {
-        use super::super::helpers::{json_bool, json_u16, json_u32};
+        use super::super::helpers::{json_bool, json_i16, json_u16, json_u32, json_u8};
 
         // 개요 번호 모양은 문서의 번호 정의(1부터)를 가리킨다. 0은 정의 없이 개요 수준만 쓴다.
         #[derive(serde::Deserialize)]
@@ -3687,8 +3987,8 @@ impl DocumentCore {
         if let Some(v) = json_u16(json, "pageNum") {
             sd.page_num = v;
         }
-        if let Some(v) = json_u16(json, "pageNumType") {
-            sd.page_num_type = v as u8;
+        if let Some(v) = json_u8(json, "pageNumType") {
+            sd.page_num_type = v;
         }
         if let Some(v) = json_u16(json, "pictureNum") {
             sd.picture_num = v;
@@ -3699,8 +3999,8 @@ impl DocumentCore {
         if let Some(v) = json_u16(json, "equationNum") {
             sd.equation_num = v;
         }
-        if let Some(v) = json_u16(json, "columnSpacing") {
-            sd.column_spacing = v as i16;
+        if let Some(v) = json_i16(json, "columnSpacing") {
+            sd.column_spacing = v;
         }
         if let Some(v) = json_u32(json, "defaultTabSpacing") {
             sd.default_tab_spacing = v;
@@ -3724,11 +4024,11 @@ impl DocumentCore {
             sd.hide_empty_line = v;
         }
         // 원고지: 줄 격자·글자 격자(HWPUNIT, 0은 끔)와 원고지 정서법(flags bit 22).
-        if let Some(v) = json_u16(json, "lineGrid") {
-            sd.line_grid = v as i16;
+        if let Some(v) = json_i16(json, "lineGrid") {
+            sd.line_grid = v;
         }
-        if let Some(v) = json_u16(json, "charGrid") {
-            sd.char_grid = v as i16;
+        if let Some(v) = json_i16(json, "charGrid") {
+            sd.char_grid = v;
         }
         if let Some(v) = json_bool(json, "wonggojiFormat") {
             sd.set_wonggoji_format(v);
@@ -4129,64 +4429,64 @@ impl DocumentCore {
         // 두 벌이 된다.
         let wrap_width_before = self.body_wrap_width(section_idx);
         let section = &mut self.document.sections[section_idx];
-        let pd = &mut section.section_def.page_def;
-
         use super::super::helpers::{json_bool, json_u32};
 
-        if let Some(v) = json_u32(json, "width") {
-            pd.width = v;
-        }
-        if let Some(v) = json_u32(json, "height") {
-            pd.height = v;
-        }
-        if let Some(v) = json_u32(json, "marginLeft") {
-            pd.margin_left = v;
-        }
-        if let Some(v) = json_u32(json, "marginRight") {
-            pd.margin_right = v;
-        }
-        if let Some(v) = json_u32(json, "marginTop") {
-            pd.margin_top = v;
-        }
-        if let Some(v) = json_u32(json, "marginBottom") {
-            pd.margin_bottom = v;
-        }
-        if let Some(v) = json_u32(json, "marginHeader") {
-            pd.margin_header = v;
-        }
-        if let Some(v) = json_u32(json, "marginFooter") {
-            pd.margin_footer = v;
-        }
-        if let Some(v) = json_u32(json, "marginGutter") {
-            pd.margin_gutter = v;
-        }
-        if let Some(v) = json_bool(json, "landscape") {
-            pd.landscape = v;
-        }
-        if let Some(v) = json_u32(json, "binding") {
-            pd.binding = match v {
-                1 => BindingMethod::DuplexSided,
-                2 => BindingMethod::TopFlip,
-                _ => BindingMethod::SingleSided,
-            };
-        }
+        let apply_page_patch = |pd: &mut crate::model::page::PageDef| {
+            if let Some(v) = json_u32(json, "width") {
+                pd.width = v;
+            }
+            if let Some(v) = json_u32(json, "height") {
+                pd.height = v;
+            }
+            if let Some(v) = json_u32(json, "marginLeft") {
+                pd.margin_left = v;
+            }
+            if let Some(v) = json_u32(json, "marginRight") {
+                pd.margin_right = v;
+            }
+            if let Some(v) = json_u32(json, "marginTop") {
+                pd.margin_top = v;
+            }
+            if let Some(v) = json_u32(json, "marginBottom") {
+                pd.margin_bottom = v;
+            }
+            if let Some(v) = json_u32(json, "marginHeader") {
+                pd.margin_header = v;
+            }
+            if let Some(v) = json_u32(json, "marginFooter") {
+                pd.margin_footer = v;
+            }
+            if let Some(v) = json_u32(json, "marginGutter") {
+                pd.margin_gutter = v;
+            }
+            if let Some(v) = json_bool(json, "landscape") {
+                pd.landscape = v;
+            }
+            if let Some(v) = json_u32(json, "binding") {
+                pd.binding = match v {
+                    1 => BindingMethod::DuplexSided,
+                    2 => BindingMethod::TopFlip,
+                    _ => BindingMethod::SingleSided,
+                };
+            }
 
-        // FIX 1: attr 비트플래그 재구성 (bit 0 = landscape, bit 1-2 = binding)
-        pd.attr = (pd.attr & !0x07)
-            | (if pd.landscape { 1 } else { 0 })
-            | (match pd.binding {
-                BindingMethod::SingleSided => 0u32,
-                BindingMethod::DuplexSided => 1u32 << 1,
-                BindingMethod::TopFlip => 2u32 << 1,
-            });
+            // FIX 1: attr 비트플래그 재구성 (bit 0 = landscape, bit 1-2 = binding)
+            pd.attr = (pd.attr & !0x07)
+                | (if pd.landscape { 1 } else { 0 })
+                | (match pd.binding {
+                    BindingMethod::SingleSided => 0u32,
+                    BindingMethod::DuplexSided => 1u32 << 1,
+                    BindingMethod::TopFlip => 2u32 << 1,
+                });
+        };
+        apply_page_patch(&mut section.section_def.page_def);
 
-        // FIX 2: paragraphs[0]의 Control::SectionDef에도 page_def 동기화
-        let updated_page_def = section.section_def.page_def.clone();
-        if let Some(para) = section.paragraphs.get_mut(0) {
+        // Every source section definition in this section owns its saved
+        // page settings. Apply the same patch and preserve unspecified values.
+        for para in &mut section.paragraphs {
             for ctrl in &mut para.controls {
                 if let Control::SectionDef(ref mut sd) = ctrl {
-                    sd.page_def = updated_page_def;
-                    break;
+                    apply_page_patch(&mut sd.page_def);
                 }
             }
         }
@@ -4405,8 +4705,6 @@ impl DocumentCore {
     /// 컨트롤(표, 이미지 등) 레이아웃 정보 (네이티브 에러 타입)
     pub fn get_page_control_layout_native(&self, page_num: u32) -> Result<String, HwpError> {
         use crate::renderer::render_tree::{RenderNode, RenderNodeType};
-
-        let tree = self.build_page_tree_cached(page_num)?;
 
         // 렌더 트리에서 Table, Image 노드를 재귀적으로 수집
         fn collect_controls(
@@ -4838,9 +5136,18 @@ impl DocumentCore {
                         group_node.para_index,
                         group_node.control_index,
                     ) {
+                        // OLE 수식의 논리 좌표를 투영하는 묶음은 하나의 OLE 개체다.
+                        // 편집 명령은 내부 수식/묶음이 아닌 원본 OLE에 연결한다.
+                        let kind = if group_node.paint_transform.is_some()
+                            && matches!(node.children.as_slice(), [child] if matches!(child.node_type, RenderNodeType::Equation(_)))
+                        {
+                            "ole"
+                        } else {
+                            "group"
+                        };
                         controls.push(format!(
-                            "{{\"type\":\"group\",\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"secIdx\":{},\"paraIdx\":{},\"controlIdx\":{}{}{}}}",
-                            node.bbox.x, node.bbox.y, node.bbox.width, node.bbox.height,
+                            "{{\"type\":\"{}\",\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"secIdx\":{},\"paraIdx\":{},\"controlIdx\":{}{}{}}}",
+                            kind, node.bbox.x, node.bbox.y, node.bbox.width, node.bbox.height,
                             si, public_para(pi), ci,
                             DocumentCore::control_layout_context_json(group_node.cell_context.as_ref()), layer_str
                         ));
@@ -4958,7 +5265,10 @@ impl DocumentCore {
         }
 
         let mut controls = Vec::new();
-        collect_controls(&tree.root, &mut controls, &self.document);
+        self.with_page_tree_cached(page_num, |tree| {
+            collect_controls(&tree.root, &mut controls, &self.document);
+            Ok(())
+        })?;
 
         Ok(format!("{{\"controls\":[{}]}}", controls.join(",")))
     }
@@ -5012,6 +5322,51 @@ impl DocumentCore {
         if section_idx < self.dirty_paragraphs.len() {
             self.dirty_paragraphs[section_idx] = None;
         }
+    }
+
+    /// Batch edits to known owners need only replace those composed paragraphs.
+    /// Measure the whole section when the batch ends, as the previous section
+    /// recomposition did. A viewport session keeps its existing invalidation path.
+    pub(crate) fn recompose_edited_hosts(
+        &mut self,
+        section_idx: usize,
+        hosts: impl IntoIterator<Item = usize>,
+    ) {
+        if !self.batch_mode || self.viewport_layout.is_some() {
+            self.recompose_section(section_idx);
+            return;
+        }
+        for para_idx in hosts {
+            self.compose_edited_paragraph(section_idx, para_idx);
+        }
+        self.invalidate_page_tree_cache();
+        self.mark_section_dirty(section_idx);
+        if let Some(dirty) = self.dirty_paragraphs.get_mut(section_idx) {
+            *dirty = None;
+        }
+    }
+
+    /// A note insertion can change numbers on other paragraphs. Composition
+    /// caches direct note markers; nested notes are consumed by measurement of
+    /// their owning tables/shapes, which is invalidated for the entire section.
+    pub(crate) fn recompose_note_hosts(&mut self, section_idx: usize, edited: Option<usize>) {
+        if !self.batch_mode || self.viewport_layout.is_some() {
+            self.recompose_section(section_idx);
+            return;
+        }
+        let hosts: Vec<_> = self.document.sections[section_idx]
+            .paragraphs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, paragraph)| {
+                (edited == Some(index)
+                    || paragraph.controls.iter().any(|control| {
+                        matches!(control, Control::Footnote(_) | Control::Endnote(_))
+                    }))
+                .then_some(index)
+            })
+            .collect();
+        self.recompose_edited_hosts(section_idx, hosts);
     }
 
     /// 구역을 dirty로 표시만 한다 (재조판 없이).
@@ -5641,6 +5996,7 @@ impl DocumentCore {
                     wrap_around_paras: Vec::new(),
                     hidden_empty_paras: std::collections::HashSet::new(),
                     pre_emitted_host_paras: std::collections::HashSet::new(),
+                    offset_spent_hosts: std::collections::HashSet::new(),
                     pre_emitted_host_heights: std::collections::HashMap::new(),
                     pre_emitted_host_content_heights: std::collections::HashMap::new(),
                     endnotes: Vec::new(),
@@ -5782,6 +6138,35 @@ impl DocumentCore {
         &mut self,
         storage: &S,
     ) -> Result<(), S::Error> {
+        self.paginate_with_clean_prefix(storage, 0)
+    }
+
+    /// A synchronous edit changes the cells of one section. Earlier body tables
+    /// retain their owners. Deferred, batched or partial jobs have no such proof.
+    pub(crate) fn paginate_after_cell_text_edit(&mut self, section: usize) {
+        if section == 0
+            || self.batch_mode
+            || self.viewport_layout.is_some()
+            || self.pending_pagination_job.is_some()
+            || self.deferred_pagination_descriptor.is_some()
+            || self.dirty_sections.len() != self.document.sections.len()
+            || self
+                .dirty_sections
+                .iter()
+                .enumerate()
+                .any(|(i, &dirty)| dirty && i != section)
+        {
+            self.paginate_if_needed();
+            return;
+        }
+        let Ok(()) = self.paginate_with_clean_prefix(&crate::storage::Unbounded, section);
+    }
+
+    fn paginate_with_clean_prefix<S: crate::storage::Storage>(
+        &mut self,
+        storage: &S,
+        clean_prefix: usize,
+    ) -> Result<(), S::Error> {
         self.pending_pagination_job = None;
         let sec_count = self.document.sections.len().max(1);
         let empty_breaks: Vec<std::collections::HashSet<usize>> = {
@@ -5790,7 +6175,7 @@ impl DocumentCore {
             out
         };
         self.body_page_field_error = None;
-        self.paginate_pass_with_storage(&empty_breaks, storage)?;
+        self.paginate_viewport_pass_with_storage(&empty_breaks, None, clean_prefix, storage)?;
         self.settle_body_page_fields(&empty_breaks);
         // [#2424] full path가 최신 dirty state를 반영했으므로 deferred target을 소비한다.
         // 이후 resumable job도 shadow result commit 성공 시 같은 수명 규칙을 적용한다.
@@ -5811,7 +6196,7 @@ impl DocumentCore {
         force_breaks: &[std::collections::HashSet<usize>],
         storage: &S,
     ) -> Result<(), S::Error> {
-        self.paginate_viewport_pass_with_storage(force_breaks, None, storage)
+        self.paginate_viewport_pass_with_storage(force_breaks, None, 0, storage)
     }
 
     pub(crate) fn settle_viewport_fields(
@@ -5829,6 +6214,7 @@ impl DocumentCore {
             &mut crate::document_core::ViewportLayout,
             std::num::NonZeroUsize,
         )>,
+        clean_prefix: usize,
         storage: &S,
     ) -> Result<(), S::Error> {
         // [#4968 R4C-3] 이번 pass의 모든 fresh-layout 경로가 동일한 exact-source
@@ -5864,7 +6250,43 @@ impl DocumentCore {
             .count();
         let issue2424_invalidate_started = issue2424_profile_enabled.then(std::time::Instant::now);
         if viewport.is_none() {
-            self.invalidate_page_tree_cache();
+            if clean_prefix == 0
+                || !self.layout_engine.can_retain_cell_units(
+                    self.effective_layout_profile(),
+                    self.pagination
+                        .iter()
+                        .flat_map(|s| s.pages.iter().map(|p| p.layout.body_area.height)),
+                )
+            {
+                self.invalidate_page_tree_cache();
+            } else {
+                // Only retain cells owned by the source IR. A projected copy,
+                // temporary endnote, inherited header or unwrapped table can be
+                // rebuilt independently, even if the host section is clean.
+                let tables = self
+                    .measured_tables
+                    .iter()
+                    .take(clean_prefix)
+                    .enumerate()
+                    .flat_map(|(idx, measured)| {
+                        let paragraphs = &self.document.sections[idx].paragraphs;
+                        measured.iter().filter_map(move |m| {
+                            let control = paragraphs
+                                .get(m.para_index)?
+                                .controls
+                                .get(m.control_index)?;
+                            match control {
+                                Control::Table(table) if m.unwrapped_table_depth == 0 => {
+                                    Some(table.as_ref())
+                                }
+                                _ => None,
+                            }
+                        })
+                    });
+                self.page_generations.borrow_mut().invalidate_all();
+                self.clear_page_tree_storage();
+                self.layout_engine.retain_stable_cell_units(tables);
+            }
         }
         let issue2424_invalidate_elapsed = issue2424_invalidate_started
             .map(|started| started.elapsed())
@@ -5959,6 +6381,7 @@ impl DocumentCore {
                     wrap_around_paras: Vec::new(),
                     hidden_empty_paras: std::collections::HashSet::new(),
                     pre_emitted_host_paras: std::collections::HashSet::new(),
+                    offset_spent_hosts: std::collections::HashSet::new(),
                     pre_emitted_host_heights: std::collections::HashMap::new(),
                     pre_emitted_host_content_heights: std::collections::HashMap::new(),
                     endnotes: Vec::new(),
@@ -6209,7 +6632,17 @@ impl DocumentCore {
                 .map(|v| v == "1")
                 .unwrap_or(false);
             let mut section_done = true;
-            let mut result = if use_paginator && viewport.is_none() {
+            // Fully deleted review sections retain their raw source but have
+            // no surviving body page. Leave the final section available to
+            // receive deferred endnotes (and the empty-document page).
+            let hidden_review_section = idx + 1 < sec_count
+                && crate::parser::tracked_viewtext::section_body_fully_hidden(
+                    section,
+                    &self.document.doc_info,
+                );
+            let mut result = if hidden_review_section {
+                crate::renderer::pagination::PaginationResult::default()
+            } else if use_paginator && viewport.is_none() {
                 let profile = self.document.layout_profile();
                 paginator.paginate_with_measured_profile_with_storage(
                     para_src,
@@ -6538,12 +6971,10 @@ impl DocumentCore {
                 // 걸리지 않는다. 그런 구역에도 carry 를 더하되, 재시작이 발화한 쪽부터는
                 // 멈춘다 — `새 번호로 시작` 값은 절대값이라 carry 를 얹으면 안 된다.
                 // (재시작 앞 쪽들은 종전대로 앞 구역에서 이어져야 한다.)
-                for page in &mut result.pages {
-                    if page.page_number_restarted {
-                        break;
-                    }
-                    page.page_number += page_number_offset;
-                }
+                crate::renderer::page_number::continue_page_numbers(
+                    &mut result.pages,
+                    page_number_offset,
+                );
             }
 
             // 맞쪽 편집 layout 은 구역 간 쪽번호 carry 이후 최종 page_number 기준으로 갱신한다.
@@ -6676,7 +7107,13 @@ impl DocumentCore {
                 let has_footer = entries.iter().any(|(_, _, is_header, _)| !*is_header);
 
                 let mut active = ActiveHeaderFooter::default();
-                for page in result.pages.iter_mut() {
+                let carried_hosts =
+                    crate::renderer::pagination::header_footer_carried_hosts_with_storage(
+                        &result.pages,
+                        &section.paragraphs,
+                        storage,
+                    )?;
+                for (page_index, page) in result.pages.iter_mut().enumerate() {
                     // 머리말은 정의된 문단이 나온 쪽부터 적용된다.
                     let page_last_para = page
                         .column_contents
@@ -6690,7 +7127,8 @@ impl DocumentCore {
                             PageItem::Shape { para_index, .. } => Some(*para_index),
                             PageItem::EndnoteSeparator { .. } => None,
                         })
-                        .max();
+                        .max()
+                        .max(carried_hosts[page_index]);
                     if let Some(last_pi) = page_last_para {
                         active.accumulate_with_storage(&entries, last_pi, storage)?;
                     }
@@ -6948,16 +7386,20 @@ impl DocumentCore {
             let section = &self.document.sections[idx];
             // 원고지 구역은 글 문단을 칸 격자로 짠다(렌더 사본에서만).
             let cell_grid = section.section_def.cell_grid();
+            let pd = &section.section_def.page_def;
+            let relative_tables = crate::renderer::render_normalization::paper_relative_tables::normalize_with_storage(
+                &section.paragraphs, pd, &self.styles, self.dpi, storage,
+            )?;
+            let relative_source = relative_tables.as_deref().unwrap_or(&section.paragraphs);
             let cached_frames =
                 crate::renderer::render_normalization::cached_frame_owner::normalize_with_storage(
-                    &section.paragraphs,
+                    relative_source,
                     &self.styles,
                     self.dpi,
                     crate::renderer::style_resolver::missing_char_table(&self.document),
                     profile.hwpx_container() && !profile.legacy_hwp3_stored_geometry(),
                     storage,
                 )?;
-            let pd = &section.section_def.page_def;
             use crate::renderer::render_normalization::stored_equation_ladder::EquationFlowSource;
             let equation_flow_source = if self.source_format == crate::parser::FileFormat::Hml {
                 Some(EquationFlowSource::ShapeFreeHml)
@@ -6973,7 +7415,7 @@ impl DocumentCore {
             };
             let stored_equation_ladder = if let Some(source) = equation_flow_source {
                 crate::renderer::render_normalization::stored_equation_ladder::normalize_with_storage(
-                    cached_frames.as_deref().unwrap_or(&section.paragraphs),
+                    cached_frames.as_deref().unwrap_or(relative_source),
                     &self.document.doc_info,
                     pd,
                     source,
@@ -6982,10 +7424,56 @@ impl DocumentCore {
             } else {
                 None
             };
-            let source_paragraphs = stored_equation_ladder
+            let stored_tac_rows = if profile.hwpx_container() && !profile.session_edited() {
+                crate::renderer::render_normalization::stored_tac_rows::normalize_with_storage(
+                    stored_equation_ladder
+                        .as_deref()
+                        .or(cached_frames.as_deref())
+                        .unwrap_or(relative_source),
+                    storage,
+                )?
+            } else {
+                None
+            };
+            let tac_source = stored_tac_rows
                 .as_deref()
+                .or(stored_equation_ladder.as_deref())
                 .or(cached_frames.as_deref())
-                .unwrap_or(&section.paragraphs);
+                .unwrap_or(relative_source);
+            let tac_spacing = if profile.hwp5_stored_pagination_layout()
+                && !profile.session_edited()
+                && matches!(self.document.provenance.hancom_save_major, Some(7..=9))
+            {
+                crate::renderer::render_normalization::stored_tac_rows::normalize_caption_spacing_with_storage(
+                    tac_source, &self.document.doc_info, storage,
+                )?
+            } else if profile.hwpx_container()
+                && profile.hwpx_stored_layout()
+                && !profile.session_edited()
+                && !profile.legacy_hwp3_stored_geometry()
+            {
+                crate::renderer::render_normalization::stored_tac_rows::normalize_spacing_with_storage(
+                    tac_source,
+                    |index, paragraph| {
+                        crate::renderer::height_measurer::omitted_inline_table_spacing_hu(
+                            paragraph,
+                            &self.styles,
+                            self.dpi,
+                        )
+                        .or_else(|| {
+                            crate::renderer::render_normalization::stored_tac_rows::excess_inline_shape_spacing_hu(
+                                tac_source,
+                                index,
+                                &self.document.doc_info,
+                            )
+                        })
+                    },
+                    storage,
+                )?
+            } else {
+                None
+            };
+            let source_paragraphs = tac_spacing.as_deref().unwrap_or(tac_source);
             let body_area = PageAreas::from_page_def(pd).body_area;
             let body_h_hu = body_area.height();
             let body_bottom_hu = body_area.bottom;
@@ -7105,8 +7593,11 @@ impl DocumentCore {
             } else {
                 None
             };
-            let paragraph_geometry_changed = cached_frames.is_some()
+            let paragraph_geometry_changed = relative_tables.is_some()
+                || cached_frames.is_some()
                 || stored_equation_ladder.is_some()
+                || stored_tac_rows.is_some()
+                || tac_spacing.is_some()
                 || stored_word_tails.is_some()
                 || math_textboxes.is_some()
                 || math_tables.is_some();
@@ -7138,6 +7629,11 @@ impl DocumentCore {
             {
                 for (index, paragraph) in source_paragraphs.iter().enumerate() {
                     let mut projected = crate::renderer::layout::normalized_single_line_inline_textbox_host_with_storage(paragraph, &self.styles, self.dpi, storage)?;
+                    if projected.is_none() && profile.hwpx_stored_layout() {
+                        projected = crate::renderer::layout::normalized_multiline_inline_textbox_host_with_storage(
+                            paragraph, &self.styles, self.dpi, profile.stored_geometry_policy(), storage,
+                        )?;
+                    }
                     if projected.is_none() {
                         projected = crate::renderer::composer::inline_box_rows::normalized_host_with_table_height_with_storage(paragraph, &self.styles, |table, ci| {
                             let measured = crate::renderer::height_measurer::HeightMeasurer::new(self.dpi)
@@ -8580,15 +9076,22 @@ impl DocumentCore {
 
     /// 페이지 렌더 트리 캐시 무효화 (from_page 이상 페이지만 무효화).
     pub(crate) fn invalidate_page_tree_cache_from(&self, from_page: u32) {
+        if from_page == 0 {
+            self.page_generations.borrow_mut().invalidate_all();
+        } else {
+            let mut generations = self.page_generations.borrow_mut();
+            let generation = generations.advance();
+            generations
+                .changed
+                .extend((from_page..self.page_count()).map(|page| (page, generation)));
+        }
         let mut cache = self.page_tree_cache.borrow_mut();
         let from = from_page as usize;
         self.print_alpha_prefix
             .borrow_mut()
             .truncate(from.saturating_add(1));
         self.invalidate_print_solid_fill_from(from_page);
-        for i in from..cache.len() {
-            cache[i] = None;
-        }
+        cache.remove_from(from);
         // 대표 HF tree는 일반 pagination tree와 다른 active target을 담는다. 부분
         // 무효화의 원인이 HF 자체가 아니더라도 body/쪽번호/페이지 기하가 바뀔 수 있어
         // 단일 entry를 보수적으로 비운다 (#6452).
@@ -8598,38 +9101,61 @@ impl DocumentCore {
 
     /// 한 페이지의 렌더 트리와 그 파생 표현을 함께 무효화한다.
     pub(crate) fn invalidate_page_tree_cache_page(&self, page_num: u32) {
+        self.page_generations.borrow_mut().invalidate_page(page_num);
         let idx = page_num as usize;
+        // 앞쪽에 이미 채움이 있었거나 뒤쪽에서 이 쪽까지의 이력을 읽지 않았다면
+        // 뒤쪽 Print 변형을 찾을 필요도 없다. 투명 PNG의 순번은 별도로 이어진다.
+        let affects_print_suffix = match self.print_solid_fill_prefix.get() {
+            PrintSolidFillPrefix::FirstFillOn(first) => first >= page_num,
+            PrintSolidFillPrefix::NoFillBefore(next) => next > page_num,
+        } || self.print_alpha_prefix.borrow().len()
+            > idx.saturating_add(1);
         self.print_alpha_prefix
             .borrow_mut()
             .truncate(idx.saturating_add(1));
         self.invalidate_print_solid_fill_from(page_num);
-        if let Some(slot) = self.page_tree_cache.borrow_mut().get_mut(idx) {
-            *slot = None;
-        }
+        self.page_tree_cache.borrow_mut().remove(idx);
         // 대표 HF tree도 페이지 숨김 상태를 포함하므로 함께 무효화한다 (#6452).
         self.header_footer_preview_tree_cache.borrow_mut().take();
-        // 한 쪽의 source fill 변경은 뒤쪽 Print 좌표에도 영향을 줄 수 있다.
-        // semantic layout은 해당 쪽만 비우고 파생 output cache는 뒤쪽도 비운다.
-        self.invalidate_layer_trees_from(idx);
+        self.invalidate_layer_trees_page(idx, affects_print_suffix);
+    }
+
+    fn invalidate_layer_trees_page(&self, page: usize, affects_print_suffix: bool) {
+        fn invalidate<T: Clone>(
+            cache: &mut crate::document_core::OutputCache<T>,
+            page: usize,
+            affects_print_suffix: bool,
+        ) {
+            cache.remove(page);
+            // 앞쪽 인쇄 순서를 사용하는 Print만 뒤쪽의 좌표나 투명도에 영향을 받는다.
+            if affects_print_suffix {
+                cache.retain_from(page.saturating_add(1), |key| {
+                    key & LAYER_PROFILE_MASK != layer_profile_bits(RenderProfile::Print)
+                });
+            }
+        }
+
+        self.print_page_tree_cache
+            .borrow_mut()
+            .take_if(|(cached, _)| *cached as usize == page);
+        invalidate(
+            &mut self.layer_tree_json_cache.borrow_mut(),
+            page,
+            affects_print_suffix,
+        );
+        invalidate(
+            &mut self.page_layer_tree_cache.borrow_mut(),
+            page,
+            affects_print_suffix,
+        );
     }
 
     fn invalidate_layer_trees_from(&self, page: usize) {
-        for variants in self
-            .layer_tree_json_cache
+        self.print_page_tree_cache
             .borrow_mut()
-            .iter_mut()
-            .skip(page)
-        {
-            variants.clear();
-        }
-        for variants in self
-            .page_layer_tree_cache
-            .borrow_mut()
-            .iter_mut()
-            .skip(page)
-        {
-            variants.clear();
-        }
+            .take_if(|(cached, _)| *cached as usize >= page);
+        self.layer_tree_json_cache.borrow_mut().remove_from(page);
+        self.page_layer_tree_cache.borrow_mut().remove_from(page);
     }
 
     /// [#3137 Stage 4] same-line인 셀 문단 꼬리 편집을 캐시된 TextLine에 반영한다.
@@ -8650,6 +9176,7 @@ impl DocumentCore {
         line_start: usize,
         old_text_len: usize,
         new_text_len: usize,
+        insertion_start: Option<usize>,
     ) -> Option<FocusedPageTreePatch> {
         // partial Canvas replay는 일반 화면 text만 대상으로 한다. 편집 표식/디버그
         // overlay는 bbox 밖에 별도 glyph를 그릴 수 있으므로 기존 full repaint를 유지한다.
@@ -8664,7 +9191,13 @@ impl DocumentCore {
             .and_then(|paragraph| paragraph.controls.get(control_idx))
             .and_then(|control| match control {
                 Control::Table(table) if cell_idx != super::super::TABLE_CAPTION_CELL_SENTINEL => {
-                    table.cells.get(cell_idx)
+                    // An evicted sibling may still have a live layer or raster. One
+                    // cached line is not proof that a repeated header occurs once.
+                    table.cells.get(cell_idx).filter(|cell| {
+                        !table.repeat_header
+                            || table.row_count <= 1
+                            || cell.row as usize >= table.leading_header_rows().len()
+                    })
                 }
                 _ => None,
             })
@@ -8728,12 +9261,10 @@ impl DocumentCore {
         let mut candidates = Vec::new();
         {
             let cache = self.page_tree_cache.borrow();
-            for (page_index, tree) in cache.iter().enumerate() {
-                let Some(tree) = tree else {
-                    continue;
-                };
+            for (page_index, tree) in cache.iter() {
                 collect_cached_focused_tail_lines(
                     &tree.root,
+                    None,
                     page_index,
                     section_idx,
                     parent_para_idx,
@@ -8857,50 +9388,62 @@ impl DocumentCore {
             return None;
         }
 
-        let print_fill_changed = {
-            let mut cache = self.page_tree_cache.borrow_mut();
-            let tree = cache.get_mut(template.page_index)?.as_mut()?;
-            let mut replacement_nodes = Vec::with_capacity(prepared.len());
-            for (run, bbox) in prepared {
-                let node_id = tree.next_id();
-                replacement_nodes.push(RenderNode::new(
-                    node_id,
-                    RenderNodeType::TextRun(run),
-                    bbox,
-                ));
-            }
-            let line_node = find_render_node_mut(&mut tree.root, template.line_node_id)?;
-            if !matches!(line_node.node_type, RenderNodeType::TextLine(_)) {
-                return None;
-            }
-            let had_fill =
-                LayerBuilder::node_has_print_solid_fill(line_node, self.hangul2024_compat);
-            line_node.children = replacement_nodes;
-            had_fill != LayerBuilder::node_has_print_solid_fill(line_node, self.hangul2024_compat)
-        };
+        let (print_fill_changed, start_rect_json) =
+            self.page_tree_cache
+                .borrow_mut()
+                .edit(template.page_index, |tree| {
+                    let tree = Arc::make_mut(tree);
+                    let mut replacement_nodes = Vec::with_capacity(prepared.len());
+                    for (run, bbox) in prepared {
+                        let node_id = tree.next_id();
+                        replacement_nodes.push(RenderNode::new(
+                            node_id,
+                            RenderNodeType::TextRun(run),
+                            bbox,
+                        ));
+                    }
+                    let line_node = find_render_node_mut(&mut tree.root, template.line_node_id)?;
+                    if !matches!(line_node.node_type, RenderNodeType::TextLine(_)) {
+                        return None;
+                    }
+                    let had_fill =
+                        LayerBuilder::node_has_print_solid_fill(line_node, self.hangul2024_compat);
+                    let before = descendants_bytes(line_node);
+                    line_node.children = replacement_nodes;
+                    // 두 줄의 경계는 앞줄 끝과 다음 줄 시작이 같은 offset이다.
+                    // 기존 조회와 줄 affinity 보정이 두 줄을 보고 결정하게 둔다.
+                    let start_rect = insertion_start
+                        .filter(|&offset| line_index == 0 || offset > line_start)
+                        .and_then(|offset| {
+                            super::cursor_rect::focused_cell_start_rect_json(
+                                line_node,
+                                template.cell_bbox?,
+                                section_idx,
+                                &template.cell_context,
+                                offset,
+                                template.page_index as u32,
+                            )
+                        });
+                    let after = descendants_bytes(line_node);
+                    let changed = had_fill
+                        != LayerBuilder::node_has_print_solid_fill(
+                            line_node,
+                            self.hangul2024_compat,
+                        );
+                    Some(((changed, start_rect), before, after))
+                })?;
 
+        self.page_generations
+            .borrow_mut()
+            .invalidate_page(template.page_index as u32);
         if print_fill_changed {
             self.invalidate_print_solid_fill_from(template.page_index as u32);
-            self.invalidate_layer_trees_from(template.page_index);
-        } else {
-            if let Some(variants) = self
-                .layer_tree_json_cache
-                .borrow_mut()
-                .get_mut(template.page_index)
-            {
-                variants.clear();
-            }
-            if let Some(variants) = self
-                .page_layer_tree_cache
-                .borrow_mut()
-                .get_mut(template.page_index)
-            {
-                variants.clear();
-            }
         }
+        self.invalidate_layer_trees_page(template.page_index, print_fill_changed);
         self.header_footer_preview_tree_cache.borrow_mut().take();
         Some(FocusedPageTreePatch {
             page_index: template.page_index as u32,
+            start_rect_json,
             dirty_rect: BoundingBox::new(
                 template.line_bbox.x - FOCUSED_PAGE_REPAINT_PAD,
                 template.line_bbox.y - FOCUSED_PAGE_REPAINT_PAD,
@@ -8912,78 +9455,82 @@ impl DocumentCore {
 
     /// 페이지 렌더 트리 캐시 전체 무효화.
     pub(crate) fn invalidate_page_tree_cache(&self) {
+        self.page_generations.borrow_mut().invalidate_all();
+        self.clear_page_tree_storage();
+        self.layout_engine.clear_layout_caches();
+    }
+
+    /// 문서 내용과 화면 쪽 세대를 그대로 두고 렌더 트리와 셀 조판 캐시를 비운다.
+    pub fn clear_render_caches(&self) {
+        self.embedded_font_cache.entries.take();
+        self.clear_page_tree_storage();
+        self.layout_engine.clear_layout_caches();
+    }
+
+    /// Release cached representations of one page without changing its content generation.
+    pub fn release_page_cache(&self, page_num: u32) {
+        let page = page_num as usize;
+        self.page_tree_cache.borrow_mut().remove(page);
+        self.layer_tree_json_cache.borrow_mut().remove(page);
+        self.page_layer_tree_cache.borrow_mut().remove(page);
+        let mut print = self.print_page_tree_cache.borrow_mut();
+        if print.as_ref().is_some_and(|(index, _)| *index == page_num) {
+            print.take();
+        }
+        let mut preview = self.header_footer_preview_tree_cache.borrow_mut();
+        if preview.as_ref().is_some_and(|(key, _)| key.0 == page_num) {
+            preview.take();
+        }
+    }
+
+    /// Limit the number of retained pages in each render cache. Zero removes
+    /// the page-count limit; existing byte budgets still apply.
+    pub fn set_render_cache_limit(&self, max_pages: usize) {
+        self.page_tree_cache.borrow_mut().set_max_pages(max_pages);
+        self.page_layer_tree_cache
+            .borrow_mut()
+            .set_max_pages(max_pages);
+        self.layer_tree_json_cache
+            .borrow_mut()
+            .set_max_pages(max_pages);
+    }
+
+    fn clear_page_tree_storage(&self) {
         self.page_tree_cache.borrow_mut().clear();
+        self.print_page_tree_cache.borrow_mut().take();
         self.print_alpha_prefix.borrow_mut().clear();
         self.print_solid_fill_prefix
             .set(PrintSolidFillPrefix::NoFillBefore(0));
         self.header_footer_preview_tree_cache.borrow_mut().take();
         self.layer_tree_json_cache.borrow_mut().clear();
         self.page_layer_tree_cache.borrow_mut().clear();
-        // [Task #1949] IR 이 바뀌는 재조판 경계에서 셀 단위 레이아웃 캐시(포인터 키)도
-        // 함께 비워 다른 IR 의 셀 포인터 재사용으로 인한 오재사용을 방지한다.
-        self.layout_engine.clear_layout_caches();
     }
 
-    /// 캐시된 페이지 렌더 트리를 반환한다 (캐시 미스 시 빌드 후 캐시).
-    pub(crate) fn build_page_tree_cached(&self, page_num: u32) -> Result<PageRenderTree, HwpError> {
-        let idx = page_num as usize;
-
-        // 캐시 크기 확보 + 히트 확인
-        {
-            let mut cache = self.page_tree_cache.borrow_mut();
-            if cache.len() <= idx {
-                cache.resize_with(idx + 1, || None);
-            }
-            if let Some(ref tree) = cache[idx] {
-                return Ok(tree.clone());
-            }
+    /// 읽는 쪽이 여러 쪽을 보유하거나 JS를 거쳐 재진입하더라도 캐시 자체를 빌려 두지 않는다.
+    pub(crate) fn shared_page_tree_cached(
+        &self,
+        page_num: u32,
+    ) -> Result<Arc<PageRenderTree>, HwpError> {
+        let index = page_num as usize;
+        if let Some(tree) = self.page_tree_cache.borrow().get(index) {
+            return Ok(Arc::clone(tree));
         }
 
-        // 캐시 미스 → 빌드
-        let tree = self.build_page_tree(page_num)?;
-        let cloned = tree.clone();
-
-        {
-            let mut cache = self.page_tree_cache.borrow_mut();
-            if cache.len() <= idx {
-                cache.resize_with(idx + 1, || None);
-            }
-            cache[idx] = Some(cloned);
-        }
-
+        // 잘못된 쪽 번호로 캐시를 늘리지 않도록 빌드 성공 뒤에만 슬롯을 만든다.
+        let tree = Arc::new(self.build_page_tree(page_num)?);
+        self.page_tree_cache
+            .borrow_mut()
+            .insert(index, Arc::clone(&tree), page_bytes(&tree));
         Ok(tree)
     }
 
-    /// 캐시된 페이지 렌더 트리를 참조로 사용한다.
-    ///
-    /// 레이어 tree 생성은 페이지 tree를 소유할 필요가 없다. Canvas2D의 layer summary와
-    /// 실제 재생은 같은 페이지를 연속 조회하므로, 캐시 히트마다 큰 tree를 복제하지 않는다.
     pub(crate) fn with_page_tree_cached<T>(
         &self,
         page_num: u32,
-        build: impl FnOnce(&PageRenderTree) -> Result<T, HwpError>,
+        read: impl FnOnce(&PageRenderTree) -> Result<T, HwpError>,
     ) -> Result<T, HwpError> {
-        let idx = page_num as usize;
-        let cached = self
-            .page_tree_cache
-            .borrow()
-            .get(idx)
-            .is_some_and(Option::is_some);
-
-        if !cached {
-            let tree = self.build_page_tree(page_num)?;
-            let mut cache = self.page_tree_cache.borrow_mut();
-            if cache.len() <= idx {
-                cache.resize_with(idx + 1, || None);
-            }
-            cache[idx] = Some(tree);
-        }
-
-        let cache = self.page_tree_cache.borrow();
-        let tree = cache[idx]
-            .as_ref()
-            .expect("페이지 tree cache는 채운 뒤에 참조해야 한다");
-        build(tree)
+        let tree = self.shared_page_tree_cached(page_num)?;
+        read(&tree)
     }
 
     /// 머리말/꼬리말 정의가 속한 구역의 대표 편집 페이지를 반환한다.
@@ -9043,6 +9590,17 @@ impl DocumentCore {
         is_header: bool,
         apply_to: u8,
     ) -> Result<PageRenderTree, HwpError> {
+        self.shared_header_footer_edit_preview_tree(page_num, section_idx, is_header, apply_to)
+            .map(|tree| tree.as_ref().clone())
+    }
+
+    pub(crate) fn shared_header_footer_edit_preview_tree(
+        &self,
+        page_num: u32,
+        section_idx: usize,
+        is_header: bool,
+        apply_to: u8,
+    ) -> Result<Arc<PageRenderTree>, HwpError> {
         // 바탕쪽은 그 바탕쪽을 고치는 쪽 어디에서나 그 쪽 용지로 그린다.
         if crate::document_core::master_page_slot(apply_to).is_none()
             && self.header_footer_preview_page_for_section(section_idx)? != page_num
@@ -9055,16 +9613,16 @@ impl DocumentCore {
         let key = (page_num, section_idx, is_header, apply_to);
         if let Some((cached_key, tree)) = self.header_footer_preview_tree_cache.borrow().as_ref() {
             if *cached_key == key {
-                return Ok(tree.clone());
+                return Ok(Arc::clone(tree));
             }
         }
 
-        let tree = self.build_page_tree_with_header_footer_override(
+        let tree = Arc::new(self.build_page_tree_with_header_footer_override(
             page_num,
             Some((section_idx, is_header, apply_to)),
             true,
-        )?;
-        *self.header_footer_preview_tree_cache.borrow_mut() = Some((key, tree.clone()));
+        )?);
+        *self.header_footer_preview_tree_cache.borrow_mut() = Some((key, Arc::clone(&tree)));
         Ok(tree)
     }
 
@@ -9092,6 +9650,8 @@ impl DocumentCore {
         self.layout_engine
             .set_show_transparent_borders(self.show_transparent_borders);
         self.layout_engine.set_clip_enabled(self.clip_enabled);
+        self.layout_engine
+            .set_show_editor_visuals(show_editor_visuals);
         self.layout_engine
             .set_show_control_codes(show_editor_visuals && self.show_control_codes);
         // [#2403] 소스분기 파생 일원화 — paginate_pass 와 동일하게 layout_profile
@@ -9320,6 +9880,8 @@ impl DocumentCore {
             // [Task #1755] pre-emit 된 host 문단 → fragment 쪽 host 렌더 억제.
             self.layout_engine
                 .set_pre_emitted_host_paras(&pr.pre_emitted_host_paras);
+            self.layout_engine
+                .set_offset_spent_hosts(&pr.offset_spent_hosts);
             // [#2015] pre-emit host 높이 → layout vert_offset 이중계상 보정.
             self.layout_engine.set_pre_emitted_host_heights(
                 &pr.pre_emitted_host_heights,
@@ -10849,13 +11411,13 @@ mod tests {
             },
         ];
 
-        let loaded = load_bounded_embedded_font_bytes(&contents, &[1, 2, 3, 1], 4, 6);
+        let loaded = EmbeddedFontCache::default().load_bounded(&contents, &[1, 2, 3, 1], 4, 6);
 
         assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded.get(&1).map(Vec::len), Some(4));
+        assert_eq!(loaded.get(&1).map(|data| data.len()), Some(4));
         assert!(!loaded.contains_key(&2));
-        assert_eq!(loaded.get(&3).map(Vec::len), Some(2));
-        assert_eq!(loaded.values().map(Vec::len).sum::<usize>(), 6);
+        assert_eq!(loaded.get(&3).map(|data| data.len()), Some(2));
+        assert_eq!(loaded.values().map(|data| data.len()).sum::<usize>(), 6);
     }
 
     #[test]
@@ -10891,7 +11453,7 @@ mod tests {
             extension: "ttf".to_string(),
         }];
 
-        let loaded = load_bounded_embedded_font_bytes(&contents, &[1, 1], 32, 24);
+        let loaded = EmbeddedFontCache::default().load_bounded(&contents, &[1, 1], 32, 24);
 
         assert!(loaded.is_empty());
         assert_eq!(resolver.bounded_limit.load(Ordering::SeqCst), 24);
@@ -11157,10 +11719,13 @@ mod tests {
                 .iter_mut()
                 .find_map(remove_image_control_index)
         }
-        let mut partial_tree = core.build_page_tree_cached(0).unwrap();
+        let mut partial_tree = core.shared_page_tree_cached(0).unwrap().as_ref().clone();
         let expected_section = remove_image_control_index(&mut partial_tree.root)
             .expect("fixture has an image with source section");
-        core.page_tree_cache.borrow_mut()[0] = Some(partial_tree);
+        let bytes = crate::paint::input_cost::page_bytes(&partial_tree);
+        core.page_tree_cache
+            .borrow_mut()
+            .insert(0, Arc::new(partial_tree), bytes);
         let partial: serde_json::Value =
             serde_json::from_str(&core.get_page_control_layout_native(0).unwrap()).unwrap();
         assert!(

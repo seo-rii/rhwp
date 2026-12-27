@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/hwp_spec_errata.md
-last_verified: 2026-11-12
+last_verified: 2026-12-12
 ---
 
 # HWP 5.0 스펙 문서 정오표
@@ -44,9 +44,9 @@ last_verified: 2026-11-12
 
 | 항목 | 내용 |
 |------|------|
-| 스펙 위치 | 표 67 (문단 리스트 헤더) |
-| 스펙 기술 | UINT32 속성 필드에서 bit 0\~2=텍스트 방향, bit 3\~4=줄바꿈, bit 5\~6=세로 정렬 |
-| 실제 구현 | 비트 위치가 **상위 16비트**에 존재: bit 16\~18=텍스트 방향, bit 19\~20=줄바꿈, bit 21\~22=세로 정렬 |
+| 스펙 위치 | revision 1.3 표 65 (문단 리스트 헤더) |
+| 스펙 기술 | INT16 문단 수 + UINT32 속성(6바이트), 속성 bit 0\~2=텍스트 방향, bit 3\~4=줄바꿈, bit 5\~6=세로 정렬 |
+| 실제 저장 및 모델 | 현대 한컴 저장본은 문단 수 슬롯 4바이트와 UINT32 속성 4바이트를 사용한다. 기존 모델이 offset 2에서 `list_attr`를 읽으므로 실제 속성의 낮은 16비트가 모델의 상위 16비트에 위치한다. 실제 속성 비트 번호는 스펙과 일치한다. |
 | 검증 방법 | `list_attr=0x00200000` (bit 21 설정) → 세로정렬=Center(1). 스펙대로 bit 5\~6을 읽으면 항상 0(Top)이 됨 |
 | 추출 공식 | `text_direction = (list_attr >> 16) & 0x07`, `vertical_align = (list_attr >> 21) & 0x03` |
 | 수정 파일 | `src/parser/control.rs` |
@@ -151,10 +151,10 @@ last_verified: 2026-11-12
 
 | 항목 | 내용 |
 |------|------|
-| 스펙 위치 | 표 67 (문단 리스트 헤더), 표 82 (셀 속성) |
+| 스펙 위치 | revision 1.3 표 65 (문단 리스트 헤더), 셀 속성 |
 | 스펙 기술 | **정의 없음** (HWP 5.0 스펙에 누락) |
 | HWPML 3.0 스펙 | `Header` 속성으로 문서화: "제목 셀인지 여부, default=false" |
-| 실제 비트 위치 | LIST_HEADER의 확장 속성(bytes 6-7)에서 **bit 2** (= hwplib property bit 18) |
+| 실제 비트 위치 | offset 4의 UINT32 속성 bit 18이며, 기존 모델의 `list_header_width_ref`(bytes 6-7)에서는 bit 2에 해당한다. |
 | hwplib 매핑 | `ListHeaderPropertyForCell`: bit16=안여백지정, bit17=셀보호, **bit18=제목셀**, bit19=양식모드 |
 | 동작 규칙 | `表.repeat_header=true` AND 행0에 `is_header=true` 셀이 있어야 제목행 반복 |
 | 우리 코드에서의 추출 | `cell.is_header = (cell.list_header_width_ref & 0x04) != 0;` |
@@ -208,13 +208,13 @@ HasMargin) 모두에서 무시**하며, 재저장 시 원값 그대로 보존 �
 
 ---
 
-## 13. CommonObjAttr — prevent_page_break 필드 미기재
+## 13. CommonObjAttr — prevent_page_break 필드 위치
 
 | 항목 | 내용 |
 |------|------|
-| 스펙 위치 | 표 72 (공통 객체 속성) |
-| 스펙 기술 | attr(UINT32) 이후 필드 나열에 `prevent_page_break` **없음** |
-| 실제 구현 | attr 이후에 INT32 `prevent_page_break` 4바이트 존재 |
+| 스펙 위치 | revision 1.3 표 69 (개체 공통 속성) |
+| 스펙 기술 | instance ID 뒤 INT32 쪽나눔 방지 on(1) / off(0), 이후 개체 설명문 길이 |
+| 실제 구현 | 스펙과 같은 위치에 `prevent_page_break` 4바이트를 읽고 쓴다. |
 | 위반 시 결과 | 이 필드를 생략하면 이후 모든 필드(개체 설명문 길이 + 데이터)의 오프셋이 4바이트 밀림 → 파일 구조 손상 |
 | 수정 파일 | `src/serializer/control.rs`, `src/parser/control.rs`, `src/model/shape.rs` |
 | 참조 문서 | `troubleshootings/picture_save_hancom_compatibility.md` §1 |
@@ -581,7 +581,7 @@ InFrontOfText(글앞으로, text_wrap=3) / BehindText(글뒤로, text_wrap=2) �
 | 소비 계약 | 단 안의 명시적 정지는 보존한다. 더 좁은 셀 밖의 정지는 기존 가용 프레임 계약을 따른다. 자동 우측 탭·저장 전진·교차 런의 정렬 단위도 구분한다. |
 | 실제 진단 | 같은 source의 Native paint에서 원본 정지를 소비하면 편람 280쪽 미대응이 164→0픽셀이다. 제품 구현의 최종 검증과 구분한다. |
 | 원 해결 추적 | Task #279·PR #282, Task #874·PR #1021, 공통 측정 통합 `b9075217cc` |
-| 현재 계획 | [같은 런의 오른쪽 탭](../plans/issue_8153_inline_right_tab_20261026.md) |
+| 현재 계획 | [같은 런의 오른쪽 탭](../plans/archives/issue_8153_inline_right_tab_20261026.md) |
 
 공식 단위·속성·원본 저장값을 우선하고 같은 원본의 독립 출력으로 적용 범위를 확인한다.
 개별 문서에서 필요한 프레임 보정을 사양의 모든 탭에 적용되는 규칙으로 승격하지 않는다.
@@ -803,10 +803,10 @@ HWPX에서는 같은 값이 `<hh:paraPr>` 아래 `<hh:border>`의 `connect="1|0"
 - 취소선 없음: 모양에 표 25 의 **3D 계열 placeholder** (실측 15 = "3D 단선",
   13 = "두꺼운 3D" 등)가 들어온다.
 - 실제 취소선: 모양이 **선 종류 0~12** (실선~물결 2중선 13종 — HWPX
-  `SOLID`~`DOUBLE_WAVE` 와 1:1).
+  `SOLID`~`DOUBLEWAVE`에 대응).
 
 HWPX 는 같은 현상을 `strikeout shape="3D"` placeholder 로 드러내며, PR #154
-에서 이름 화이트리스트(`is_real_strike_shape`)로 해소된 것과 동일 구조다.
+에서 실제 선 이름만 허용해 해소한 것과 같은 구조다.
 
 ### 기준 샘플
 
@@ -829,6 +829,25 @@ HWPX 는 같은 현상을 `strikeout shape="3D"` placeholder 로 드러내며, P
 - `cargo test --profile release-test --test hwp5_strikeout_shape_parity`
   (HWP5↔HWPX 자기정합, 수정 전 실패)
 - `parse_char_shape` 유닛: bits 0/1/3 × 모양 0/1/12/13/15 경계 전수
+
+<a id="character-lines"></a>
+### 가운데 선 호환 필드와 중복 취소선 (#10416)
+
+표 33의 밑줄 위치 비트 2~3에서 정의하지 않은 값 2도 한/글 2024의 HWP 저장본에 나타난다.
+[시험 문서](../../samples/issue10416/character-lines.hwpx)를
+한/글 2024에서 HWP로 변환했다. [글자 모양 원시 레코드 10개](../../tests/fixtures/char_shapes/issue_10416_hancom_records.bin)에서 다음 값을 확인했다.
+
+| 문단 | HWPX 입력 | HWP attr | 인쇄 |
+| --- | --- | --- | --- |
+| 2 | 파란 가운데 실선 | `0x00000008` | 파란 가운데 실선 |
+| 3 | 파란 가운데 실선과 빨간 점선 취소선 | `0x08040008` | 파란 가운데 실선 |
+| 4 | 빨간 실선 취소선 | `0x00040008` | 빨간 취소선 한 줄 |
+| 10 | 비활성 취소선 `3D` | `0x3c0400f8` | 선 없음 |
+
+위치 2만 보고 선을 활성화하면 10번 문단에 가짜 선이 생긴다. 모양 비트 4~7도 실제 선인지 확인한다.
+4번 문단처럼 한/글의 취소선 값 1에 같은 모양과 색이 복제된 경우에는 취소선을 껐을 때 선이 남지 않도록
+한 번만 읽는다. 3번 문단은 두 속성이 다르므로 각각 유지한다. 이 결과는 확인한 프로그램의 호환 동작이다.
+[한컴 모델과 보존 스키마의 차이](owpml_conformance_observations.md)도 함께 참조한다.
 
 ---
 
@@ -1080,6 +1099,31 @@ IR `SolidFill.pattern_type`은 HWP 저장값을 그대로 둔다. HWPX 파서·�
 `src/renderer/layout/paragraph_layout/list_marker_geometry.rs`의
 `unreferenced_bullet_marker_style`이 소유하며 줄 나눔·배치·paint가 같은 결과를 소비한다.
 기울임·밑줄 등 다른 꾸밈은 독립 근거가 없어 끝 모양을 그대로 쓴다.
+
+## 42. 개체 요소 속성 (표 83) — 현재 높이의 부호
+
+- **발견일**: 2026-12-12, planet6897/rhwp-issue-docs#1243 → edwardkim/rhwp#10242.
+- **분류**: 사양 오류(자료형). 표 83 은 「개체의 현재 높이」를 `UINT32` 로 적지만, 한/글은
+  렌더링 행렬(표 84)의 세로 배율이 음수인(세로로 뒤집힌) 개체에 `초기 높이 × 세로 배율` 을
+  **부호 있는 32비트 값**으로 그대로 저장한다. 원문 PDF는 변경하지 않는다.
+- **확인한 동작**: 표시·조판 높이는 그 값의 **크기**다. 한/글은 글자처럼 취급한 개체를 이 크기로
+  줄 기준선에 정렬하고, 저장 줄 높이도 이 크기로 만든다.
+
+### 근거
+
+`samples/issue10242/ulsan_edu_service_charter.hwp`(SHA-256 앞 16자리 `2aa5676c204ec95f`, 한/글 2022 저장)
+9쪽 문단 161 의 글자처럼 취급한 둥근 사각형: 프레임(CommonObjAttr) 높이 25318HU, 초기 높이 9159,
+렌더링 행렬 `[1.125, 0, 0; 0, -2.995, 27435]`, 현재 높이 바이트 `0xFFFF94D6`(= -27434).
+같은 문단의 저장 줄 높이는 27435HU 이고, 한/글 2020 Print
+`pdf/issue10242/ulsan_edu_service_charter-hancom2020.pdf` 는 상자를 줄 위끝(본문 위 + vpos 34563HU)부터
+365.8px(27434HU) 높이로 그린다. 부호 없는 값으로 읽어 버리면(또는 음수를 무시하면) 프레임 25318HU 로
+정렬해 상자가 24px 아래로 내려간다.
+
+구현은 `ShapeComponentAttr::signed_current_height_hu` 가 부호 있는 값을 읽고
+`ShapeObject::flow_height_hu` 가 그 크기를 조판·그리기 높이로 쓴다. 현재 폭은 같은 부호 저장을
+확인한 실물이 아직 없어 바꾸지 않았다.
+
+---
 
 ## 검증 원칙
 

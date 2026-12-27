@@ -25,6 +25,7 @@ pub(super) fn prepare(
     para: &Paragraph,
     ctrl_idx: usize,
     dpi: f64,
+    stored_owner: bool,
 ) -> TableHostShapeFlow {
     // Task #402: 같은 paragraph의 선행 TAC 컨트롤이 있는 TAC 그림은
     // 자기 line_seg에 위치하므로 그 line의 높이를 페이지 누적에 반영해야 함.
@@ -49,15 +50,37 @@ pub(super) fn prepare(
         if prior_tac_count == 0 {
             return None;
         }
-        para.line_segs.get(prior_tac_count).map(|seg| {
-            let lh = hwpunit_to_px(seg.line_height, dpi);
-            let ls_extra = if seg.line_spacing > 0 {
-                hwpunit_to_px(seg.line_spacing, dpi)
-            } else {
-                0.0
-            };
-            (lh + ls_extra, lh)
-        })
+        let owned_line = stored_owner
+            .then(|| crate::renderer::layout::control_line_seg_index(para, ctrl_idx))
+            .flatten();
+        if owned_line.is_some_and(|line| {
+            para.controls[..ctrl_idx]
+                .iter()
+                .enumerate()
+                .any(|(index, control)| {
+                    let tac = match control {
+                        Control::Table(t) => t.common.treat_as_char,
+                        Control::Picture(p) => p.common.treat_as_char,
+                        Control::Shape(s) => s.common().treat_as_char,
+                        _ => false,
+                    };
+                    tac && crate::renderer::layout::control_line_seg_index(para, index)
+                        == Some(line)
+                })
+        }) {
+            return None;
+        }
+        para.line_segs
+            .get(owned_line.unwrap_or(prior_tac_count))
+            .map(|seg| {
+                let lh = hwpunit_to_px(seg.line_height, dpi);
+                let ls_extra = if seg.line_spacing > 0 {
+                    hwpunit_to_px(seg.line_spacing, dpi)
+                } else {
+                    0.0
+                };
+                (lh + ls_extra, lh)
+            })
     });
     let tac_separate_line_h = tac_separate_line.map(|(advance, _)| advance);
     let tac_separate_line_fit_h = tac_separate_line.map(|(_, fit)| fit);
@@ -74,9 +97,15 @@ pub(super) fn prepare(
                     && matches!(p.common.text_wrap, TextWrap::TopAndBottom)
                     && matches!(p.common.vert_rel_to, VertRelTo::Para) =>
             {
+                // 음수 오프셋으로 문단 위끝 위에 걸친 그림은 위끝 아래로 들어온 몫만 민다
+                // (한/글 저장 줄 vpos = 오프셋 + 높이, `topbottom_picture_overhang_above_para_px`).
                 topbottom_pushdown_height(&p.common, dpi).map(|height| {
-                    height - hwpunit_to_px(p.common.height as i32, dpi)
+                    (height - hwpunit_to_px(p.common.height as i32, dpi)
                         + crate::renderer::composer::captioned_picture_height_px(p, dpi)
+                        - crate::renderer::float_placement::topbottom_picture_overhang_above_para_px(
+                            &p.common, dpi,
+                        ))
+                    .max(0.0)
                 })
             }
             Control::Shape(s)

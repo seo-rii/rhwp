@@ -84,8 +84,25 @@ gh api "repos/edwardkim/rhwp/actions/jobs/$job_id/logs"
 `devel` 또는 `main`에서 일반 회귀 CI를 수동 실행하면 최적화 WASM 빌드와 프런트엔드
 검사가 성공한 뒤 해당 브랜치의 Cargo 캐시를 채운다. 예를 들어 `gh workflow run ci.yml
 --ref devel`을 사용한다. 저장 키는 빌드 전에 복원 단계가 계산한 기본 키를 사용한다.
-같은 키가 이미 있으면 저장을 생략한다. PR은 대상 브랜치의 캐시를 읽으며, 캐시 적중 시에도
-WASM 패키지를 다시 만들고 기존 검사를 실행한다.
+같은 키가 이미 있으면 저장을 생략한다. Cargo 의존성 캐시 복원은 제품 cache 적중과 구분한다.
+
+### 표준 WASM·Native CLI 제품 재사용 (#10712)
+
+PR의 Frontend Canvas와 Render Diff는 표준 release WASM 빌드 입력 키가 같은 경우 검증된 제품을 복원한다.
+키에는 컴파일에 관련된 Git tree, 도구 버전과 runner image 및 빌드 설정을 포함한다.
+Studio와 review·오늘할일·계획 경로는 빌드 키에서 제외하되 최종 Cargo dep-info에서 참조되면
+제품 등록을 생략한다. 내장 매뉴얼·그림·글꼴 등 빌드 자산은 포함한다.
+캐시 쓰기는 `devel`/`main`의 수동 실행에만 허용하며 PR은 정확한 키로 읽는다. 캐시 receipt와
+파일 해시를 검사하고 불일치하면 정식 빌드를 실행한다. 같은 PR의 CI에서 새 표준 WASM을
+빌드하면 Render Diff는 실제 합성 checkout SHA와 생산 run/attempt/PR, archive 및 package 해시를
+확인한 뒤 사용한다. 제한 시간 내에 공유 산출물을 확보하지 못하면 자체 빌드한다.
+캐시나 공유 산출물의 적중은 기존 Canvas·Native direct PDF·CanvasKit readiness·Frontend E2E
+검사를 생략하는 조건이 아니다. 생산·소비 SHA를 build receipt에 기록한다.
+
+기존 수동 비용 비교는 새 빌드로 유지한다. 신뢰 branch의 수동 standard Render Diff가 성공하면
+제품 cache를 채운다. 동일 입력의 warm-cache 측정은 `gh workflow run render-diff.yml --ref devel -f reuse-builds=true`로
+명시한다. Rust 입력 또는 runner 환경이 변경되면 새 키로 다시 빌드한다.
+이 제품 cache는 배포의 exact-source standard release 계약에 적용하지 않는다.
 
 ## Archive 분산과 로컬 실행 (#8267)
 
@@ -107,8 +124,9 @@ Cargo profile·검사 명령·assertion·required check는 그대로 유지한�
 Duration 갱신기는 새 B/C/D/E 네 실측을 소비하며, 이전 B/C/D 세 실측은 trusted Jobs API에
 E caller가 없는 과거 실행임을 확인한 경우에만 구 layout으로 읽는다. 새 layout에서 E 누락은 실패다.
 
-루트 `AGENTS.md`·`CLAUDE.md`만 added/modified한 PR은 다섯 workflow의 review-only fast-pass와
-trusted policy가 같은 규칙을 사용한다. 코드·workflow와 함께 변경하거나 rename·삭제하면 이
+루트 `AGENTS.md`·`CLAUDE.md`·`README.md`·`README_EN.md`만 added/modified한 PR은
+다섯 workflow의 review-only fast-pass와 trusted policy가 같은 규칙을 사용한다.
+코드·workflow와 함께 변경하거나 rename·삭제하면 이
 루트 문서 허용 항목으로 우회할 수 없다. [정확한 허용 범위](pr_review/review_only_fast_pass.md)를 따른다.
 
 ## 1. 목적과 범위
@@ -479,6 +497,18 @@ review-only 재사용에서는 검증한 code candidate와 실행 신원을 확�
 처음 정책을 바꾸는 PR은 trusted base의 기존 분류에 따라 Full CI가 실행될 수 있다.
 그 실행 시간을 frontend-only 선택 실행의 개선 실측으로 보고하지 않는다.
 
+#### 7.4.2 프런트엔드 단독 변경의 roundtrip·adapter 검사 (#10503)
+
+저장 단축키 E2E(`rhwp-studio/e2e/save-shortcut-browser-default.test.mjs`)는 Studio 화면 소스처럼
+frontend Canvas 축으로 분류한다. Frontend package gates의 기존 최적화 WASM·Vite·실제 브라우저를
+공유해 저장 단축키 검사까지 실행한다. 이 경로는 전체 Native PDF Render Diff를 추가하지 않는다.
+
+Proptest와 Adapter preflight는 완전한 PR 변경 파일 목록을 신뢰된 devel base SHA의 분류기에 전달한다.
+확인된 프런트엔드 단독 변경에서는 각 Rust worker만 생략하고 기존 check 이름과 preflight를 유지한다.
+Rust, WASM API, 렌더링·글꼴·테스트 입력, runner/harness, suite manifest 변경과 알 수 없는 경로,
+분류기·파일 목록 확보 실패, 수동 전체 실행은 기존 검사를 유지한다. 변경 파일 수 제한이나 이름 변경도
+기존 실패 폐쇄 규칙을 유지하며, PR head의 분류기 코드를 생략 판정에 사용하지 않는다.
+
 #### Render Diff와 Visual Sweep 결과 찾기
 
 Actions 실행의 해당 시도에서 `Canvas visual diff` 작업 요약을 열면 비교 종류, 기존 판정 또는 참고 결과,
@@ -578,7 +608,6 @@ mutation이므로 메인테이너 승인 뒤에만 실행한다. inventory에 �
 | CI | `gh workflow run ci.yml --ref devel -f release_grade=false` | direct |
 | CodeQL | `gh workflow run codeql.yml --ref devel` | direct, JavaScript/TypeScript·Python·Rust·Actions 네 분석 job success 필수 |
 | Pages | `gh workflow run deploy-pages.yml --ref devel` | verify-only, Deploy job skipped |
-| Gym | `gh workflow run gym-release-gate.yml --ref devel -f mode=contracts` | contracts-only, full benchmark skipped |
 | Native host package | `gh workflow run ci.yml --ref devel -f release_grade=false -f native_host_package=true` | direct, 같은 commit의 reusable 호출, 3개 플랫폼 package job·artifact success 필수 |
 | Oracle advisory | `gh workflow run oracle-public-advisory.yml --ref devel` | verdict artifact 필수 |
 | Proptest roundtrip | `gh workflow run proptest-roundtrip.yml --ref devel` | direct |
@@ -589,13 +618,23 @@ mutation이므로 메인테이너 승인 뒤에만 실행한다. inventory에 �
 | Fuzz smoke | `gh workflow run fuzz-smoke.yml --ref devel -f max_total_time=60` | direct, parser 6개 matrix job 모두 success |
 | Skill router gate | `gh workflow run skill-router-gate.yml --ref devel` | direct |
 | Layout anomaly advisory | `gh workflow run layout-anomaly-advisory.yml --ref devel` | 실제 scan의 `completed` verdict 필수; 발견한 조판 이상은 advisory 유지 |
+| Install wasm-pack composite | 위 Publish All Packages의 같은 커밋에서 Build WASM 실행 | verify-only, 설치·빌드와 검증 자료 확인, 외부 게시 4종 생략 |
+| Cache generation sweep | 위 수동 CI의 Release operations contracts 호출 | contracts-only, 실제 workflow의 정리 스크립트를 모의 API에서 실행해 세대·용량·삭제 보호 조건 검증 |
 | Verify release WASM composite | 위 Publish All Packages의 같은 commit 호출 | verify-only, `release-wasm-validation` 및 package·publish verdict artifact 필수 |
 | CI Impact Policy Controller | 위 수동 CI의 Release operations contracts 호출 | contracts-only, write 권한 없이 정책·controller·실패 증거 계약 실행 |
 | Release operations contracts | 위 `gh workflow run ci.yml --ref devel -f release_grade=false`의 reusable job | contracts-only, issue label·duration refresh·trusted reuse의 실제 스크립트/API 실패 계약 |
 | Cancel stale PR runs | 위 수동 CI의 Release operations contracts 호출 | contracts-only, Draft 제외와 취소 결과 확인 계약 실행 |
 | Print receipt index | 위 `devel` 수동 CI의 Print receipt index 호출 | direct, 등록된 Print 영수증의 형식·SHA-256 확인 |
 
-`build-nextest-archives.yml`과 `run-nextest-archives.yml`은 독립 dispatch 대신 같은 exact SHA의 CI caller run을 증적으로 쓴다. 각각 다섯 archive build/worker job과 CI preflight·Build & Test의 success를 모두 요구한다. metadata workflow 네 개와 `release-operations-contracts.yml`도 등록된 CI의 manual caller run을 사용하며, `CI preflight`, `Build & Test`, `release-operations-contracts / Release operations contracts`의 success를 모두 요구한다. 새 adapter를 main에 먼저 등록하지 않아도 같은 commit의 local reusable 호출로 검증할 수 있다. PR/push에서는 이 job을 실행하지 않는다. 원래 label/metrics/status 쓰기 이벤트를 실행하지 않으며, 공유 caller/adapter run에서도 각 변경 파일의 hash·mode·필수 job을 개별 유지한다. contracts-only는 실제 repository metadata 쓰기 성공의 증거와 구분한다. 실행 횟수는 고정 숫자가 아니라 해당 inventory의 고유 `evidencePath`로 산출한다.
+[#10828](https://github.com/edwardkim/rhwp/issues/10828)의 Gym 종료를 처음 승격할 때는
+`retiredWorkflows`에 등록된 `.github/workflows/gym-release-gate.yml`의 삭제를 확인한다.
+삭제 전 SHA-256이 `21e1bacfce2d8f68967c912757c217e9db9eb579d61df30c105d43fb7c3eb2af`인
+경우에만 위 수동 CI를 증적으로 쓴다. 같은 후보 SHA에서 `CI preflight`, `Lint (fmt, clippy, WASM check)`,
+`Build & Test`가 모두 성공해야 한다. Lint에서 전용 워크플로와 실행 참조가 사라졌는지 확인하고
+독립 CLI 성능 비교기의 세 검사 모듈을 실행한다. 삭제한 워크플로를 다시 실행하거나 권한 변경 검증을
+면제하지 않는다. 승격 후 `main`과 `devel` 모두에서 파일이 사라지면 이 경로의 전환 정책을 제거할 수 있다.
+
+`build-nextest-archives.yml`과 `run-nextest-archives.yml`은 독립 dispatch 대신 같은 exact SHA의 CI caller run을 증적으로 쓴다. 각각 다섯 archive build/worker job과 CI preflight·Build & Test의 success를 모두 요구한다. metadata workflow 네 개, 캐시 정리와 `release-operations-contracts.yml`도 등록된 CI의 manual caller run을 사용하며, `CI preflight`, `Build & Test`, `release-operations-contracts / Release operations contracts`의 success를 모두 요구한다. 새 adapter를 main에 먼저 등록하지 않아도 같은 commit의 local reusable 호출로 검증할 수 있다. PR/push에서는 이 job을 실행하지 않는다. 원래 label/metrics/status 쓰기 이벤트를 실행하지 않으며, 공유 caller/adapter run에서도 각 변경 파일의 hash·mode·필수 job을 개별 유지한다. contracts-only는 실제 repository metadata 쓰기 성공의 증거와 구분한다. 실행 횟수는 고정 숫자가 아니라 해당 inventory의 고유 `evidencePath`로 산출한다.
 
 Layout anomaly advisory의 job 성공만으로 승격하지 않는다. 빌드·실제 scan 종료·유효한 보고서와
 한 건 이상의 처리 결과를 확인하며, 입력 누락·파싱 오류·시간 초과·skip은 `incomplete`로 남긴다.
@@ -839,6 +878,33 @@ gh workflow run cache-generation-sweep.yml --repo edwardkim/rhwp \
 
 두 번째 명령은 workflow 실행 mutation이므로 승인 뒤 사용한다.
 
+#### 용량에 따른 별도 정리 (#9911)
+
+`cache-generation-sweep.yml`의 기본 `generations` 실행(UTC 18:23)은 기존 고아 ref 정리와
+그룹별 세대 상한을 적용한다. 별도 `pressure` 실행(UTC 06:23)은 일반 정리를 실행하지 않는다.
+두 모드는 같은 동시 실행 그룹을 쓴다. 수동 실행은 기본적으로 삭제 없이 후보만 계산한다.
+
+| 시작 시점 사용률(100억 바이트 기준) | 용량 정리 기준 |
+|---|---|
+| 80% 미만 | 삭제하지 않음 |
+| 80% 이상 90% 미만 | 최근 24시간 사용한 캐시를 보호하며 80% 미만까지 |
+| 90% 이상 95% 미만 | 사용 시각이 오래된 순으로 80% 미만까지 |
+| 95% 이상 | 사용 시각이 오래된 순으로 75% 이하까지 |
+
+용량 정리는 main·devel의 Fuzz, 일반·프런트엔드 WASM, npm만 대상으로 한다.
+동일 ref·버전·키 그룹에 더 최근에 생성된 0바이트 초과 캐시가 있어야 한다.
+PR과 Native·Lint·Archive Rust 캐시는 용량 정리에서 제외한다. 사용 시각이 없거나
+최신본을 구별할 수 없으면 보존한다. 목표를 채우기 위해 보호 대상을 삭제하지 않는다.
+
+두 모드 모두 삭제 직전에 캐시와 보호 상태를 다시 확인한다. 다른 실행이 진행·대기 중이거나
+목록이 달라지면 중단한다. 조회 실패 시 추가 삭제를 중단하고 오류를 확인한다.
+실행 요약에서 종류별 사용량, 계획, 실제 삭제량과 다시 조회한 총량을 대조한다.
+정리 후 80% 경고와 95% 실패 기준은 유지한다. 용량 모드의 수동 예행연습은 승인 후 다음 명령을 쓴다.
+
+~~~bash
+gh workflow run cache-generation-sweep.yml -R edwardkim/rhwp --ref devel -f mode=pressure -f dry_run=true
+~~~
+
 ### 10.2 artifact와 runner
 
 - artifact에 원본 private corpus, secret, `.env`, 개인 폰트, 라이선스 제한 자산을 넣지 않는다.
@@ -851,7 +917,7 @@ gh workflow run cache-generation-sweep.yml --repo edwardkim/rhwp \
 
 제품 CI의 빌드·검사·archive producer/consumer, WASM·확장·Pages 빌드, CodeQL 분석과
 Oracle·layout advisory의 제품 실행은 `ubuntu-24.04`를 사용한다. metadata·정책 감사·게시
-제어 작업과 별도 Gym benchmark의 `ubuntu-latest`는 제품 baseline으로 간주하지 않는다.
+제어 작업의 `ubuntu-latest`는 제품 baseline으로 간주하지 않는다.
 CLI 배포의 기존 `ubuntu-24.04`/`ubuntu-24.04-arm`과 macOS·Windows matrix는 유지한다.
 Rust·Node 버전 고정과 OS 고정은 별개다. OS를 고정해도 같은 LTS 이미지의 도구·패키지가
 갱신될 수 있으므로 실제 runner image version·도구 버전과 source SHA를 결과에 남긴다.

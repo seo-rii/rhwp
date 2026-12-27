@@ -319,6 +319,9 @@ impl Allocation<'_> {
             raw_stream,
             bullet_count: _,
             memo_shape_count: _,
+            track_change_count: _,
+            track_change_author_count: _,
+            source_viewtext_sections,
             memo_properties_xml,
             distribute_doc_data_removed: _,
             raw_stream_dirty: _,
@@ -337,6 +340,7 @@ impl Allocation<'_> {
             para_shapes,
             styles,
             extra_records,
+            source_viewtext_sections,
             raw_stream,
             memo_properties_xml,
             hwpx_head_tail,
@@ -484,6 +488,7 @@ impl Allocation<'_> {
         walk_ref(paragraphs, &self, |node| {
             if let RefNode::Paragraph(para) = node {
                 self.payload::<usize>(para.literal_figure_spaces.len())?;
+                self.payload::<(usize, u16)>(para.unpaired_surrogates.len())?;
                 self.payload::<(u32, crate::model::paragraph::SpaceMetric)>(
                     para.layout_space_metrics.len(),
                 )?;

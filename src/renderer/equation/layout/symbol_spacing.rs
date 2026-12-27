@@ -6,7 +6,7 @@ use super::{estimate_text_width, source_font_symbol, EqLayout, EqNode, LayoutBox
 fn operator(node: &EqNode) -> bool {
     matches!(node.ungrouped(), EqNode::Symbol(s) | EqNode::MathSymbol(s)
         if super::super::hancom_glyphs::is_operator(s) || super::super::symbols::is_binary_symbol(s)
-            || matches!(s.as_str(), "=" | "≠" | "<" | ">" | "≤" | "≥"))
+            || matches!(s.as_str(), "=" | "≠" | "<" | ">" | "≤" | "≥" | "⋯" | "…" | "∩" | "∪"))
 }
 
 /// 명시적인 공백은 자동 연산자 간격을 지우는 인접 경계가 아니다.
@@ -81,7 +81,7 @@ fn paren_gap_em(previous: &EqNode, adjacent: bool) -> f64 {
             }
         }
         EqNode::Symbol(text) | EqNode::MathSymbol(text)
-            if matches!(text.as_str(), "'" | "′")
+            if matches!(text.as_str(), "'" | "′" | "″")
                 || (text.chars().count() == 1
                     && text.chars().all(
                         |ch| matches!(ch, '\u{0391}'..='\u{03A9}' | '\u{03B1}'..='\u{03C9}'),
@@ -118,6 +118,18 @@ fn boundary_element(node: &EqNode, first: bool) -> &EqNode {
                 significant.next_back()
             };
             edge.map_or(node, |item| boundary_element(item, first))
+        }
+        // rm/it의 시작에서 바깥 연산자 문맥이 끊긴다. 끝 연산자는
+        // 원래 뒤쪽 간격을 계속 소유한다.
+        EqNode::FontStyle { style, .. }
+            if first
+                && matches!(
+                    style,
+                    super::super::symbols::FontStyleKind::Roman
+                        | super::super::symbols::FontStyleKind::Italic
+                ) =>
+        {
+            node
         }
         EqNode::FontStyle { body, .. } => boundary_element(body, first),
         // 현대 한컴 COLOR는 내부 행의 여백을 유지하지만, 그 끝 연산자를

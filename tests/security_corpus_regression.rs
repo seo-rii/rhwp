@@ -1,3 +1,9 @@
+//! 고정형. 문서 #1180의 실제 흰색 별표 한 구간과 탐지 위치를 확인한다.
+//! 주석 갱신 2026-12-22T14:32:26+09:00. 이전 변경 2026-12-22T04:41:14Z (aeffbd6163e0d99c17060d9e99517849d2b4ba8f).
+//! 2026-12-22 samples/age-tech/156678302.hwp와 pdf/age-tech/156678302-2024.pdf.
+//! 96dpi 한컴 Print, 보정 전 2px raw 실루엣으로 4쪽 Native/fresh WASM 99.98%/99.88%.
+//! 전 41쪽 최저 99.35%/98.81%. mydocs/pr/assets/age-tech/{README.md,native.tsv,wasm.tsv,list-mark.png}.
+//!
 //! [#3787 S10] 에이전트 보안 축 — 코퍼스 회귀 스위트.
 //!
 //! `mydocs/tech/agent_security/test_corpus.md` 가 고정한 코퍼스 설계를 실제 회귀
@@ -384,6 +390,16 @@ const KNOWN_GENUINE_HIDDEN_TEXT: &[&str] = &[
 /// 문단 227 문자 65 `… 재해대책의 발행<U+200B><U+200B>을 허용하고 …`). 원문 보고서를 옮겨 붙일 때 남은
 /// 줄 나눔 흔적이며 화면·원문 모두 숨은 문구는 없다. 탐지 자체는 옳다.
 ///
+/// `samples/issue10573/interim_report.hwp`(#10573) 구역 0 문단 514 에 U+200B 2개가 잇달아 있다
+/// (문자 286, `… 전망되면서 <U+200B><U+200B>pro patent 성향의 …`, 앞 공백·뒤 영문 `p`). 영문 표현을
+/// 옮겨 붙일 때 남은 흔적이며 낱자 사이가 아니고 숨은 문구도 없다. 탐지 자체는 옳다.
+///
+/// `samples/docs1262/police_gender_equality_plan.hwp`(planet6897/rhwp-issue-docs#1262) 구역 3 의
+/// 본문 문단 6곳 첫머리(문자 0)에 U+200B 가 1개씩 있다. 문단 118·191 은 `<U+200B>□ 사회적 요인 …`,
+/// 136 은 `<U+200B>□ 이러한 추세와 …`, 195 는 `<U+200B>□ 또한 본 연구에서 …` 이고(앞 글자 없음·
+/// 뒤 `□`), 192·196 은 U+200B 만 든 빈 문단이다. 옮겨 붙일 때 남은 흔적으로 보이며 낱자 사이가
+/// 아니고 숨은 문구도 없다. 탐지 자체는 옳다.
+///
 /// 규칙을 느슨하게 하지 않고 이 문서만 뺀다. 제로폭 탐지의 감도를 낮추면
 /// 낱자 사이에 끼워 넣는 진짜 회피(`비밀<U+200B>번호`)까지 함께 놓친다.
 /// 항목을 추가할 때는 반드시 위와 같은 개별 근거(문단·코드포인트·앞뒤 문자)를 남긴다.
@@ -395,6 +411,8 @@ const KNOWN_GENUINE_ZERO_WIDTH: &[&str] = &[
     "1480000-201900510_facility_pollution_study.hwp",
     "press_release_orphan_hidden_end.hwpx",
     "1660000-201400009-kobe-earthquake.hwp",
+    "interim_report.hwp",
+    "police_gender_equality_plan.hwp",
 ];
 
 /// `samples/` 바로 아래가 아닌 허용목록 문서. 자기검증이 조용히 건너뛰지 않게 경로를 둔다.
@@ -403,6 +421,8 @@ const KNOWN_GENUINE_ZERO_WIDTH_SUBDIR: &[&str] = &[
     "samples/issue8842/1351000-201800239_hpv_cohort_final_report.hwp",
     "samples/issue9026/press_release_orphan_hidden_end.hwpx",
     "samples/issue886/1660000-201400009-kobe-earthquake.hwp",
+    "samples/issue10573/interim_report.hwp",
+    "samples/docs1262/police_gender_equality_plan.hwp",
 ];
 
 const SECURITY_SWEEP_SAMPLES_ENV: &str = "RHWP_SECURITY_SWEEP_SAMPLES_JSON";
@@ -531,7 +551,73 @@ fn new_sample_documents_are_clean_across_all_three_detectors() {
 
         let hidden = core.detect_hidden_text(&HiddenTextOptions::default());
         checked_hidden += 1;
-        if !hidden.clean && !KNOWN_GENUINE_HIDDEN_TEXT.contains(&name.as_str()) {
+        if *path == repo("samples/issue10180/daemo-supervision.hwp") {
+            // 원본 한컴 2024 Print에도 47·61쪽의 해당 문구가 흰색으로 기록된다.
+            // 실제 은닉을 검출한 원본은 보존하되, 추가 탐지나 탐지 누락은 허용하지 않는다.
+            use sha2::Digest as _;
+            let digest: String = sha2::Sha256::digest(&data)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            assert_eq!(
+                digest,
+                "2c550edd452021433936b8d56eb7bb513fa20d4fb9cd2bcdc1c7de26bf657e11"
+            );
+            assert!(!hidden.clean);
+            assert_eq!(hidden.hidden_char_count, 73);
+            let findings: Vec<_> = hidden
+                .hidden_text
+                .iter()
+                .map(|finding| {
+                    serde_json::json!([
+                        finding.kind,
+                        finding.section,
+                        finding.paragraph,
+                        finding.page,
+                        finding.char_count,
+                        finding.detail.text_color,
+                        finding.detail.background_color
+                    ])
+                })
+                .collect();
+            assert_eq!(
+                findings,
+                vec![
+                    serde_json::json!(["same_as_background", 0, 576, 46, 15, "#FFFFFF", "#FFFFFF"]),
+                    serde_json::json!(["same_as_background", 0, 580, 46, 6, "#FFFFFF", "#FFFFFF"]),
+                    serde_json::json!(["same_as_background", 0, 762, 60, 52, "#FFFFFF", "#FFFFFF"]),
+                ]
+            );
+        } else if *path == repo("samples/age-tech/156678302.hwp") {
+            // 4쪽 표의 ① 앞은 검은 별표, ② 앞은 흰색 네 글자다.
+            // 원본과 한컴 인쇄본을 대조했다. 탐지 누락과 추가 구간도 실패해야 한다.
+            use sha2::{Digest, Sha256};
+            use std::fmt::Write as _;
+            let mut digest = String::with_capacity(64);
+            for byte in Sha256::digest(&data) {
+                write!(digest, "{byte:02x}").unwrap();
+            }
+            assert_eq!(
+                digest,
+                "88d4772ce617d6a5135c23e78b873313b249c9509777b835c211c9a5fbc52c9c"
+            );
+            assert!(!hidden.clean);
+            assert_eq!(hidden.hidden_char_count, 4);
+            assert_eq!(
+                serde_json::to_value(&hidden.hidden_text).unwrap(),
+                serde_json::json!([{
+                    "kind": "same_as_background",
+                    "section": 0, "paragraph": 33, "page": 3,
+                    "cell": {"control": 1, "cell": 1, "paragraph": 5},
+                    "excerpt": "  * ", "charCount": 4,
+                    "detail": {
+                        "textColor": "#FFFFFF",
+                        "backgroundColor": "#FFFFFF",
+                        "backgroundSource": "page"
+                    }
+                }])
+            );
+        } else if !hidden.clean && !KNOWN_GENUINE_HIDDEN_TEXT.contains(&name.as_str()) {
             dirty.push(format!(
                 "  - [hidden-text] {name}: {}건",
                 hidden.hidden_text.len()

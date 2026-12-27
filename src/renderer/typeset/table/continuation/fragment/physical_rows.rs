@@ -230,6 +230,80 @@ impl TypesetEngine {
             .then_some(hwpunit_to_px(closing, self.dpi))
     }
 
+    /// #10179: the first stored frame can end inside the penultimate
+    /// row even after all of its ordinary cells have been consumed. The
+    /// successor's stored origin must close the remaining physical row band,
+    /// repeated heading and final ordinary row exactly.
+    pub(super) fn stored_repeated_header_penultimate_tail(
+        &self,
+        st: &TypesetState,
+        input: FragmentInput<'_>,
+        row: usize,
+        accepted: f64,
+    ) -> Option<f64> {
+        let table = input.source.table;
+        let last = usize::from(table.row_count).checked_sub(1)?;
+        if row + 1 != last
+            || table.leading_header_rows().contains(&row)
+            || !row_cells_hold_only_text_lines(table, row)
+            || table.cells.iter().any(|cell| {
+                cell.dirty_flag
+                    || cell.paragraphs.iter().any(|para| {
+                        para.stored_text_partition_is_dirty() || para.cell_format_vpos_dirty
+                    })
+            })
+            || self.render_normalization.row_frame_reflowed(table, row)
+        {
+            return None;
+        }
+        let measured = &input.source.measured_table.row_heights;
+        let header: f64 = table
+            .leading_header_rows()
+            .iter()
+            .map(|&r| measured[r])
+            .sum();
+        let (closing, _) = self.stored_header_successor_frame_hu(st, input, header)?;
+        let last_declared = self.stored_header_ordinary_row_height_hu(table, last)?;
+        let remainder = closing.checked_sub(last_declared)?;
+        let measured_remainder = crate::renderer::px_to_hwpunit(measured[row] - accepted, self.dpi);
+        (remainder > 0 && (i64::from(remainder) - i64::from(measured_remainder)).abs() <= 4)
+            .then_some(hwpunit_to_px(remainder, self.dpi))
+    }
+
+    /// 원본 쪽 프레임으로만 나뉜 일반 행의 마지막 조각 상자.
+    ///
+    /// 한/글은 쪽을 넘는 행의 칸 높이를 각 쪽 조각 상자의 합으로 저장한다(조달청 설계
+    /// 평가지침 대비표 행 1: 647216HU = 543.64 + 579.88 × 13 + 547.47px, 한/글 2024 Print
+    /// 15쪽 괘선 133→680px). 앞 조각이 모두 원본 쪽 프레임을 닫았고 남은 내용이 한 프레임이면
+    /// 선언에서 그 합을 뺀 값이 마지막 상자다. 남은 내용보다 작거나 한 쪽을 넘으면 내용 컷이
+    /// 종전대로 상자를 정한다.
+    pub(super) fn stored_body_frame_row_remainder(
+        &self,
+        st: &TypesetState,
+        input: FragmentInput<'_>,
+        row: usize,
+        accepted: f64,
+        remaining_content: f64,
+        header: f64,
+    ) -> Option<f64> {
+        let source = input.source;
+        let table = source.table;
+        if st.col_count != 1
+            || !std::ptr::eq(table, source.row_geometry_table)
+            || table.leading_header_rows().contains(&row)
+            || !st.profile.hwp5_stored_pagination_layout()
+            || st.profile.session_edited()
+        {
+            return None;
+        }
+        let declared = self.stored_header_ordinary_row_height_hu(table, row)?;
+        let remaining = hwpunit_to_px(declared, self.dpi) - accepted;
+        (remaining.is_finite()
+            && remaining > remaining_content + 0.5
+            && remaining + header <= st.base_available_height() + 0.5)
+            .then_some(remaining)
+    }
+
     /// 독립된 첫 상자를 닫은 마지막 행은 같은 행의 선언 높이까지 차지한다.
     /// 뒤 저장 줄이 새 쪽을 열고 선언 잔여 뒤에는 그 줄이 들어가지 않아야 한다.
     pub(super) fn stored_repeated_header_first_frame_remainder(

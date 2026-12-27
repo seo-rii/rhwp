@@ -1,6 +1,6 @@
 //! 문단 (Paragraph, CharRun, LineSeg, RangeTag)
 
-use super::control::{Control, FieldType, CTRL_CHAR_CODE_UNITS};
+use super::control::{AutoNumberType, Control, FieldType, CTRL_CHAR_CODE_UNITS};
 use serde::{Deserialize, Serialize};
 
 mod control_source;
@@ -62,6 +62,10 @@ pub struct Paragraph {
     /// 파일 표기 출처이며 원문 문자·UTF-16 축은 바꾸지 않는다.
     #[serde(skip_serializing)]
     pub literal_figure_spaces: Vec<usize>,
+    /// 짝을 잃은 UTF-16 서로게이트에서 온 `□`(U+25A1)의 문자 인덱스와 원래 코드 단위.
+    /// 한/글은 하위 반쪽만 전진 없이 그리므로 실제 U+25A1 과 구분한다.
+    #[serde(skip_serializing)]
+    pub unpaired_surrogates: Vec<(usize, u16)>,
     /// 원본에서 묶음 빈칸 제어로 저장된 문자의 스칼라 위치. `Some`은 리터럴과
     /// 제어 표기를 각각 확인한 결과이며, `None`은 개별 출처를 알 수 없는 기존 입력이다.
     #[serde(skip_serializing)]
@@ -78,6 +82,10 @@ pub struct Paragraph {
     /// 각 항목은 해당 LineSeg의 text_start와 결합하며, 줄 교체 시 함께 교체한다.
     #[serde(skip_serializing)]
     pub layout_space_metrics: Vec<(u32, SpaceMetric)>,
+    /// 현재 칸 줄이 문서를 열 때 만든 것인가(원본에 줄이 없거나 낡은 문단). 이 세션의 편집이 다시
+    /// 나눈 줄과 구분해, 편집하지 않은 표의 저장 높이를 지킨다. 줄을 교체하면 지우며 직렬화하지 않는다.
+    #[serde(skip_serializing)]
+    pub layout_lines_from_load: bool,
     /// 정규화가 개체 흐름에서 이미 확정한 줄 기하. 파일의 저장 줄 권위와 구분한다.
     /// 재조판 입력을 무효화하거나 줄을 교체하면 지우며, 직렬화하지 않는다.
     #[serde(skip_serializing)]
@@ -144,6 +152,9 @@ pub struct Paragraph {
     /// 저장 reset의 원본 프레임 인증에만 사용하며 파일·IR에 직렬화하지 않는다.
     #[serde(skip_serializing)]
     pub layout_stored_first_origin: Option<i32>,
+    /// 병합 표의 물리 행 높이를 확정한 저장 줄이다. 렌더용 사본에만 부여한다.
+    #[serde(skip)]
+    pub layout_owns_row_height: bool,
     /// 단 정의 부재로 본문 세로 축을 재구성했는지 나타내는 조판 전용 출처다.
     /// 문자 분할의 유효성과 별개이며 원본 파일이나 IR로 직렬화하지 않는다.
     #[serde(skip_serializing)]
@@ -221,6 +232,9 @@ pub struct Paragraph {
     /// 행의 저장 프레임일 수 있지만, 편집이 지은 줄은 그런 프레임이 아니다. 직렬화하지 않는다.
     #[serde(skip_serializing)]
     pub cell_lines_edited: bool,
+    /// 새 표의 칸에서 시작한 문단. 원본에 줄 정보가 없던 문단과 구별한다.
+    #[serde(skip_serializing)]
+    pub created_table_cell: bool,
     /// [#7436] 번호·개요·글머리표 문단의 해소된 머리 문자열과 속성.
     ///
     /// 쪽 나누기 전에 문서 순서로 계산한다
@@ -367,6 +381,23 @@ pub enum ColumnBreakType {
     Column,
 }
 
+impl ColumnBreakType {
+    /// Effective layout type for the orthogonal HWP/HWPX paragraph break bits.
+    pub(crate) fn from_raw_break_type(raw: u8) -> Self {
+        if raw & 0x04 != 0 {
+            Self::Page
+        } else if raw & 0x08 != 0 {
+            Self::Column
+        } else if raw & 0x01 != 0 {
+            Self::Section
+        } else if raw & 0x02 != 0 {
+            Self::MultiColumn
+        } else {
+            Self::None
+        }
+    }
+}
+
 /// 글자 모양 참조 (문단 내 위치별 글자 모양)
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct CharShapeRef {
@@ -448,6 +479,14 @@ impl LineSeg {
             && self.line_spacing == 0
             && self.tag & Self::TAG_MISSING_LINESEG_PLACEHOLDER
                 == Self::TAG_MISSING_LINESEG_PLACEHOLDER
+    }
+
+    /// 글자 크기로 만든 줄 상자인가. 그런 상자의 기준선은 높이의 85%다.
+    ///
+    /// 글꼴 테두리로 만든 줄은 기준선 비율이 다르다(12pt 글의 줄 1561, 기준선 1211). 그런 줄은
+    /// 글자 크기보다 커도 옛 값이 아니다.
+    pub(crate) fn is_em_box(&self) -> bool {
+        (i64::from(self.baseline_distance) - i64::from(self.line_height) * 85 / 100).abs() <= 1
     }
 
     /// 페이지의 첫 줄인지 여부
@@ -559,7 +598,7 @@ impl MarkpenMark {
 ///
 /// 두 서식기 모두 "데이터 없음"을 폭 0 으로 적는다 — HWP5 이진은
 /// `[0, 0, 0, 0, 0, 0, 0x0009]`, HWPX 는 `<hp:tab width="0" leader="0" type="1"/>`.
-/// 한컴이 만든 실제 탭은 폭 0 이 될 수 없어(시각 효과가 없다) 안전한 신호다.
+/// 반면 HWPX의 명시적 type=0, width=0은 저장 폭이 있는 탭이다.
 /// 종전에는 두 파서가 이 항목을 **버려서** 뒤 탭의 확장이 순번으로 밀렸다 —
 /// 자리만 채우고 소비자가 이 술어로 걸러 `TabDef` 기준 재계산을 택한다.
 pub fn tab_ext_is_placeholder(ext: &[u16; 7]) -> bool {
@@ -627,6 +666,55 @@ impl Paragraph {
             } else {
                 self.control_mask |= 1u32 << 0x001e;
             }
+        }
+    }
+
+    pub(crate) fn has_fixed_width_space_control(&self) -> bool {
+        self.text.chars().enumerate().any(|(i, ch)| {
+            ch == '\u{2007}' && self.literal_figure_spaces.binary_search(&i).is_err()
+        })
+    }
+
+    /// 이 문단의 모든 리터럴 U+2007 위치를 반환한다.
+    /// `control_mask` 비트 31이 꺼져 있으면 문단 안의 모든 U+2007이 리터럴 출처다.
+    pub(crate) fn materialized_literal_figure_spaces(&self) -> Vec<usize> {
+        if self.control_mask & (1u32 << 0x001F) == 0 {
+            self.text
+                .chars()
+                .enumerate()
+                .filter_map(|(i, ch)| (ch == '\u{2007}').then_some(i))
+                .collect()
+        } else {
+            self.literal_figure_spaces.clone()
+        }
+    }
+
+    /// HTML 가져오기 등 외부 텍스트에서 생성·변환된 문단의 U+2007을 모두 리터럴 출처로 기록한다.
+    pub(crate) fn mark_all_figure_spaces_literal(&mut self) {
+        self.literal_figure_spaces = self
+            .text
+            .chars()
+            .enumerate()
+            .filter_map(|(i, ch)| (ch == '\u{2007}').then_some(i))
+            .collect();
+    }
+
+    pub(crate) fn recompute_control_mask_preserving_text_origins(&mut self) {
+        let had_fw_control = self.control_mask & (1u32 << 0x001F) != 0;
+        let had_nb_control = self.control_mask & (1u32 << 0x001E) != 0;
+        let had_hyphen_control = self.control_mask & (1u32 << 0x0018) != 0;
+        self.control_mask =
+            Self::compute_control_mask_for(&self.text, &self.controls, &self.field_ranges);
+        if had_fw_control && self.has_fixed_width_space_control() {
+            self.control_mask |= 1u32 << 0x001F;
+        }
+        if self.nb_space_control_indices.is_some() {
+            self.refresh_nb_space_control_mask();
+        } else if had_nb_control && self.text.contains('\u{00A0}') {
+            self.control_mask |= 1u32 << 0x001E;
+        }
+        if had_hyphen_control && self.text.contains('\u{00AD}') {
+            self.control_mask |= 1u32 << 0x0018;
         }
     }
 
@@ -1031,6 +1119,7 @@ impl Paragraph {
     pub fn invalidate_layout_inputs(&mut self) {
         self.stored_text_partition_dirty = true;
         self.layout_stored_first_origin = None;
+        self.layout_owns_row_height = false;
         self.hwp3_saved_space_corrections.clear();
         self.layout_object_projection = false;
         self.source_terminal_inline_shape_line = None;
@@ -1075,11 +1164,13 @@ impl Paragraph {
         self.source_terminal_inline_shape_line = None;
         self.layout_float_band = false;
         self.layout_space_metrics.clear();
+        self.layout_lines_from_load = false;
         // A fresh vector has no renderer-appended suffix and cannot reuse a
         // source-position snapshot owned by the replaced rows.
         self.layout_only_fill_lines = 0;
         self.rebuilt_source_line_frame |= self.source_line_seg_vertical_pos.take().is_some();
         self.layout_stored_first_origin = None;
+        self.layout_owns_row_height = false;
         self.layout_rebased_body_axis = false;
         // [#5961] 새로 계산한 줄은 `char_offsets` 와 같은 HWP5 축에서 나온다. 파일에서
         // 읽은 줄에만 붙던 보정폭을 그대로 두면 다음 투영에서 이중으로 더해진다.
@@ -1489,11 +1580,7 @@ impl Paragraph {
             seg.text_start += axis_shift;
         }
         displaced.release_leading_extended_control_slots(count);
-        displaced.control_mask = Self::compute_control_mask_for(
-            &displaced.text,
-            &displaced.controls,
-            &displaced.field_ranges,
-        );
+        displaced.recompute_control_mask_preserving_text_origins();
         displaced.forget_para_text_if_emptied();
 
         for (index, (definition, record)) in definitions.into_iter().zip(records).enumerate() {
@@ -1506,8 +1593,7 @@ impl Paragraph {
         // 정의 컨트롤은 글자를 남기지 않고 `char_count` 로만 8칸씩 센다.
         self.char_count += 8 * count as u32;
         self.has_para_text = true;
-        self.control_mask =
-            Self::compute_control_mask_for(&self.text, &self.controls, &self.field_ranges);
+        self.recompute_control_mask_preserving_text_origins();
     }
 
     /// 문단을 나눠 만든 새 문단(`self`)의 첫 글자 앞에 나눈 자리 갭에서 넘어온 자리를 비운다.
@@ -1660,8 +1746,7 @@ impl Paragraph {
             self.remove_stream_slot(start, true);
             self.char_count = self.char_count.saturating_sub(CTRL_CHAR_CODE_UNITS);
         }
-        self.control_mask =
-            Self::compute_control_mask_for(&self.text, &self.controls, &self.field_ranges);
+        self.recompute_control_mask_preserving_text_origins();
         self.forget_para_text_if_emptied();
         self.invalidate_layout_inputs();
     }
@@ -1724,8 +1809,7 @@ impl Paragraph {
             }
         }
         self.char_count = self.char_count.saturating_sub(CTRL_CHAR_CODE_UNITS);
-        self.control_mask =
-            Self::compute_control_mask_for(&self.text, &self.controls, &self.field_ranges);
+        self.recompute_control_mask_preserving_text_origins();
         self.forget_para_text_if_emptied();
         removed
     }
@@ -1840,12 +1924,29 @@ impl Paragraph {
         inserted_at
     }
 
-    /// 삽입 방식과 무관하게 복사한 묶음 빈칸의 원본 제어 슬롯을 함께 옮긴다.
+    /// 삽입 방식과 무관하게 복사한 고정폭·묶음 빈칸의 원본 제어 슬롯을 함께 옮긴다.
     pub(crate) fn inherit_inserted_text_controls(
         &mut self,
         source: &Paragraph,
         inserted_at: usize,
     ) {
+        // 외부 HTML 가져오기 등 `control_mask` 비트 31이 없는 일반 문단의 리터럴 U+2007은
+        // 제어 고정폭 빈칸으로 승격하지 않고 리터럴 출처를 유지한다.
+        if source.control_mask & (1u32 << 0x001F) != 0 {
+            let mut inherited_fw_control = false;
+            for (index, ch) in source.text.chars().enumerate() {
+                if ch == '\u{2007}' && source.literal_figure_spaces.binary_search(&index).is_err() {
+                    let target_idx = inserted_at + index;
+                    if let Ok(pos) = self.literal_figure_spaces.binary_search(&target_idx) {
+                        self.literal_figure_spaces.remove(pos);
+                    }
+                    inherited_fw_control = true;
+                }
+            }
+            if inherited_fw_control {
+                self.control_mask |= 1u32 << 0x001F;
+            }
+        }
         if let Some(indices) = &mut self.nb_space_control_indices {
             indices.extend(
                 source
@@ -1856,6 +1957,31 @@ impl Paragraph {
             indices.sort_unstable();
         }
         self.refresh_nb_space_control_mask();
+    }
+
+    /// 삭제할 범위의 텍스트를 Undo 재삽입용 제어 코드 표기로 돌려준다.
+    ///
+    /// 제어 출처 고정폭 빈칸(`U+2007`)은 `0x001F`로, 제어 출처 묶음 빈칸(`U+00A0`)은
+    /// `0x001E`로 인코딩하고 리터럴 문자는 그대로 둔다. 재삽입 시 `insert_text_at_caret`이
+    /// 각 제어 출처(`control_mask`·`nb_space_control_indices`)를 정확히 복원한다.
+    pub(crate) fn deleted_restore_text(&self, char_offset: usize, count: usize) -> String {
+        let has_fw_control_bit = self.control_mask & (1u32 << 0x001F) != 0;
+        self.text
+            .chars()
+            .enumerate()
+            .skip(char_offset)
+            .take(count)
+            .map(|(i, ch)| match ch {
+                '\u{2007}'
+                    if has_fw_control_bit
+                        && self.literal_figure_spaces.binary_search(&i).is_err() =>
+                {
+                    '\u{001F}'
+                }
+                '\u{00A0}' if self.nb_space_is_control_at(i) => '\u{001E}',
+                other => other,
+            })
+            .collect()
     }
 
     /// `tab_extended` 는 문단의 탭 글자와 차례로 짝이 맞는다(직렬화가 `tab_idx` 로 하나씩 꺼낸다).
@@ -1873,6 +1999,16 @@ impl Paragraph {
         char_offset: usize,
         new_text: &str,
         after_inline_control: bool,
+    ) -> usize {
+        self.insert_text_at_stream_offset(char_offset, new_text, after_inline_control, None)
+    }
+
+    fn insert_text_at_stream_offset(
+        &mut self,
+        char_offset: usize,
+        new_text: &str,
+        after_inline_control: bool,
+        replacement_start: Option<u32>,
     ) -> usize {
         if new_text.is_empty() {
             return char_offset.min(self.text.chars().count());
@@ -1930,8 +2066,14 @@ impl Paragraph {
         let utf16_insert_pos: u32 = if char_offset > text_len && !self.char_offsets.is_empty() {
             // 텍스트 끝 이후 (인라인 컨트롤 뒤): 마지막 문자의 UTF-16 위치 + 폭 + 후행 갭
             let last_char_end = char_end(self.char_offsets.len() - 1);
-            // 후행 컨트롤 수 = char_offset - text_len
-            let trailing_ctrl_count = (char_offset - text_len) as u32;
+            // 건너뛸 슬롯은 문단 끝에 실제로 붙은 컨트롤까지다. 넘친 만큼 건너뛰면
+            // 컨트롤 없는 빈 슬롯이 글 앞에 남는다.
+            let trailing_ctrl_count = control_positions
+                .iter()
+                .enumerate()
+                .filter(|&(ci, &pos)| pos >= text_len && Some(ci) != trailing_number)
+                .count()
+                .min(char_offset - text_len) as u32;
             last_char_end + trailing_ctrl_count * 8
         } else if let Some((controls_before_object, object_index)) = before_object {
             let gap_start = if effective_char_offset == 0 || self.char_offsets.is_empty() {
@@ -2149,8 +2291,35 @@ impl Paragraph {
                 utf16_insert_pos
             };
 
+        // 값을 바꿀 때는 삭제 전 첫 글자의 위치가 시작·끝 슬롯 사이의 정확한 원점이다.
+        // 삭제 뒤 같은 글자 위치에 모인 슬롯들로 다시 추론하면 앞이나 뒤에 놓일 수 있다.
+        let utf16_insert_pos = replacement_start.unwrap_or(utf16_insert_pos);
+
+        // HWP5 특수 빈칸 제어 코드(0x001F 고정폭 빈칸, 0x001E 묶음 빈칸)는 IR 표준
+        // 표시 문자(U+2007, U+00A0)로 정규화하되 각 제어 표기 출처를 유지한다.
+        // 이를 통해 고정폭 빈칸은 0.25em(반띄움)·`<hp:fwSpace/>`·`0x001F`, 묶음 빈칸은
+        // `<hp:nbSpace/>`·`0x001E` 로 직렬화되고, 리터럴 U+2007·U+00A0 직접 삽입은
+        // 기존 계약(#4675, #5174) 그대로 남는다.
+        let has_fixed_width_space_control = new_text.contains('\u{001F}');
+        let has_nb_space_control = new_text.contains('\u{001E}');
+        let normalized_text: std::borrow::Cow<'_, str> =
+            if has_fixed_width_space_control || has_nb_space_control {
+                std::borrow::Cow::Owned(
+                    new_text
+                        .chars()
+                        .map(|ch| match ch {
+                            '\u{001F}' => '\u{2007}',
+                            '\u{001E}' => '\u{00A0}',
+                            other => other,
+                        })
+                        .collect(),
+                )
+            } else {
+                std::borrow::Cow::Borrowed(new_text)
+            };
+
         // 새 텍스트의 UTF-16 총 길이
-        let new_chars: Vec<char> = new_text.chars().collect();
+        let new_chars: Vec<char> = normalized_text.chars().collect();
         let utf16_delta: u32 = new_chars.iter().map(|c| Self::char_stream_len(*c)).sum();
 
         for position in &mut self.literal_figure_spaces {
@@ -2159,19 +2328,39 @@ impl Paragraph {
             }
         }
         self.literal_figure_spaces.extend(
-            new_chars
-                .iter()
+            new_text
+                .chars()
                 .enumerate()
-                .filter_map(|(i, ch)| (*ch == '\u{2007}').then_some(char_offset + i)),
+                .filter_map(|(i, ch)| (ch == '\u{2007}').then_some(char_offset + i)),
         );
         self.literal_figure_spaces.sort_unstable();
+        if has_fixed_width_space_control {
+            self.control_mask |= 1u32 << 0x001F;
+        }
+        for (position, _) in &mut self.unpaired_surrogates {
+            if *position >= char_offset {
+                *position += new_chars.len();
+            }
+        }
         let mut nb_spaces = self.materialized_nb_space_controls();
         for index in &mut nb_spaces {
             if *index >= char_offset {
                 *index += new_chars.len();
             }
         }
+        if has_nb_space_control {
+            nb_spaces.extend(
+                new_text
+                    .chars()
+                    .enumerate()
+                    .filter_map(|(i, ch)| (ch == '\u{001E}').then_some(char_offset + i)),
+            );
+            nb_spaces.sort_unstable();
+        }
         self.nb_space_control_indices = Some(nb_spaces);
+        if has_nb_space_control {
+            self.refresh_nb_space_control_mask();
+        }
 
         for mark in &mut self.markpen_marks {
             if mark.char_idx >= char_offset {
@@ -2192,7 +2381,7 @@ impl Paragraph {
             && !inserts_before_inline_control;
 
         // 1. 텍스트 삽입
-        self.text.insert_str(byte_offset, new_text);
+        self.text.insert_str(byte_offset, &normalized_text);
         self.refresh_nb_space_control_mask();
 
         // 2. char_offsets 재구축
@@ -2266,13 +2455,17 @@ impl Paragraph {
                         Some(Control::Field(field)) if field.field_type == FieldType::Hyperlink));
             let is_caret_memo = fr.start_char_idx == fr.end_char_idx
                 && is_memo_control(self.controls.get(fr.control_idx));
-            // The text is before the object and therefore before a memo that opens
-            // after that object in the same gap. Both memo boundaries must move.
-            let before_memo = fr.start_char_idx == char_offset
+            // Text inserted before an object is also before a memo or empty
+            // hyperlink whose opening slot follows that object in the same gap.
+            // Both field boundaries must move with their physical slots.
+            let before_following_field = fr.start_char_idx == char_offset
                 && before_object.is_some_and(|(_, index)| index < fr.control_idx)
-                && is_memo_control(self.controls.get(fr.control_idx));
+                && (is_memo_control(self.controls.get(fr.control_idx))
+                    || (fr.start_char_idx == fr.end_char_idx
+                        && matches!(self.controls.get(fr.control_idx),
+                            Some(Control::Field(field)) if field.field_type == FieldType::Hyperlink)));
             if fr.start_char_idx > char_offset
-                || before_memo
+                || before_following_field
                 || (outside
                     && fr.start_char_idx == char_offset
                     && fr.start_char_idx < fr.end_char_idx)
@@ -2280,7 +2473,8 @@ impl Paragraph {
                 fr.start_char_idx += inserted_len;
             }
             if fr.end_char_idx > char_offset
-                || (fr.end_char_idx == char_offset && (before_memo || (!outside && !is_caret_memo)))
+                || (fr.end_char_idx == char_offset
+                    && (before_following_field || (!outside && !is_caret_memo)))
             {
                 fr.end_char_idx += inserted_len;
             }
@@ -2311,6 +2505,21 @@ impl Paragraph {
     /// [`Self::delete_text_at_removing_owned_controls`]를 쓴다.
     pub fn delete_text_at(&mut self, char_offset: usize, count: usize) -> usize {
         self.delete_text_range(char_offset, count, false)
+    }
+
+    /// 본문 머리의 각주·미주 번호는 텍스트를 지울 때 앞에 보존한다.
+    pub(crate) fn body_text_deletion_start(&self, char_offset: usize) -> usize {
+        if char_offset != 0 || !self.text.starts_with(' ') {
+            return char_offset;
+        }
+        let positions = self.control_text_positions();
+        let has_note_number = self.controls.iter().enumerate().any(|(ci, control)| {
+            matches!(control, Control::AutoNumber(number) if matches!(number.number_type,
+                AutoNumberType::Footnote | AutoNumberType::Endnote))
+                && positions.get(ci) == Some(&0)
+                && self.control_owns_char(ci, 0, &[' '], &self.char_offsets)
+        });
+        usize::from(has_note_number)
     }
 
     /// 사용자 편집 지우기: [`Self::delete_text_at`]과 같되, 지운 글자를 차지한 컨트롤도 함께
@@ -2399,6 +2608,13 @@ impl Paragraph {
                 *position -= del_end - char_offset;
             }
         }
+        self.unpaired_surrogates
+            .retain(|&(position, _)| position < char_offset || position >= del_end);
+        for (position, _) in &mut self.unpaired_surrogates {
+            if *position >= del_end {
+                *position -= del_end - char_offset;
+            }
+        }
 
         for mark in &mut self.markpen_marks {
             mark.char_idx = if mark.char_idx >= del_end {
@@ -2418,6 +2634,9 @@ impl Paragraph {
         // 1. 텍스트 삭제
         self.text.drain(byte_start..byte_end);
         self.refresh_nb_space_control_mask();
+        if self.control_mask & (1u32 << 0x001F) != 0 && !self.has_fixed_width_space_control() {
+            self.control_mask &= !(1u32 << 0x001F);
+        }
 
         // 2. char_offsets: 삭제 범위 제거 + 이후 엔트리 시프트
         let mut updated_offsets =
@@ -2535,8 +2754,7 @@ impl Paragraph {
         }
 
         if !owned_controls.is_empty() {
-            self.control_mask =
-                Self::compute_control_mask_for(&self.text, &self.controls, &self.field_ranges);
+            self.recompute_control_mask_preserving_text_origins();
         }
 
         // 6. char_count 갱신
@@ -2616,7 +2834,7 @@ impl Paragraph {
             .filter(|fr| {
                 fr.start_char_idx == split_pos
                     && fr.end_char_idx == split_pos
-                    && self.spanning_field_id(fr.control_idx).is_some()
+                    && matches!(self.controls.get(fr.control_idx), Some(Control::Field(field)) if field.field_type == FieldType::Bookmark && field.field_id != 0)
             })
             .map(|fr| fr.control_idx)
             .collect();
@@ -2704,6 +2922,14 @@ impl Paragraph {
             .collect();
         self.literal_figure_spaces
             .retain(|&position| position < split_pos);
+        let new_unpaired_surrogates = self
+            .unpaired_surrogates
+            .iter()
+            .filter(|&&(position, _)| position >= split_pos)
+            .map(|&(position, unit)| (position - split_pos, unit))
+            .collect();
+        self.unpaired_surrogates
+            .retain(|&(position, _)| position < split_pos);
 
         // 2. char_offsets 분할
         let new_char_offsets: Vec<u32> = self.char_offsets[split_pos..]
@@ -2880,12 +3106,12 @@ impl Paragraph {
         }
         for fr in &self.field_ranges {
             if empty_blocks.contains(&fr.control_idx) {
-                if let Some(field_id) = self.spanning_field_id(fr.control_idx) {
+                if let Some((field_id, ctrl_id)) = self.spanning_field_id(fr.control_idx) {
                     new_orphan_ends.push(OrphanFieldEnd {
                         char_idx: 0,
                         begin_id_ref: field_id,
                         field_id: fr.end_field_id,
-                        begin_ctrl_id: crate::parser::tags::FIELD_BOOKMARK,
+                        begin_ctrl_id: ctrl_id,
                         ..Default::default()
                     });
                 }
@@ -2901,14 +3127,14 @@ impl Paragraph {
             } else if fr.end_char_idx <= split_pos {
                 // 완전히 원래 문단 쪽
                 kept_field_ranges.push(fr.clone());
-            } else if let Some(field_id) = self.spanning_field_id(fr.control_idx) {
-                // 블록 책갈피는 한컴처럼 두 문단에 걸친다. 시작은 이 문단에 남고 끝 표지는
+            } else if let Some((field_id, ctrl_id)) = self.spanning_field_id(fr.control_idx) {
+                // 블록 책갈피와 채운 누름틀은 한컴처럼 두 문단에 걸친다. 시작은 이 문단에 남고 끝 표지는
                 // 새 문단의 고아 끝이 된다(끝 슬롯은 자리 그대로 새 문단에 있다).
                 new_orphan_ends.push(OrphanFieldEnd {
                     char_idx: fr.end_char_idx - split_pos,
                     begin_id_ref: field_id,
                     field_id: fr.end_field_id,
-                    begin_ctrl_id: crate::parser::tags::FIELD_BOOKMARK,
+                    begin_ctrl_id: ctrl_id,
                     ..Default::default()
                 });
             } else {
@@ -3002,9 +3228,13 @@ impl Paragraph {
         self.has_para_text = !(self.text.is_empty() && self.controls.is_empty());
         let new_has_para_text = !new_text.is_empty() || !new_controls.is_empty();
 
+        let had_fw_control = self.control_mask & (1u32 << 0x001F) != 0;
         self.control_mask =
             Self::compute_control_mask_for(&self.text, &self.controls, &self.field_ranges);
         self.refresh_nb_space_control_mask();
+        if had_fw_control && self.has_fixed_width_space_control() {
+            self.control_mask |= 1u32 << 0x001F;
+        }
         let new_control_mask =
             Self::compute_control_mask_for(&new_text, &new_controls, &new_field_ranges);
 
@@ -3020,10 +3250,12 @@ impl Paragraph {
             text: new_text,
             char_offsets: new_char_offsets,
             literal_figure_spaces: new_literal_figure_spaces,
+            unpaired_surrogates: new_unpaired_surrogates,
             nb_space_control_indices: Some(new_nb_spaces),
             char_shapes: new_char_shapes,
             line_segs: new_line_segs,
             layout_space_metrics: Vec::new(),
+            layout_lines_from_load: false,
             hwp3_saved_space_corrections: Vec::new(),
             layout_object_projection: false,
             source_terminal_inline_shape_line: None,
@@ -3035,11 +3267,13 @@ impl Paragraph {
             source_line_seg_vertical_pos: None,
             rebuilt_source_line_frame: false,
             layout_stored_first_origin: None,
+            layout_owns_row_height: false,
             // 새 줄은 본문 축을 이어 붙인 저장 줄이 아니다.
             layout_rebased_body_axis: false,
             // 갈라진 문단은 앞 문단의 새 저장 줄에 이어 계산된다.
             stored_flow_shifted: false,
             cell_lines_edited: false,
+            created_table_cell: self.created_table_cell,
             layout_cell_grid: None,
             // 새로 계산된 줄은 `char_offsets` 와 같은 HWP5 축에서 나오므로 보정이 없다 (#5961).
             hwpx_axis_shift: 0,
@@ -3070,6 +3304,9 @@ impl Paragraph {
             numbering_marker: NumberingMarker::Unresolved,
         };
         new_para.refresh_nb_space_control_mask();
+        if had_fw_control && new_para.has_fixed_width_space_control() {
+            new_para.control_mask |= 1u32 << 0x001F;
+        }
         for &char_idx in cut_field_ends.iter().rev() {
             new_para.remove_gap_slot(char_idx);
         }
@@ -3077,16 +3314,15 @@ impl Paragraph {
         new_para
     }
 
-    /// 문단을 나눠도 두 문단에 걸쳐 남는 필드(블록 책갈피 `%bmk`)면 그 인스턴스 ID.
-    ///
-    /// 고아 끝 표지는 이 ID로 짝을 찾으므로 ID가 없는 필드는 걸치게 두지 않는다. 누름틀·
-    /// 하이퍼링크 같은 다른 필드는 지금처럼 나눈 자리에서 끝낸다.
-    fn spanning_field_id(&self, control_idx: usize) -> Option<u32> {
+    /// 문단을 나눠도 양쪽에 걸쳐 남는 필드의 인스턴스 ID와 원래 컨트롤 코드.
+    /// 고아 끝 표지는 이 ID로 짝을 찾으므로 ID가 없는 필드에는 적용하지 않는다.
+    fn spanning_field_id(&self, control_idx: usize) -> Option<(u32, u32)> {
         match self.controls.get(control_idx) {
             Some(Control::Field(field))
-                if field.field_type == FieldType::Bookmark && field.field_id != 0 =>
+                if matches!(field.field_type, FieldType::Bookmark | FieldType::ClickHere)
+                    && field.field_id != 0 =>
             {
-                Some(field.field_id)
+                Some((field.field_id, field.ctrl_id))
             }
             _ => None,
         }
@@ -3113,6 +3349,7 @@ impl Paragraph {
         {
             return Ok(self.text.chars().count());
         }
+        let had_fw_control = (self.control_mask | other.control_mask) & (1u32 << 0x001F) != 0;
         let self_text_len = self.text.chars().count();
         let mut nb_spaces = self.materialized_nb_space_controls();
         nb_spaces.extend(
@@ -3173,13 +3410,24 @@ impl Paragraph {
         }
 
         // 1. 텍스트 결합
-        storage.push_str(&mut self.text, &other.text)?;
+        let self_literal_fw = self.materialized_literal_figure_spaces();
+        let other_literal_fw = other.materialized_literal_figure_spaces();
+        let mut merged_literal_fw = Vec::new();
+        storage.extend(&mut merged_literal_fw, self_literal_fw)?;
         storage.extend(
-            &mut self.literal_figure_spaces,
+            &mut merged_literal_fw,
+            other_literal_fw
+                .into_iter()
+                .map(|position| position + self_text_len),
+        )?;
+        storage.push_str(&mut self.text, &other.text)?;
+        self.literal_figure_spaces = merged_literal_fw;
+        storage.extend(
+            &mut self.unpaired_surrogates,
             other
-                .literal_figure_spaces
+                .unpaired_surrogates
                 .iter()
-                .map(|&position| position + self_text_len),
+                .map(|&(position, unit)| (position + self_text_len, unit)),
         )?;
 
         // 2. char_offsets 결합 (other의 오프셋에 utf16_end 추가)
@@ -3206,17 +3454,20 @@ impl Paragraph {
             )?;
         }
 
-        // 3. char_shapes 결합 (other의 start_pos에 utf16_end 추가)
-        for cs in &other.char_shapes {
-            let new_pos = cs.start_pos + utf16_end;
-            // 중복 위치에 같은 스타일이면 스킵
-            if self
-                .char_shapes
-                .last()
-                .map(|last| last.start_pos == new_pos && last.char_shape_id == cs.char_shape_id)
-                .unwrap_or(false)
-            {
-                continue;
+        // 3. char_shapes 결합. 앞 문단 끝부터는 붙이는 문단의 글자 모양이
+        // 소유한다. 지운 글자에서 남은 끝 위치의 ref가 이 구간을 가리지 않게 한다.
+        // 붙이는 문단에 글자 모양 정보가 없으면 기존 상속 상태를 유지한다.
+        if !other.char_shapes.is_empty() {
+            self.char_shapes.retain(|cs| cs.start_pos < utf16_end);
+        }
+        for (index, cs) in other.char_shapes.iter().enumerate() {
+            // 첫 ref는 시작 위치 앞에서도 유효하다(char_shape_id_at의 상속 규칙).
+            let new_pos = utf16_end + if index == 0 { 0 } else { cs.start_pos };
+            if let Some(last) = self.char_shapes.last_mut() {
+                if last.start_pos == new_pos {
+                    last.char_shape_id = cs.char_shape_id;
+                    continue;
+                }
             }
             storage.push(
                 &mut self.char_shapes,
@@ -3359,6 +3610,9 @@ impl Paragraph {
         self.control_mask =
             Self::compute_control_mask_for(&self.text, &self.controls, &self.field_ranges);
         self.refresh_nb_space_control_mask();
+        if had_fw_control && self.has_fixed_width_space_control() {
+            self.control_mask |= 1u32 << 0x001F;
+        }
 
         // 6. char_count 갱신: 텍스트 + 컨트롤·누름틀 끝 표지(각 8 code unit) + 문단끝(1)
         //    split_at의 ctrl_code_units 계산과 정합. HWPX 직렬화가 char_count에서
@@ -3507,6 +3761,54 @@ impl Paragraph {
             .zip(&shifts)
             .map(|(&start, &by)| moved(start, by))
             .collect();
+    }
+
+    /// 필드 값과 양쪽 표지의 글자 모양을 한 번에 옮긴다. 지우고 넣는 사이에
+    /// 값과 끝 표지가 같은 위치에 모이면 일반 삭제의 중복 제거로 한쪽을 잃는다.
+    /// #7866처럼 글자는 순번대로 잇고, 끼어 있는 슬롯은 place와 같이 새 값 뒤로 보낸다.
+    fn take_field_replacement_shapes(
+        &mut self,
+        at: usize,
+        old: &[char],
+        value: &str,
+    ) -> Option<(u32, Vec<CharShapeRef>)> {
+        let offsets = self.char_offsets.get(at..at + old.len())?;
+        let &first = offsets.first()?;
+        let mut inserted_units = 0u32;
+        let mut starts = Vec::with_capacity(old.len());
+        for (ordinal, ch) in value.chars().enumerate() {
+            if ordinal < old.len() {
+                starts.push(first.checked_add(inserted_units)?);
+            }
+            inserted_units = inserted_units.checked_add(Self::char_stream_len(ch))?;
+        }
+        let mut shapes = std::mem::take(&mut self.char_shapes);
+        let mut ordinal = 0;
+        let mut removed_units = 0;
+        shapes.retain_mut(|shape| {
+            let pos = shape.start_pos;
+            if pos < first {
+                return true;
+            }
+            while ordinal < offsets.len() && offsets[ordinal] < pos {
+                removed_units += Self::char_stream_len(old[ordinal]);
+                ordinal += 1;
+            }
+            if offsets.get(ordinal) == Some(&pos) {
+                let Some(&start) = starts.get(ordinal) else {
+                    return false;
+                };
+                shape.start_pos = start;
+            } else {
+                // 앞서 제거한 글자만 빼야 문자 사이·뒤의 제어 슬롯 폭이 남는다.
+                shape.start_pos = pos
+                    .saturating_sub(removed_units)
+                    .saturating_add(inserted_units);
+            }
+            true
+        });
+        shapes.sort_by_key(|shape| shape.start_pos);
+        Some((first, shapes))
     }
 
     /// 글자 `char_offset..+delete_count` 를 `text` 로 바꾸고 실제로 지운 글자 수를 돌려준다.
@@ -3719,11 +4021,31 @@ impl Paragraph {
             }
         };
 
+        let replaces_field_value = active.is_some_and(|ci| {
+            ranges.iter().any(|range| {
+                range.control_idx == ci
+                    && range.start_char_idx == at
+                    && range.end_char_idx == at + deleted
+            })
+        });
+        let replacement = if replaces_field_value && deleted > 0 && inserted > 0 {
+            self.take_field_replacement_shapes(at, &chars[at..at + deleted], text)
+        } else {
+            None
+        };
         if deleted > 0 {
             self.delete_text_at(at, deleted);
         }
         if inserted > 0 {
-            self.insert_text_at_caret(at, text, after_inline_control);
+            self.insert_text_at_stream_offset(
+                at,
+                text,
+                after_inline_control,
+                replacement.as_ref().map(|(start, _)| *start),
+            );
+        }
+        if let Some((_, shapes)) = replacement {
+            self.char_shapes = shapes;
         }
         self.field_ranges = (ranges.iter().enumerate())
             .map(|(ri, r)| FieldRange {
@@ -3909,7 +4231,9 @@ impl Paragraph {
     /// 분배한다. FIELD_END·제목 차례 표시는 원시 슬롯을 차지하지만 `controls[]`의
     /// 개체가 아니므로 뒤 개체의 위치를 가져가면 안 된다.
     ///
-    /// `char_offsets` 가 비어있는 폴백 경로에서는 본문 흐름에서 1칸을 차지하는
+    /// 텍스트가 비어 있으면 모든 개체의 텍스트 인덱스는 0이다. 개체 사이의 편집 위치는
+    /// `logical_control_positions`가 구분한다. 텍스트는 있지만 `char_offsets`가 비어있는
+    /// 폴백 경로에서는 본문 흐름에서 1칸을 차지하는
     /// Shape/Table/Picture/Equation/Footnote/Endnote 만 폭 1을 가산하고,
     /// 그 외 컨트롤은 모두 position 0 에 누적된다 (정밀도 손실 분기).
     ///
@@ -3924,6 +4248,45 @@ impl Paragraph {
         }
     }
 
+    /// 기존 개체 편집 API의 위치 규약을 보존한다. 글자 없는 문단에서도
+    /// 떠 있는 그림·표 등의 순서를 지정할 수 있도록 기존 폴백 순번을 쓴다.
+    /// 공개 control_text_positions와 캐럿 논리 좌표는 각각의 계약을 유지한다.
+    pub(crate) fn control_edit_positions(&self) -> Vec<usize> {
+        if self.char_offsets.is_empty() {
+            match self.control_positions_without_offsets(&crate::storage::Unbounded) {
+                Ok(positions) => positions,
+                Err(never) => match never {},
+            }
+        } else {
+            self.control_text_positions()
+        }
+    }
+
+    fn control_positions_without_offsets<S: crate::storage::Storage>(
+        &self,
+        storage: &S,
+    ) -> Result<Vec<usize>, S::Error> {
+        let mut pos = 0usize;
+        let mut positions = storage.vec(self.controls.len())?;
+        for ctrl in &self.controls {
+            positions.push(pos);
+            if matches!(
+                ctrl,
+                Control::Shape(_)
+                    | Control::Table(_)
+                    | Control::Picture(_)
+                    | Control::Equation(_)
+                    | Control::Form(_)
+                    | Control::Footnote(_)
+                    | Control::Endnote(_)
+                    | Control::AutoNumber(_)
+            ) {
+                pos += 1;
+            }
+        }
+        Ok(positions)
+    }
+
     pub(crate) fn try_control_text_positions<S: crate::storage::Storage>(
         &self,
         storage: &S,
@@ -3935,28 +4298,14 @@ impl Paragraph {
             return storage.vec(0);
         }
 
-        if offsets.is_empty() {
-            // char_offsets가 없는 경우: 인라인 컨트롤을 순차적으로 배치
-            // secd/cold 등 비인라인 컨트롤은 position 0, 인라인 컨트롤은 순차 증가
-            let mut pos = 0usize;
+        if self.text.is_empty() && offsets.is_empty() {
             let mut positions = storage.vec(total_controls)?;
-            for ctrl in &self.controls {
-                positions.push(pos);
-                if matches!(
-                    ctrl,
-                    Control::Shape(_)
-                        | Control::Table(_)
-                        | Control::Picture(_)
-                        | Control::Equation(_)
-                        | Control::Form(_)
-                        | Control::Footnote(_)
-                        | Control::Endnote(_)
-                        | Control::AutoNumber(_)
-                ) {
-                    pos += 1;
-                }
-            }
+            positions.resize(total_controls, 0);
             return Ok(positions);
+        }
+
+        if offsets.is_empty() {
+            return self.control_positions_without_offsets(storage);
         }
 
         let chars: Vec<char> = storage.collect(self.text.chars())?;

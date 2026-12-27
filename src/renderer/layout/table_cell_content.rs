@@ -782,7 +782,10 @@ impl LayoutEngine {
                 }
                 HorzRelTo::Column => (inner_area.x, inner_area.width),
             };
-            let x = match child_common.horz_align {
+            let x = match child_common
+                .horz_align
+                .on_page(self.current_page_number.get())
+            {
                 HorzAlign::Right | HorzAlign::Outside => ref_x + ref_w - child_w - h_offset,
                 HorzAlign::Center => ref_x + (ref_w - child_w) / 2.0 + h_offset,
                 _ => {
@@ -909,6 +912,52 @@ impl LayoutEngine {
         }
     }
 
+    /// 글상자 안 표의 칸에서 글자처럼 취급한 개체의 바깥 상자 왼쪽 끝. 같은 줄 개체들의 전체 폭을
+    /// 문단 정렬로 놓고 앞 개체들의 폭만큼 옮긴다. `own_width_hu`는 줄 구성에 없는 개체의 폭이다.
+    fn embedded_cell_inline_object_x(
+        &self,
+        para: &Paragraph,
+        composed: &ComposedParagraph,
+        control_index: usize,
+        own_width_hu: i32,
+        alignment: Alignment,
+        inner_area: &LayoutRect,
+    ) -> f64 {
+        let line = super::control_line_seg_index(para, control_index).unwrap_or(0);
+        let mut line_width = 0.0;
+        let mut preceding_width = 0.0;
+        let mut contains_object = false;
+        for &(_, width, ci) in &composed.tac_controls {
+            if super::control_line_seg_index(para, ci).unwrap_or(0) != line {
+                continue;
+            }
+            let width = hwpunit_to_px(width, self.dpi)
+                + match para.controls.get(ci) {
+                    Some(Control::Table(t)) => hwpunit_to_px(
+                        i32::from(t.outer_margin_left) + i32::from(t.outer_margin_right),
+                        self.dpi,
+                    ),
+                    _ => 0.0,
+                };
+            line_width += width;
+            if ci < control_index {
+                preceding_width += width;
+            }
+            contains_object |= ci == control_index;
+        }
+        if !contains_object {
+            line_width += hwpunit_to_px(own_width_hu, self.dpi);
+        }
+        let align_offset = match alignment {
+            Alignment::Center | Alignment::Distribute => {
+                (inner_area.width - line_width).max(0.0) / 2.0
+            }
+            Alignment::Right => (inner_area.width - line_width).max(0.0),
+            _ => 0.0,
+        };
+        inner_area.x + align_offset + preceding_width
+    }
+
     /// TextBox 내부에 포함된 표를 레이아웃한다.
     /// enclosing_ctx: (section_index, body_para_index, 상위 경로, 표의 컨트롤 인덱스)
     pub(crate) fn layout_embedded_table(
@@ -940,6 +989,7 @@ impl LayoutEngine {
         // 글상자 내부 표: 셀 너비 합이 컨테이너 폭을 초과하면 비례 축소
         let col_sum: f64 = col_widths.iter().sum();
         let _rows = self.table_rows_scope(table);
+        let _row_heights = self.table_row_heights_scope(table, styles);
         let max_w = {
             let common_w = hwpunit_to_px(table.common.width as i32, self.dpi);
             if common_w > 0.0 && common_w < container.width {
@@ -1208,6 +1258,7 @@ impl LayoutEngine {
                         &composed_paras,
                         &cell.paragraphs,
                         styles,
+                        Some(inner_width),
                     ))
             } else {
                 self.calc_composed_paras_content_height(
@@ -1272,6 +1323,8 @@ impl LayoutEngine {
                 width: inner_width,
                 height: inner_height,
             };
+            // [#10460] 이 칸 안 개체의 상대 크기는 칸을 종이로, 칸 안쪽을 쪽으로 잰다.
+            let _cell_object_size_frame = self.enter_cell_object_size_frame(cell, table);
 
             let mut para_y = text_y_start;
             let para_count = composed_paras.len();
@@ -1338,7 +1391,6 @@ impl LayoutEngine {
                         && !(pidx == 0 && first_para_lead > 0.0),
                     pidx + 1 == para_count,
                     0.0,
-                    None,
                     Some(para),
                     Some(bin_data_content),
                     None, // 셀 컨텍스트 — wrap zone 무관
@@ -1357,8 +1409,24 @@ impl LayoutEngine {
                             } else {
                                 pic_h
                             };
-                            // TAC: 문단 시작 위치 (표의 왼쪽 상단)
-                            let pic_x = inner_x;
+                            // 글자처럼 취급한 그림은 자기 줄 안에서 문단 정렬을 따른다.
+                            let pic_x = if pic.common.treat_as_char {
+                                let alignment = styles
+                                    .para_styles
+                                    .get(para.para_shape_id as usize)
+                                    .map(|style| style.alignment)
+                                    .unwrap_or(Alignment::Left);
+                                self.embedded_cell_inline_object_x(
+                                    para,
+                                    composed,
+                                    ctrl_idx,
+                                    pic.common.width as i32,
+                                    alignment,
+                                    &inner_area,
+                                )
+                            } else {
+                                inner_x
+                            };
                             // 셀 안의 빈-control stream은 control마다 8 unit을 보존한다.
                             // 앞선 InFrontOfText 주석 뒤의 TAC 그림은 두 번째 저장 줄을
                             // 소유할 수 있으므로, 첫 줄을 고정으로 쓰면 그림만 1600HU
@@ -1384,7 +1452,13 @@ impl LayoutEngine {
                             } else if let Some(line) =
                                 picture_line.and_then(|line| para.line_segs.get(line))
                             {
-                                cell_y + pad_top + hwpunit_to_px(line.vertical_pos, self.dpi)
+                                // 글자처럼 취급한 그림의 줄은 칸의 세로 정렬을 따라 내려간 내용 원점에서 잰다.
+                                let content_top = if pic.common.treat_as_char {
+                                    text_y_start
+                                } else {
+                                    cell_y + pad_top
+                                };
+                                content_top + hwpunit_to_px(line.vertical_pos, self.dpi)
                             } else {
                                 para_y - fit_h
                             };
@@ -1497,6 +1571,82 @@ impl LayoutEngine {
                                     pic_y,
                                 );
                             }
+                        }
+                        Control::Table(nested) if nested.common.treat_as_char => {
+                            // The paragraph renderer defers object-only cell lines to their
+                            // owning cell. A textbox table must paint those child tables too.
+                            if tree
+                                .get_inline_shape_position(
+                                    sec_for_layout,
+                                    para_for_layout,
+                                    ctrl_idx,
+                                    ctx.as_ref(),
+                                )
+                                .is_some()
+                            {
+                                continue;
+                            }
+                            let line = super::control_line_seg_index(para, ctrl_idx).unwrap_or(0);
+                            let alignment = styles
+                                .para_styles
+                                .get(para.para_shape_id as usize)
+                                .map(|style| style.alignment)
+                                .unwrap_or(Alignment::Left);
+                            let line_x = self.embedded_cell_inline_object_x(
+                                para,
+                                composed,
+                                ctrl_idx,
+                                nested.flow_width_hu() as i32
+                                    + i32::from(nested.outer_margin_left)
+                                    + i32::from(nested.outer_margin_right),
+                                alignment,
+                                &inner_area,
+                            );
+                            let table_x = line_x
+                                + hwpunit_to_px(i32::from(nested.outer_margin_left), self.dpi);
+                            let table_y = para
+                                .line_segs
+                                .get(line)
+                                .map_or(para_y_before_compose, |seg| {
+                                    text_y_start + hwpunit_to_px(seg.vertical_pos, self.dpi)
+                                })
+                                + hwpunit_to_px(i32::from(nested.outer_margin_top), self.dpi);
+                            let nested_ctx = ctx.clone().map(|mut context| {
+                                context.path.push(CellPathEntry {
+                                    control_index: ctrl_idx,
+                                    cell_index: 0,
+                                    cell_para_index: 0,
+                                    text_direction: 0,
+                                });
+                                context
+                            });
+                            self.layout_table(
+                                tree,
+                                &mut cell_node,
+                                nested,
+                                sec_for_layout,
+                                styles,
+                                0,
+                                &inner_area,
+                                table_y,
+                                bin_data_content,
+                                None,
+                                usize::from(nested_ctx.is_some()),
+                                Some((para_for_layout, ctrl_idx)),
+                                alignment,
+                                nested_ctx,
+                                0.0,
+                                0.0,
+                                Some(table_x),
+                                None,
+                                None,
+                                None,
+                                false,
+                                false,
+                                0.0,
+                                None,
+                                Self::standalone_table_char_border_fill(Some(para), nested, styles),
+                            );
                         }
                         Control::Shape(shape) => {
                             let para_alignment = styles

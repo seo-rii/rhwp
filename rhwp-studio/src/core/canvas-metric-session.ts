@@ -4,6 +4,11 @@ import type { SupplementalMetricGeneration, SupplementalMetricRequest } from './
 export interface BodyParagraphAddress {
   sectionIndex: number;
   paragraphIndex: number;
+  /**
+   * 문단 나누기·합치기 뒤 글자가 바뀐 연속 문단 수(나누기 2, 합치기 1).
+   * 없으면 이 문단의 글자만 넣거나 지운 편집이다.
+   */
+  readonly restructuredCount?: 1 | 2;
 }
 
 export interface CanvasMetricDocument {
@@ -43,6 +48,7 @@ export class CanvasMetricSession {
     try {
       await fontsReady();
       if (stale()) return false;
+      const wasActive = doc.canvasMetricsActive();
       const batch = JSON.parse(doc.collectCanvasMetricRequests(generation.document, generation.fonts)) as {
         revision: number; requests: SupplementalMetricRequest[];
       };
@@ -54,7 +60,9 @@ export class CanvasMetricSession {
       const selected = doc.selectCanvasMetrics(replies.length > 0);
       this.lastError = null;
       this.completedEpoch = epoch;
-      return registered || selected;
+      // A new empty snapshot has a new identity even when layout stayed portable.
+      // Collection can itself retire an active session on a font-generation change.
+      return selected || wasActive !== (replies.length > 0) || (registered && replies.length > 0);
     } catch (error) {
       if (stale()) return false;
       this.lastError = String(error);

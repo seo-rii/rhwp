@@ -258,12 +258,24 @@ impl TypesetEngine {
                 !layout_engine.row_start_owns_stored_frame(table, cursor_row, start_cut, styles)
             } else {
                 saved_first_fragment_source_frame.is_none()
-                    && para_idx.checked_sub(1).is_some_and(|previous| {
+                    && (para_idx.checked_sub(1).is_some_and(|previous| {
                         matches!(st.current_items.last(),
                             Some(crate::renderer::pagination::PageItem::PartialParagraph {
                                 para_index, start_line, ..
                             }) if *para_index == previous && *start_line > 0)
-                    })
+                    }) || (st.profile.hwpx_stored_layout()
+                        && !st.profile.hwp5_origin_hwpx()
+                        && !st.profile.session_edited()
+                        && table.repeat_header
+                        && !table.common.treat_as_char
+                        // 앞 표가 본문 중간에서 잘려 이 쪽으로 넘어오면 뒤 표의
+                        // 저장 원점도 무효일 수 있다. 저장 첫 조각을 인증하지 못한
+                        // 경우 그 안의 재시작으로 현재 쪽 예산을 다시 줄이지 않는다.
+                        && st.current_items.iter().any(|item| {
+                            matches!(item, crate::renderer::pagination::PageItem::PartialTable {
+                                para_index, is_continuation: true, start_cut, ..
+                            } if *para_index < para_idx && !start_cut.is_empty())
+                        })))
             },
             owns_continued_source_bottom: budget.accepted_continuation_frame
                 && !input.row_cursor_is_nested
@@ -888,7 +900,22 @@ impl TypesetEngine {
                 })
                 .flatten()
                 .filter(|height| *height >= selected);
-            if let Some(height) = source_opening.or(inline_frame).or_else(|| {
+            let form_page_end = (is_continuation
+                && row_start.is_empty()
+                && input.prepared.table_footnotes.is_empty()
+                && crate::renderer::float_placement::stored_coanchored_square_suffix(
+                    input.source.paragraph,
+                    table,
+                )
+                && layout_engine.form_row_cut_owns_page_end(
+                    row_geometry_table,
+                    row,
+                    &split_end_cut,
+                    styles,
+                )
+                && available >= selected)
+                .then_some(available);
+            if let Some(height) = source_opening.or(inline_frame).or(form_page_end).or_else(|| {
                 let carried = (row == cursor_row && !input.start.start_cut_is_block)
                     .then_some(start_row_height_override)
                     .flatten();
@@ -898,7 +925,7 @@ impl TypesetEngine {
                         row,
                         (row_start, &split_end_cut),
                         available,
-                        carried,
+                        carried.map(|height| (height, input.start.accepted_row_height)),
                         styles,
                     )
                     .or_else(|| {
@@ -933,7 +960,7 @@ impl TypesetEngine {
                         .then_some(available)
                     })
             }) {
-                if inline_frame.is_some() {
+                if inline_frame.is_some() || form_page_end.is_some() {
                     source_frame_band += height - selected;
                 }
                 consumed += height - selected;

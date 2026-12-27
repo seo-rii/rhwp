@@ -62,6 +62,11 @@
       "format": "mcp-print-execution-list-v1"
     },
     {
+      "path": "mydocs/pr/assets/institution-091/print-receipts.json",
+      "sha256": "08d29785d94dd15359ae23b8406ad8ce5503c2ac8a1110e3a7cf2ff246b58c99",
+      "format": "cases-v1"
+    },
+    {
       "path": "mydocs/pr/assets/open_prs_20261117/reference-pdfs.json",
       "sha256": "0bad208d71e9e313b19041221bc918d716e04abf4e6760b68b1733ae2b8fad36",
       "format": "mcp-print-terminal-pairs-v1"
@@ -134,6 +139,101 @@
     {
       "path": "mydocs/pr/assets/public-institution-print-fixtures/print-receipts.json",
       "sha256": "035adc03f164b3a0d79caa81fd3276040d8be96e293fd89ff4edb7f49caf9d13",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/report/assets/issue10416/print-receipts.json",
+      "sha256": "49db2c36be6706dfc4fe6be385cf8116e5bae5b486d9d356396f1de5b4bac072",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/report/assets/issue10416/control-print-receipts.json",
+      "sha256": "9d78e5fe9281189f9903a81b44e9186ee1f1c25af9e20c55a9a11b9cd4542daf",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/issue6805/print-receipt.json",
+      "sha256": "0089181b0bc9d4f1c0d4e2263e8d35aa63aada5a3dfc3f0f99469a8f1e0dd501",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/issue6565/print-receipt.json",
+      "sha256": "b97cef7571955180f34a9880d116d4dff0d25910415d6e963aea7641b9a3a01b",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/issue6870/print-receipt.json",
+      "sha256": "5abc8e5661368b5d9eb504dbb211ed051d311bf4bf04f3bc0ae1da7ecd6fd112",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/issue6907/print-receipt.json",
+      "sha256": "b4a45d9ae0d6dd74422c03257eea856b2e0d14c95bc13ac579e37e6ffd69551c",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/pr10518/corrected/mcp-print-references.json",
+      "sha256": "6a530b6089873d00917941b23f09c99fcf4879a3b7994afb566b8c8dee2677e6",
+      "format": "mcp-print-references-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/issues-oldest-batch03-20261219/issue7499/print-receipts/C1a.json",
+      "sha256": "d14b148aa138aec7233a4a16e7c537141684728c22b851595f3f2833d68a6e5a",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/issues-oldest-batch03-20261219/issue7499/print-receipts/C1b.json",
+      "sha256": "0e0b69f14fdc21324c4699df3ee5e9dd116001fb6e68aed863d4d632e20de4e6",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/issues-oldest-batch03-20261219/issue7484/print-receipts/original.json",
+      "sha256": "1275577ceb72efaa76e9926e8326f03bced992fce42d81cec04f6024d65e8848",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/issues-oldest-batch03-20261219/issue7484/print-receipts/edited.json",
+      "sha256": "9e2aa264a7ce16f86a1fbb99a60599a91a08940fd821d2133f3b77a28a475018",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/issues-oldest-batch03-20261219/issue7206/print-receipt-2024.json",
+      "sha256": "61d4f39e1572b329cdffb3feebe64227e2f33c8af07ddd9433aef8c835f5b1d5",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/issues-oldest-batch04-20261219/print-receipts.json",
+      "sha256": "446308236b4d4d8a5c32c8cab23c379793fbc052c23fa2d25952a10c20e8993a",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/issues-oldest-batch05-20261219/print-receipts.json",
+      "sha256": "c4686db7d949a8ca8f3cab7f73c9c96e8c73c5d07dbc608efbc1263a9eb1ca1c",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/report/assets/issue10605/receipts.json",
+      "sha256": "561c961e01154398fab28a71a42b99151e5da420de31245153e90bb17d3d8453",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/report/assets/issue10605/hwp-print.json",
+      "sha256": "c9f4842f130cabe416d054439cc1b1164c1c1fee6e26b0f995d6ad1e2e82f4ff",
+      "format": "mcp-print-terminal-pairs-v1"
+    },
+    {
+      "path": "mydocs/report/assets/issue7153/print-receipts.json",
+      "sha256": "e4e2a8962559f42dfc252bf2231dbc9b50a7061ecb5237ded84f017e5848c9b0",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/issues-oldest-batch20-20261222/10662/print-receipts.json",
+      "sha256": "de5f2c0d5783487d61e32664ed7630ddc3ca869109c4d6783f0f49c507c6f02b",
+      "format": "cases-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/pr10863/print-receipt.json",
+      "sha256": "68f569198a868d78f1ae0246d37c4f80784d5ddec37aa4f9e7841534ffd8dca4",
       "format": "cases-v1"
     }
   ]

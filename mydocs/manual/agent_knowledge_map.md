@@ -239,20 +239,9 @@ IR·provenance·plan 네 축을 한 번에 조립하고, 빠진 축은 `missingA
 | [9 — 폴더 문서 대량 추출·변환](recipes/09_bulk_extract_convert.md) | 폴더 단위 메타·본문·표 데이터 추출과 일괄 변환 | `batch info`·`batch export-text`·`batch extract-data`·`batch convert` |
 | [10 — 배포 전 보안 점검 스윕](recipes/10_security_sweep_before_share.md) | 송신 전 은닉·주입·유니코드 기만·개인정보 재검사 | `inspect hidden-text`·`inspect injection`·`inspect unicode`·`edit redact`·`edit sanitize` |
 
-### 1-3-2. Gym 과제를 풀거나 벤치마크를 감사하려는가
+### 1-3-2. 기존 Gym 주소를 사용하는 경우
 
-먼저 참가자와 메인테이너 감사 역할을 분리한다. 참가자는 기준풀이 `reference/`를 읽지
-않고 task를 스스로 수행한다. 메인테이너 감사는 exact source·runner·binary 신원을 고정한
-뒤 양성 기준풀이, 음성 판별력, 경로 필요성을 각각 판정한다.
-
-| 역할 | 첫 문서 | 운영 정본 |
-| --- | --- | --- |
-| Gym 참가자 | [Gym 참가자 안내](../../gym/README.md) | [Gym 범위 AI 에이전트 지침](../../gym/AGENTS.md)의 참가자 모드 |
-| 인간 개발자·메인테이너 | [Gym 벤치마크 수동 운영 매뉴얼](gym_benchmark_operations.md) | 개별 [`gym/docs/`](../../gym/docs/) 도구 규약 |
-| AI 메인테이너·감사자 | [Gym 범위 AI 에이전트 지침](../../gym/AGENTS.md) | [Gym 벤치마크 수동 운영 매뉴얼](gym_benchmark_operations.md) |
-
-Gym은 에이전트 능력 벤치마크다. 결과만으로 한컴 조판 동등성이나 제품 릴리스 적합성을
-판정하지 않는다.
+MCP `rhwp://docs/gym`에서 [운영 종료 안내와 이전 자료](gym_optional_tool.md)를 확인할 수 있다.
 
 ### 1-4. 다른 언어에서 쓰려는가 — 기계 스키마 사용
 
@@ -327,7 +316,7 @@ Gym은 에이전트 능력 벤치마크다. 결과만으로 한컴 조판 동등
 `edit set-cell` 은 `oldText` 때문에 `untrustedContent:true`,
 `edit fill-fields`·`replace-text` 는 `false` 다(실측).
 
-### 2-2. 전수 사전 — 352개 필드
+### 2-2. 전수 사전 — 353개 필드
 
 `capabilities` 의 `recordFields`와 그 밖의 실측·참조 필드를 합친 목록이다. `등장 명령` 은 자기서술
 기준이며, 실제 봉투에는 조건부로 더 실리는 필드가 있다(§2-5).
@@ -520,6 +509,7 @@ Gym은 에이전트 능력 벤치마크다. 결과만으로 한컴 조판 동등
 | `changedPages` | number[]\|null | **재조판 후 0 기준으로 바뀐 쪽.** `null` = 확정 불가(전체를 봐야 한다). dry-run 은 항상 `null` | `edit` 3종·`csv-to-table`·`run` |
 | `verify` | object\|null | `{identical,diffCount}` 자기검증 결과. `--verify` 를 주지 않으면 **`null`** (실측) | `run`·`export-hwpx`·`csv-to-table`·`convert`·`edit` |
 | `verifyPages` | object\|null | 쪽 수 대조 결과. `--verify-pages` 없으면 `null` | `export-hwpx`·`convert` |
+| `imageAssets` | object\|null | HWPX 그림 참조의 내장 자산 존재·외부 참조·빈 참조 개수 및 미해결 ID 목록 또는 `error`. `--verify` 없으면 `null` | `export-hwpx` |
 | `replacedCount` | number | 치환 건수. **0 이면 출력 파일을 만들지 않는다** | `edit replace-text` |
 | `overflow` | array | 넘침 보고. 빈 배열이면 안 넘쳤다. **채우기를 막지 않는다** | `edit set-cell`·`edit insert-image` |
 | `inPlace` | bool | 원본을 덮어썼나 | `edit redact` |

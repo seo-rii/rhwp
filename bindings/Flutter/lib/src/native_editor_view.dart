@@ -13,6 +13,7 @@ import 'native_document_view.dart';
 import 'native_editor_controller.dart';
 import 'native_ffi.dart' show NativeCallException, NativeDisposedException;
 import 'native_ime.dart' show nativeTextDifference;
+import 'native_page_semantics.dart';
 import 'native_semantic_text.dart' show NativeSemanticText;
 import 'native_viewport.dart';
 
@@ -215,6 +216,11 @@ class _NativeEditorViewState extends State<NativeEditorView>
       widget.document,
       readClipboard: widget.readClipboard,
       writeClipboard: widget.writeClipboard,
+      requestKeyboard: () {
+        if (!mounted) return;
+        _caretIntent();
+        _requestKeyboard();
+      },
     );
     _editor = editor;
     editor.addListener(_changed);
@@ -1241,7 +1247,13 @@ class _NativeEditorViewState extends State<NativeEditorView>
       }
 
       final semantics = editor?.semantics;
-      final nodes = (semantics?['nodes'] as List?) ?? const [];
+      // The paged view exposes the text of the visible pages itself.
+      final pageText =
+          widget.pageViewports != null &&
+          NativePageSemantics.supports(widget.document);
+      final nodes = pageText
+          ? const []
+          : (semantics?['nodes'] as List?) ?? const [];
       final body = nodes
           .take(64)
           .map((node) => (node as Map)['text']! as String)
@@ -1251,7 +1263,9 @@ class _NativeEditorViewState extends State<NativeEditorView>
         onKeyEvent: _key,
         child: Semantics(
           container: true,
-          label: semantics?['complete'] == true && semantics?['range'] == null
+          label: pageText
+              ? '문서 편집'
+              : semantics?['complete'] == true && semantics?['range'] == null
               ? '문서 본문'
               : '문서 본문 일부',
           value: body,

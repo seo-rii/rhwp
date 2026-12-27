@@ -1,5 +1,9 @@
 # Flutter Native 참조 호스트
 
+**처음 사용한다면 [Flutter 바인딩으로 첫 표 만들기](GETTING_STARTED.md)부터 시작하세요.**
+창을 띄우지 않고 2×2 표의 대각선 두 셀을 칠한 뒤 HWP·HWPX로 저장하고 다시 열어 봅니다.
+완성한 파일은 같은 바인딩을 사용하는 데스크톱 편집기에서 확인할 수 있습니다.
+
 Flutter UI에서 기존 rhwp Native worker C ABI를 호출하는 범위가 제한된 참조 편집기다.
 HWP/HWPX 열기·편집·저장, IME·선택·caret·undo/redo, 다중 페이지 탐색과 CPU 표시를 연결한다.
 Android 터치 뷰는 사용 가능한 Skia GPU 렌더러를 자동 선택하고, 네이티브 Bitmap·이미지 출력으로 대체할 수 있다. 데스크톱은 선택적으로 Native GPU viewport를 사용한다. 브라우저·WASM·platform channel의 대형 픽셀 JSON을
@@ -57,7 +61,8 @@ Visual Studio 개발 셸에서 실행한다. 실제 검증한 OS·SDK와 source 
 기본 CPU 경로와 선택적 GPU 경로의 실행·fallback 절차는 [실행 번들 가이드](RUNTIME_BUNDLE.md)를 따른다.
 페이지 metadata는 최대 256개, 한 번에 보이는 영역은 최대 4쪽이며 큰 요청은 명시적으로 거절한다.
 서식 도구 등 제품용 전체 데스크톱 UI는 별도 범위다.
-표준 Flutter desktop runner가 없는 checkout에서는 example에 필요한 runner를 먼저 생성한다.
+아래 명령은 개발용 runner를 직접 만들어 디버깅하는 경우에만 별도 작업 사본에서 사용한다.
+기본 실행 경로인 [참조 앱 빌드](RUNTIME_BUNDLE.md#기존-참조앱-빌드와-실행)는 원본 디렉터리에 runner를 생성하지 않는다.
 
 ```bash
 cd example
@@ -135,6 +140,12 @@ Native에 전달한다. 모바일 연속 페이지에서는 화면 위·아래 �
 스크린리더에서 길게 누르면 캐럿의 단어를 선택하고, ‘문장 선택’ 동작은 같은 위치의 문장 전체를 선택한다.
 글자 단위 이동은 결합된 이모지 하나를 한 번에 건너뛴다. 플랫폼의 UTF-16 범위를 Native의 문단별
 Unicode scalar 위치로 변환하며 역방향 선택도 유지한다.
+
+`NativePagedDocumentView`는 `editable` 값과 관계없이 화면에 보이는 쪽의 문단과 표 셀을 Semantics 트리에
+제공한다. `NativePageSemantics`가 `accessibilityPageTextRanges`를 지원하는 Native에서 쪽별로 128개 노드,
+64 KiB씩 최대 16번 이어 읽는다. 한도에 걸려 남은 글이 있거나 한 노드가 잘리면 일부만 제공됐음을 알린다. 보조 기술이 켜진 동안에만 조회하고 편집이 잠시 멈추면 갱신한다. 세로 스크롤
+동작으로 다음 화면에 갈 수 있으며, 편집 뷰에서 문단을 활성화하면 그 위치에 caret을 두고 입력을 연다.
+실기기의 TalkBack·VoiceOver 발화는 별도로 확인해야 한다.
 
 본문이나 같은 표 셀의 여러 문단에 걸친 선택은 Native 접근성 조회(최대 64개 노드, 32 KiB)에서
 현재 범위의 양 끝을 확인한 뒤 표시한다. 범위가 이 한도를 넘거나 객체를 가로지르면 이전 문단의

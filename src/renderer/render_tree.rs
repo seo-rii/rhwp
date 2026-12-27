@@ -261,6 +261,24 @@ pub enum ControlCode {
 }
 
 impl RenderNode {
+    /// 기하·그림자 처리용 한 노드만 만든다. 자식 순서, 원본 그림과
+    /// 바깥 clip은 builder가 원래 노드에서 직접 읽는다.
+    pub(crate) fn paint_header(&self) -> Self {
+        Self {
+            children: Vec::new(),
+            paint_clip: None,
+            print_bbox: None,
+            node_type: match &self.node_type {
+                RenderNodeType::Image(image) => RenderNodeType::Image(image.with_data(None)),
+                kind => kind.clone(),
+            },
+            header_footer_source: self.header_footer_source.clone(),
+            textbox_source: self.textbox_source.clone(),
+            cell_shape_edit_source: self.cell_shape_edit_source.clone(),
+            ..*self
+        }
+    }
+
     /// An empty paragraph may reserve a line for layout and the caret with no paint.
     /// Preserve whitespace, display substitutions, and runs with their own decorations.
     pub(crate) fn is_empty_text_carrier(&self) -> bool {
@@ -616,6 +634,9 @@ pub struct RawSvgNode {
     /// 화면용 차트 모델과 함께 보존한 저장 OLE의 인쇄 장치 이미지.
     #[serde(skip)]
     pub(crate) print_emf_source: Option<crate::emf::EmfReplaySource>,
+    /// 인쇄 시 참조 장치의 선 폭을 보존하는 벡터 프레젠테이션.
+    #[serde(skip)]
+    pub(crate) print_reference_emf: bool,
     /// 삽입할 SVG 조각 (유효한 `<g>...</g>` 또는 개별 요소)
     pub svg: String,
     /// 원본 개체 참조. OLE RawSvg 선택/속성 진입에 사용한다.
@@ -633,6 +654,7 @@ impl RawSvgNode {
         Self {
             emf_source: None,
             print_emf_source: None,
+            print_reference_emf: false,
             svg,
             control_ref: None,
             cell_context: None,
@@ -649,6 +671,7 @@ impl RawSvgNode {
         Self {
             emf_source: None,
             print_emf_source: None,
+            print_reference_emf: false,
             svg,
             control_ref: Some(ObjectControlRef::ole(
                 section_index,
@@ -1381,6 +1404,55 @@ pub struct TableNode {
     pub cell_context: Option<CellContext>,
 }
 
+impl TableNode {
+    /// Resolve the model owner for both inline and recursive nested table layout.
+    pub(crate) fn model_address<'a>(
+        &'a self,
+        node: &RenderNode,
+    ) -> Option<(usize, usize, usize, &'a [super::layout::CellPathEntry])> {
+        let section = self.section_index?;
+        let paragraph = self.para_index?;
+        let control = self.control_index?;
+        let Some(context) = &self.cell_context else {
+            return Some((section, paragraph, control, &[]));
+        };
+        if context.in_textbox || context.path.is_empty() {
+            return None;
+        }
+        let (entry, preceding) = context.path.split_last()?;
+        // Recursive block layout adds a placeholder for the nested table itself.
+        // Inline layout keeps the host cell path, even when its indices happen
+        // to equal the placeholder. A direct text run disambiguates that case.
+        let recursive = entry.cell_index == 0
+            && entry.cell_para_index == 0
+            && context.nested_table_meta() == Some((paragraph, control))
+            && !node
+                .children
+                .iter()
+                .filter(|child| matches!(child.node_type, RenderNodeType::TableCell(_)))
+                .any(|cell| has_inline_table_text(cell, context, control));
+        let parents = if recursive { preceding } else { &context.path };
+        Some((section, context.parent_para_index, control, parents))
+    }
+}
+
+fn has_inline_table_text(node: &RenderNode, host: &CellContext, control: usize) -> bool {
+    match &node.node_type {
+        RenderNodeType::Table(_) | RenderNodeType::TextBox => false,
+        RenderNodeType::TextRun(run) => run.cell_context.as_ref().is_some_and(|context| {
+            !context.in_textbox
+                && context.parent_para_index == host.parent_para_index
+                && context.path.split_last().is_some_and(|(leaf, parents)| {
+                    parents == host.path && leaf.control_index == control
+                })
+        }),
+        _ => node
+            .children
+            .iter()
+            .any(|child| has_inline_table_text(child, host, control)),
+    }
+}
+
 /// 표 셀 노드
 #[derive(Debug, Clone, Serialize)]
 pub struct TableCellNode {
@@ -1877,6 +1949,17 @@ pub enum HeaderFooterKind {
 }
 
 impl ImageNode {
+    /// 출력용 바이트를 교체할 때 버릴 원본까지 복제하지 않는다.
+    pub(crate) fn with_data(&self, data: Option<Vec<u8>>) -> Self {
+        Self {
+            data,
+            external_path: self.external_path.clone(),
+            header_footer_ref: self.header_footer_ref.clone(),
+            cell_context: self.cell_context.clone(),
+            ..*self
+        }
+    }
+
     /// 인쇄할 원본이 없는 그림의 편집용 대체 표시다.
     /// #8957의 한컴 2024 Print는 정상 그림과 같은 페이지의 미해결 연결 그림만 비운다.
     /// 경로·배치 공간은 보존하고, 실제 바이트가 공급되면 연결 그림도 정상 인쇄한다.
@@ -2276,6 +2359,8 @@ pub struct PageLayoutContext {
     cell_overlay_nodes: std::collections::HashMap<NodeId, crate::model::shape::TextWrap>,
     /// 기본 글꼴을 쓰는 2020 꼬리말 쪽번호와 논리 아래쪽 여백.
     pub(crate) implicit_print_footer_number: Option<(NodeId, f64)>,
+    /// 화면에서 안내문이 추가 줄을 점유한 글줄. 인쇄는 별도 원본 프레임을 사용한다.
+    pub(crate) editor_guide_lines: std::collections::HashSet<NodeId>,
 }
 
 impl PageLayoutContext {
@@ -2291,6 +2376,7 @@ impl PageLayoutContext {
             vertical_shaping_sidecars: VerticalShapingPageSidecars::default(),
             cell_overlay_nodes: std::collections::HashMap::new(),
             implicit_print_footer_number: None,
+            editor_guide_lines: std::collections::HashSet::new(),
         }
     }
 

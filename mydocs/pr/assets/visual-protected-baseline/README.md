@@ -12,7 +12,7 @@
 
 - [final.tsv](final.tsv): 입력·기준 PDF·backend·페이지별 공식 두 자리 raw 보호값.
 - [manifest.json](manifest.json): 입력/PDF SHA-256·크기·측정 조건·전쪽 수·출처 commit/TSV/열/해시와 중복 제거 내역.
-- TSV SHA-256: `db73d2a0ef0535ee68cb169d99314687166c2edd04c715edd75646d30c377eca`.
+- TSV SHA-256: `4159dd6d767ac9a01de23fb5976d222573f1a56324b72e31fdef31d9c2c5adc2`.
 - 입력 24개, Native/fresh WASM 각 24개 데이터셋·2,632쪽, 총 48개 데이터셋·5,264행.
 - 최초 통합 당시 수용 자료 56개 데이터셋 중 중복 20개를 정리했다. 이전 자료보다 공식 표시값이 낮아진 페이지는 0쪽이다.
 
@@ -25,11 +25,11 @@ HWP와 HWPX는 같은 제목이어도 별도 입력이다. 아래 최저값은 �
 | --- | ---: | ---: | ---: |
 | [agri_vocational_education_report.hwp](<../../../../samples/issue9833/agri_vocational_education_report.hwp>) | 609 | 99.28% | 99.29% |
 | [angle-2400.hwpx](<../issue_8371/angle-narrow/angle-2400.hwpx>) | 1 | 100.00% | 100.00% |
-| [jongbu_law.hwpx](<../legal_hwpx_cellsz_host_line/input/jongbu_law.hwpx>) | 6 | 98.86% | 98.86% |
+| [jongbu_law.hwpx](<../legal_hwpx_cellsz_host_line/input/jongbu_law.hwpx>) | 6 | 98.81% | 98.82% |
 | [2025 행정업무운영 편람(최종).hwp](<../../../../samples/2025 행정업무운영 편람(최종).hwp>) | 383 | 99.97% | 99.96% |
 | [2025 행정업무운영 편람(최종).hwpx](<../../../../samples/2025 행정업무운영 편람(최종).hwpx>) | 383 | 99.97% | 99.96% |
-| [issue2007_nested_cell_pagination_42065.hwp](<../../../../samples/basic/issue2007_nested_cell_pagination_42065.hwp>) | 17 | 98.35% | 98.35% |
-| [hwp3-sample10.hwp](<../../../../samples/hwp3-sample10.hwp>) | 763 | 97.56% | 97.56% |
+| [issue2007_nested_cell_pagination_42065.hwp](<../../../../samples/basic/issue2007_nested_cell_pagination_42065.hwp>) | 17 | 99.61% | 99.82% |
+| [hwp3-sample10.hwp](<../../../../samples/hwp3-sample10.hwp>) | 763 | 99.57% | 99.57% |
 | [hwp3-sample16-hwp5-2022.hwp](<../../../../samples/hwp3-sample16-hwp5-2022.hwp>) | 64 | 99.44% | 99.97% |
 | [hwp3-sample16-hwp5-2024.hwp](<../../../../samples/hwp3-sample16-hwp5-2024.hwp>) | 64 | 99.43% | 99.97% |
 | [hwp3-sample16-hwp5.hwpx](<../../../../samples/hwp3-sample16-hwp5.hwpx>) | 64 | 99.43% | 99.97% |
@@ -316,3 +316,30 @@ PDF에서 이름 없는 Type 3으로 기록된 글자 중 2,492자는 새 PDF에
 ## 2026-12-14 편집·조판 통합의 보호값 상승 반영
 
 코드 `4459c8b62a5f4aae6cf3a7a91b1709bcb2c1bf55`의 Native·fresh WASM 48개 데이터셋 5,264쪽을 같은 조건에서 검사했습니다. 하락·누락은 각각 0쪽이며 상승 2쪽의 공식 표시값을 상향했습니다. 원본과 독립 Print PDF, 비교 조건을 유지했습니다. [전쪽 검증](../integration_render_repair_20261213/protected-validation.json) · [갱신 영수증](updates/integration-render-repair-20261213.json).
+
+## 2026-12-17 기여 PR 10건 통합 보호값 상승
+
+코드 `04c9a39052cf34864d211d4e3edb5f68f77b7e71`에서 48개 데이터셋 5,264행 검증을 완료했다. 하락과 누락은 각각 0행이며 중첩 표 5·8·9쪽, 농업직업교육 보고서 84·312·577쪽의 Native·WASM 12행을 상향했다. [전쪽 검증](../integration_20261217_10442_10453/protected-validation.json) · [변경 영수증](updates/integration-20261217-10442-10453.json).
+
+
+## 2026-12-21 오래된 이슈 13차 보호 기준 상향
+
+동일 원본과 한컴 Print를 대상으로 Native·fresh WASM 5,264행을 검증해 하락·누락 0행, 2행의 상승을 확인했다.
+
+- `agri-vocational` native 196쪽 99.73% → 99.74%.
+- `agri-vocational` wasm 196쪽 99.74% → 99.75%.
+
+[전쪽 검증](../issues-oldest-batch13-20261221/protected-validation.json) · [갱신 영수증](updates/issues-oldest-batch13-20261221.json).
+
+## 2026-12-22 오래된 이슈 15차 보호 기준 상향
+
+동일 원본과 한컴 Print의 Native·fresh WASM 5,264행에서 하락·누락 0행, 농업직업교육 보고서 582쪽의 두 backend 각각 99.98% → 100.00%를 확인했다. [전쪽 검증](../issues-oldest-batch15-20261222/protected-validation.json) · [갱신 영수증](updates/issues-oldest-batch15-20261222.json).
+
+## 2026-12-24 오래된 이슈 28차 보호 기준 상향
+
+동일 원본과 한컴 Print의 Native·fresh WASM 5,264행에서 하락·누락 0행, 2행의 상승을 확인했다.
+
+- `agri-vocational` native 28쪽 99.96% → 100.00%.
+- `agri-vocational` wasm 28쪽 99.96% → 100.00%.
+
+[전쪽 검증](../issues-oldest-batch28-20261224/protected-validation.json) · [갱신 영수증](updates/issues-oldest-batch28-20261224.json).

@@ -1,9 +1,27 @@
 // 검사 유형: 관계형 소스 가드의 위임 분류. PDF 일치율·실물 px 기대값은 비해당이다.
-// 주석 갱신: 2026-12-10 21:27 KST. 직전 변경 cc76150bea (2026-12-08 19:57:54 KST).
+// 주석 갱신: 2026-12-18 10:03 KST.
 /// 무효화하지 않는 `pub fn (&mut self)` 전수 목록 — (파일, 함수, 분류, 근거).
 ///
 /// 파일 경로는 [`SCAN_ROOT`] 기준 상대 경로다. 병합 `devel` 기준 46건(2026-08-30 동결).
 const EXEMPT: &[(&str, &str, Exempt, &str)] = &[
+    (
+        "commands/foreign_paste.rs",
+        "paste_foreign_document_native",
+        Exempt::DelegatesTo("paste_foreign_document_impl"),
+        "외부 문서 붙여넣기를 공통 함수에 위임한다. 공통 함수가 DocInfo 및 대상 구역 원본 스트림을 무효화한다.",
+    ),
+    (
+        "commands/text_editing.rs",
+        "delete_range_in_cell_by_path",
+        Exempt::DelegatesTo("delete_cell_range_by_path"),
+        "글자 축 셀 삭제 공통 함수가 개체 변경·구역 원본 스트림 무효화를 함께 수행한다.",
+    ),
+    (
+        "commands/text_editing.rs",
+        "delete_range_in_cell_by_path_logical_native",
+        Exempt::DelegatesTo("delete_cell_range_by_path"),
+        "논리 캐럿 축 셀 삭제 공통 함수가 개체 변경·구역 원본 스트림 무효화를 함께 수행한다.",
+    ),
     (
         "commands/object_ops/shape.rs",
         "apply_shape_z_order_pairs_native",
@@ -100,6 +118,12 @@ const EXEMPT: &[(&str, &str, Exempt, &str)] = &[
         "insert_picture_in_cell_native",
         Exempt::DelegatesTo("insert_picture_native_anchored"),
         "칸 경로를 검증한 뒤 같은 공통 구현에 칸 문단 앵커로 위임한다(#8556).",
+    ),
+    (
+        "commands/object_ops/picture.rs",
+        "insert_picture_overlay_native",
+        Exempt::DelegatesTo("insert_picture_native_anchored"),
+        "용지 기준 글 앞으로 그림을 넣는 진입점은 동일한 구역 무효화 및 이미지 자원 등록 공통 구현에 위임한다(#10120).",
     ),
     (
         "commands/clipboard.rs",
@@ -581,6 +605,12 @@ const EXEMPT: &[(&str, &str, Exempt, &str)] = &[
         "복사 — `self.clipboard` / `self.paste_cascade_count` 만 변경.",
     ),
     (
+        "commands/clipboard.rs",
+        "copy_table_cell_range_native",
+        Exempt::SessionState,
+        "셀 블록 복사 — 원본 표는 읽고 독립 표를 복제하여 클립보드와 cascade 상태만 변경.",
+    ),
+    (
         "commands/document.rs",
         "begin_batch_native",
         Exempt::SessionState,
@@ -650,7 +680,13 @@ const EXEMPT: &[(&str, &str, Exempt, &str)] = &[
         "commands/picture_transform_journal.rs",
         "capture_picture_transform_native",
         Exempt::SessionState,
-        "[#6806] 그림 common/shape 변환 상태를 복제해 Undo 저널과 ID만 갱신. 원본 문서 IR·구역 raw는 읽기만 한다.",
+        "[#6806] 그림 변환과 필요한 본문 줄 상태를 복제해 Undo 저널과 ID만 갱신. 원본 문서 IR·구역 raw는 읽기만 한다.",
+    ),
+    (
+        "commands/picture_transform_journal.rs",
+        "seal_picture_transform_native",
+        Exempt::SessionState,
+        "[#6806] 본문 줄을 변경하지 않고 그림 변환 저널의 저장 범위만 축소한다.",
     ),
     (
         "commands/picture_transform_journal.rs",
@@ -816,6 +852,12 @@ const EXEMPT: &[(&str, &str, Exempt, &str)] = &[
         "create_table_native",
         Exempt::DelegatesTo("create_table_with_options_native"),
         "[#5819] 기본 옵션을 전달하는 래퍼. 공통 표 생성 함수가 구역 raw_stream을 무효화한다.",
+    ),
+    (
+        "commands/object_ops/table.rs",
+        "create_table_with_options_native",
+        Exempt::DelegatesTo("create_block_table"),
+        "행 높이 없이 부르는 래퍼. 행 높이까지 받는 공통 생성 함수가 구역 raw_stream을 무효화한다.",
     ),
     (
         "commands/table_ops.rs",
@@ -1062,6 +1104,30 @@ const EXEMPT: &[(&str, &str, Exempt, &str)] = &[
         "add_bookmark_at_native",
         Exempt::DelegatesTo("bookmark_edited"),
         "보통 책갈피를 넣은 뒤 주소 공통 후처리에 맡긴다. 그 helper가 구역 raw_stream을 비우고 다시 조판한다(바탕쪽은 구역 정의도 옮긴다).",
+    ),
+    (
+        "queries/bookmark_query.rs",
+        "insert_index_mark_native",
+        Exempt::DelegatesTo("insert_index_mark_by_path_native"),
+        "본문 색인 삽입을 경로 공통 편집으로 위임한다.",
+    ),
+    (
+        "queries/bookmark_query.rs",
+        "insert_index_mark_by_path_native",
+        Exempt::DelegatesTo("bookmark_edited"),
+        "색인 삽입 뒤 공통 편집 후처리가 구역 raw_stream을 비우고 다시 조판한다.",
+    ),
+    (
+        "queries/bookmark_query.rs",
+        "remove_index_mark_native",
+        Exempt::DelegatesTo("remove_index_mark_by_path_native"),
+        "본문 색인 삭제를 경로 공통 편집으로 위임한다.",
+    ),
+    (
+        "queries/bookmark_query.rs",
+        "remove_index_mark_by_path_native",
+        Exempt::DelegatesTo("bookmark_edited"),
+        "색인 삭제 뒤 공통 편집 후처리가 구역 raw_stream을 비우고 다시 조판한다.",
     ),
     (
         "queries/bookmark_query.rs",

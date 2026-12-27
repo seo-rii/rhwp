@@ -750,6 +750,32 @@ impl TypesetState {
         Ok(false)
     }
 
+    /// 표의 바로 앞 조각이 첫 조각인가. 확정된 단에서 가장 최근 조각만 본다.
+    pub(super) fn previous_table_fragment_is_opening(
+        &self,
+        para_idx: usize,
+        table_control: usize,
+    ) -> bool {
+        self.data
+            .pages
+            .iter()
+            .rev()
+            .flat_map(|page| page.column_contents.iter().rev())
+            .flat_map(|column| column.items.iter().rev())
+            .find_map(|item| match item {
+                PageItem::PartialTable {
+                    para_index,
+                    control_index,
+                    is_continuation,
+                    ..
+                } if *para_index == para_idx && *control_index == table_control => {
+                    Some(!*is_continuation)
+                }
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
     /// 단/쪽 전환 뒤 현재 페이지에 항목을 추가하고 기존 우선순위대로 높이를 반영한다.
     pub(super) fn commit_table_host_shape(
         &mut self,
@@ -915,7 +941,25 @@ impl TypesetState {
             control_index: ctrl_idx,
         });
         lanes.place(Some(ctrl_idx), x_start, x_end, raw_top, reserved_height);
-        self.data.current_height = self.data.current_height.max(lanes.max_bottom());
+        let flow_end = match resolved {
+            Some(frame)
+                if matches!(
+                    frame.flow,
+                    crate::renderer::float_placement::ParagraphFloatFlow::ComputedEmptyHost { .. }
+                ) =>
+            {
+                frame.paragraph_end(self.data.current_height, 0.0)
+            }
+            _ => lanes.max_bottom(),
+        };
+        self.data.current_height = self.data.current_height.max(flow_end);
+    }
+
+    pub(super) fn opens_deferred_table_page(&self, index: usize) -> bool {
+        self.data
+            .deferred_table_controls
+            .first()
+            .is_some_and(|item| item.before_break == Some(index))
     }
 
     pub(super) fn has_deferred_table_controls(&self) -> bool {
@@ -943,7 +987,10 @@ impl TypesetState {
             current_height: self.data.current_height,
             base_column_height: self.base_available_height(),
             vpos_page_base: self.data.vpos_page_base,
+            vpos_col_anchor: self.data.vpos_col_anchor,
             current_items: &self.data.current_items,
+            carried_frame: !self.data.page_start_stored_frames.is_empty()
+                && self.data.current_height > 0.0,
         }
     }
 

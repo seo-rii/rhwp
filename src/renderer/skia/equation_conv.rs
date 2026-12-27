@@ -383,12 +383,18 @@ fn render_box(
             op_x,
             op_y,
             op_baseline,
+            source_glyph,
             ..
         } => {
             let is_integral = is_integral_symbol(symbol);
             // 생산 단계에서 확정한 표시 글자 크기와 원점을 소비한다.
             let op_fs = *op_font_size;
-            if is_integral {
+            if let Some(glyph) = crate::renderer::equation::hancom_glyphs::available_operator_glyph(
+                source_glyph.as_deref(),
+                Some(&|family, ch| source_face_covers(fonts, family, ch)),
+            ) {
+                render_box(canvas, fonts, glyph, x, y, color, fs, false, false);
+            } else if is_integral {
                 // Task #1317: 적분 기호는 stroke path 로 렌더(geom SSOT).
                 draw_integral(canvas, x + op_x, y + op_y, fs, color);
             } else {
@@ -594,7 +600,31 @@ fn render_box(
             negation,
             outline,
         } => {
-            render_box(canvas, fonts, body, x, y, color, fs, italic, bold);
+            // PDF에서는 본체가 추출 가능한 문자로 남아야 한다.
+            let variable = fonts
+                .pdf_fonts
+                .is_none()
+                .then(|| {
+                    crate::renderer::equation::hancom_glyphs::accented_variable_outline(
+                        *kind,
+                        body,
+                        bold,
+                        &|family, glyph| source_face_covers(fonts, family, glyph),
+                    )
+                })
+                .flatten();
+            if let Some(commands) = variable {
+                super::equation_glyph::draw_outline(
+                    canvas,
+                    &commands,
+                    x + body.x,
+                    y + body.y,
+                    color,
+                    None,
+                );
+            } else {
+                render_box(canvas, fonts, body, x, y, color, fs, italic, bold);
+            }
             if let Some(commands) = outline {
                 super::equation_glyph::draw_outline(canvas, commands, x, y, color, None);
             } else if *kind == DecoKind::StrikeThrough {

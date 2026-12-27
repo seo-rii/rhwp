@@ -210,9 +210,9 @@ fn memo_author(field: &Field) -> String {
 }
 
 fn memo_date(field: &Field) -> Option<String> {
-    parameter_string(field, "CreateDateTime")
+    crate::model::memo_time::utc_date(&field.command)
+        .or_else(|| parameter_string(field, "CreateDateTime"))
         .or_else(|| parameter_string(field, "Date"))
-        .or_else(|| crate::model::memo_time::date(&field.command))
 }
 
 fn parameter_string(field: &Field, name: &str) -> Option<String> {
@@ -667,6 +667,8 @@ pub(crate) fn delete_text_at_keeping_memos(
 }
 
 fn drop_memo_control_fallback(para: &mut Paragraph, control_idx: usize) {
+    // 자리는 메모를 빼기 전에 센다. 뺀 뒤에는 메모가 쓰던 빈 슬롯이 다음 컨트롤의 것으로 세어진다.
+    let mut positions = para.control_text_positions();
     para.field_ranges
         .retain(|range| range.control_idx != control_idx);
     for range in &mut para.field_ranges {
@@ -676,11 +678,13 @@ fn drop_memo_control_fallback(para: &mut Paragraph, control_idx: usize) {
     }
     if control_idx < para.controls.len() {
         para.controls.remove(control_idx);
+        if control_idx < positions.len() {
+            positions.remove(control_idx);
+        }
     }
     if control_idx < para.ctrl_data_records.len() {
         para.ctrl_data_records.remove(control_idx);
     }
-    let positions = para.control_text_positions();
     para.rebuild_char_offsets(&positions);
     para.invalidate_layout_inputs();
 }
@@ -697,6 +701,13 @@ pub(crate) fn drop_memo_fields(paragraphs: &mut [Paragraph]) {
                 .map(|ctrl| matches!(ctrl, Control::Field(field) if is_memo_field(field)))
                 .collect();
             if remove.iter().any(|drop| *drop) {
+                // 자리는 메모를 빼기 전에 센다(`drop_memo_control_fallback` 과 같은 이유).
+                let positions: Vec<usize> = para
+                    .control_text_positions()
+                    .into_iter()
+                    .zip(&remove)
+                    .filter_map(|(position, drop)| (!*drop).then_some(position))
+                    .collect();
                 let old_controls = std::mem::take(&mut para.controls);
                 let old_records = std::mem::take(&mut para.ctrl_data_records);
                 let mut index_map = vec![None; old_controls.len()];
@@ -720,7 +731,6 @@ pub(crate) fn drop_memo_fields(paragraphs: &mut [Paragraph]) {
                         Some(range)
                     })
                     .collect();
-                let positions = para.control_text_positions();
                 para.rebuild_char_offsets(&positions);
                 para.invalidate_layout_inputs();
             }
@@ -1252,14 +1262,16 @@ impl DocumentCore {
         end_char_idx: usize,
         json: &str,
     ) -> Result<String, MemoError> {
-        let (author, text) = parse_memo_input(json)?;
-        self.insert_memo_at(
+        let (author, text, time) = parse_memo_input(json)?;
+        self.insert_memo_at_checked(
             section_idx,
             para_idx,
             start_char_idx,
             end_char_idx,
             &author,
             &text,
+            time,
+            true,
         )
     }
 
@@ -1274,10 +1286,10 @@ impl DocumentCore {
         end_char_idx: usize,
         json: &str,
     ) -> Result<String, MemoError> {
-        let (author, text) = parse_memo_input(json)?;
+        let (author, text, time) = parse_memo_input(json)?;
         let path = Self::parse_cell_path(path_json)
             .map_err(|e| MemoError::new(MemoErrorCode::InvalidRange, e.to_string()))?;
-        self.insert_memo_by_path(
+        self.insert_memo_by_path_checked(
             section_idx,
             para_idx,
             &path,
@@ -1285,6 +1297,8 @@ impl DocumentCore {
             end_char_idx,
             &author,
             &text,
+            time,
+            true,
         )
     }
 
@@ -1306,6 +1320,7 @@ impl DocumentCore {
             end_char_idx,
             author,
             text,
+            crate::model::memo_time::now(),
             true,
         )
     }
@@ -1320,6 +1335,7 @@ impl DocumentCore {
         end_char_idx: usize,
         author: &str,
         text: &str,
+        time: u64,
         check_overlap: bool,
     ) -> Result<String, MemoError> {
         if self.document_protected() {
@@ -1346,7 +1362,8 @@ impl DocumentCore {
             .ok_or_else(|| MemoError::invalid_range("문단 위치를 찾을 수 없음"))?
             .clone();
 
-        let mut field = new_memo_field(field_id, number, shape_ref, &author, text, &template)?;
+        let mut field =
+            new_memo_field(field_id, number, shape_ref, &author, text, &template, time)?;
         // A new memo is an editable field like Hancom's (editable + dirty bits).
         field.properties |= 0x8001;
 
@@ -1413,6 +1430,7 @@ impl DocumentCore {
             end_char_idx,
             author,
             text,
+            crate::model::memo_time::now(),
             true,
         )
     }
@@ -1428,6 +1446,7 @@ impl DocumentCore {
         end_char_idx: usize,
         author: &str,
         text: &str,
+        time: u64,
         check_overlap: bool,
     ) -> Result<String, MemoError> {
         if path.is_empty() {
@@ -1455,7 +1474,8 @@ impl DocumentCore {
             .get_cell_paragraph_mut_by_path(section_idx, para_idx, path)
             .map(|para| para.clone())
             .map_err(|_| MemoError::invalid_range("문단 위치를 찾을 수 없음"))?;
-        let mut field = new_memo_field(field_id, number, shape_ref, &author, text, &template)?;
+        let mut field =
+            new_memo_field(field_id, number, shape_ref, &author, text, &template, time)?;
         field.properties |= 0x8001;
 
         {
@@ -1718,7 +1738,7 @@ impl DocumentCore {
         parent_id: u32,
         json: &str,
     ) -> Result<String, MemoError> {
-        let (author, text) = parse_memo_input(json)?;
+        let (author, text, time) = parse_memo_input(json)?;
         let hits = self.memo_hits();
         let parents = self.memo_parent_map(&hits);
         let mut root = parent_id;
@@ -1751,6 +1771,7 @@ impl DocumentCore {
                 end,
                 &author,
                 &text,
+                time,
                 false,
             )?
         } else {
@@ -1763,6 +1784,7 @@ impl DocumentCore {
                 end,
                 &author,
                 &text,
+                time,
                 false,
             )?
         };
@@ -1880,9 +1902,9 @@ fn memo_json(
     )
 }
 
-/// Read the `{author,text}` argument of the insert entries. A missing member is
+/// Read the `{author,text,date?}` argument of the insert entries. A missing member is
 /// empty; anything that is not an object of strings is rejected.
-pub(crate) fn parse_memo_input(json: &str) -> Result<(String, String), MemoError> {
+pub(crate) fn parse_memo_input(json: &str) -> Result<(String, String, u64), MemoError> {
     let invalid = || MemoError::insert_failed("메모 입력은 {author,text} 문자열 객체여야 함");
     let value: serde_json::Value = serde_json::from_str(json).map_err(|_| invalid())?;
     let object = value.as_object().ok_or_else(invalid)?;
@@ -1891,7 +1913,15 @@ pub(crate) fn parse_memo_input(json: &str) -> Result<(String, String), MemoError
         Some(serde_json::Value::String(text)) => Ok(text.clone()),
         Some(_) => Err(invalid()),
     };
-    Ok((member("author")?, member("text")?))
+    let time = match object.get("date") {
+        None => crate::model::memo_time::now(),
+        Some(serde_json::Value::String(date)) => crate::model::memo_time::parse_rfc3339(date)
+            .ok_or_else(|| {
+                MemoError::insert_failed("메모 작성 시각은 유효한 RFC 3339 날짜여야 함")
+            })?,
+        Some(_) => return Err(invalid()),
+    };
+    Ok((member("author")?, member("text")?, time))
 }
 
 /// Trim, drop `/`, `\`, `;` and control characters, cap at 64 UTF-16 units.
@@ -1934,8 +1964,8 @@ fn new_memo_field(
     author: &str,
     text: &str,
     template: &Paragraph,
+    time: u64,
 ) -> Result<Field, MemoError> {
-    let time = crate::model::memo_time::now();
     Ok(Field {
         field_type: FieldType::Memo,
         command: format!(
@@ -1954,6 +1984,7 @@ fn new_memo_field(
         memo_paragraphs: memo_paragraphs_from_text(text, template)?,
         memo_text_direction: None,
         raw_parameters_xml: None,
+        meta_tag: None,
         parameters: Default::default(),
         guide_residue: None,
         hyperlink_format: None,
