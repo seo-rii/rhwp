@@ -4,11 +4,14 @@
 //! preview-excluding offsets using `preedit`; Flutter deltas use this text as
 //! their oldText. Offset conversion never clamps a surrogate or context boundary.
 
+#[path = "ime_paragraph_breaks.rs"]
+mod paragraph_breaks;
+use paragraph_breaks::{is_break, ParagraphBreaks};
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Composition, HistoryEntry, NativeEditOutcome, NativeEditor};
+use super::{Checkpoint, Composition, HistoryEntry, NativeEditOutcome, NativeEditor};
 use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
 use crate::native_host::accessibility::{native_scalar_to_utf16, native_utf16_to_scalar};
 use crate::native_host::commands::{NativeImeContext, NATIVE_IME_CONTEXT_SCALARS};
@@ -133,7 +136,7 @@ impl NativeEditor {
                 .as_deref()
                 .unwrap_or(&composition.original_text);
             check_text_bound(text)?;
-            let start = Self::ordered(&composition.replacement_range).0;
+            let start = composition.replacement_range.ordered().0;
             if !same_text_address(start, &context.position) {
                 return Err(invalid("composition is outside the IME paragraph"));
             }
@@ -264,13 +267,17 @@ impl NativeEditor {
             return Ok(self.outcome(false, false));
         }
 
-        self.edit_transaction(expected.revision, |core| {
+        self.check_edit_ready(expected.revision)?;
+        Self::check_editable_text_span(&self.session.core, &self.selection)?;
+        // Every range in a batch is expressed in this one paragraph.
+        let target = planned[0].0.clone();
+        self.commit_edit_transaction(Some(&target), |core| {
             // Each range refers to the original context. Apply from right to
             // left so earlier scalar offsets remain valid.
             for (range, text) in planned.into_iter().rev() {
                 Self::apply_replacement(core, &range, text)?;
             }
-            Ok(selection)
+            Ok((selection, None))
         })
     }
 
@@ -309,21 +316,21 @@ impl NativeEditor {
             .composition
             .as_ref()
             .expect("validated composition context");
-        let baseline = composition.before;
+        let baseline = composition.before.clone();
         let range = composition.replacement_range.clone();
         let changed = preview != composition.original_text;
         let mutation = replacement.changed;
-        let (_, rollback) = self.ime_transaction(usize::from(mutation), mutation, |core, _| {
-            if mutation {
-                core.restore_snapshot_native(baseline)?;
-                if changed {
-                    Self::apply_replacement(core, &range, &preview)?;
-                }
-            }
-            Ok(())
-        })?;
-        if let Some(rollback) = rollback {
-            self.session.core.discard_snapshot_native(rollback);
+        if mutation {
+            let current = composition
+                .preview_text
+                .clone()
+                .filter(|_| composition.changed);
+            self.replace_preview(
+                &baseline,
+                &range,
+                current,
+                changed.then_some(preview.as_str()),
+            )?;
         }
         self.selection = selected;
         let composition = self
@@ -342,16 +349,18 @@ impl NativeEditor {
         selection: Option<NativeImeUtf16Selection>,
         preedit: Option<NativeImePreedit>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
-        check_input(
-            &replacement.text,
-            preedit
-                .as_ref()
-                .map(|preview| preview.replacement.text.as_str()),
-        )?;
+        let preview_text = preedit.as_ref().map(|p| p.replacement.text.as_str());
+        check_ime_input(&replacement.text, preview_text, true)?;
         let committed = plan_replacement(expected, &expected.context.text, &replacement)?;
-        let committed_selection =
+        let breaks =
+            ParagraphBreaks::parse(&replacement.text, committed.range.anchor.scalar_offset)?;
+        let mut committed_selection =
             plan_selection(expected, &committed.result, selection, committed.end)?;
-        self.check_next_ime_window(expected, &committed.result, &committed_selection, None)?;
+        if let Some(breaks) = &breaks {
+            breaks.project_selection(&mut committed_selection)?;
+        } else {
+            self.check_next_ime_window(expected, &committed.result, &committed_selection, None)?;
+        }
         let baseline = if let Some(composition) = &self.composition {
             let range = scalar_range(
                 &expected.context.text,
@@ -361,7 +370,7 @@ impl NativeEditor {
         } else {
             expected.context.text.clone()
         };
-        let history_changed = committed.result != baseline;
+        let history_changed = breaks.is_some() || committed.result != baseline;
         let restore_baseline =
             !history_changed && self.composition.as_ref().is_some_and(|value| value.changed);
         let preview = preedit
@@ -381,14 +390,25 @@ impl NativeEditor {
                 )?;
                 let span = replacement.scalars.start..replacement.end;
                 check_preview_selection(expected, &selected, span.clone())?;
-                self.check_next_ime_window(expected, &replacement.result, &selected, Some(span))?;
-                Ok::<_, NativeHostError>(PlannedPreedit {
+                if breaks.is_none() {
+                    self.check_next_ime_window(
+                        expected,
+                        &replacement.result,
+                        &selected,
+                        Some(span),
+                    )?;
+                }
+                let mut preview = PlannedPreedit {
                     range: replacement.range,
                     original,
                     text: preview.replacement.text,
                     selection: selected,
                     changed: replacement.changed,
-                })
+                };
+                if let Some(breaks) = &breaks {
+                    breaks.project_preedit(&mut preview)?;
+                }
+                Ok::<_, NativeHostError>(preview)
             })
             .transpose()?;
         let next_id = if preview.is_some() {
@@ -400,49 +420,75 @@ impl NativeEditor {
         } else {
             None
         };
-        let mutation = committed.changed
+        let mutation = breaks.is_some()
+            || committed.changed
             || restore_baseline
             || preview.as_ref().is_some_and(|value| value.changed);
         let slots =
             usize::from(mutation) + usize::from(history_changed) + usize::from(preview.is_some());
-        let old_before = self.composition.as_ref().map(|value| value.before);
+        let old_before = self.composition.as_ref().map(|value| value.before.clone());
+        let target = (!self.has_external_snapshots && breaks.is_none()).then_some(&committed.range);
         let undo_selection = self
             .composition
             .as_ref()
             .map(|value| value.selection_before.clone())
             .unwrap_or_else(|| self.selection.clone());
-        let ((after, preview_before), rollback) =
-            self.ime_transaction(slots, mutation, |core, allocated| {
+        let ((after, preview_before), mut rollback) =
+            self.ime_transaction(slots, mutation, target, |core, allocated| {
                 if restore_baseline {
-                    core.restore_snapshot_native(old_before.expect("restoring composition"))?;
+                    old_before
+                        .as_ref()
+                        .expect("restoring composition")
+                        .restore(core, None)?;
+                } else if let Some(breaks) = &breaks {
+                    breaks.apply(core, &committed.range)?;
+                    check_structured_window(core, &committed_selection, None)?;
                 } else if committed.changed {
                     Self::apply_replacement(core, &committed.range, &replacement.text)?;
                 }
-                let after = history_changed.then(|| retain_snapshot(core, allocated));
-                let preview_before = preview.as_ref().map(|_| retain_snapshot(core, allocated));
+                let after = history_changed.then(|| retain_checkpoint(core, allocated, target));
+                let preview_before = preview.as_ref().map(|next| {
+                    if let Some(Checkpoint::Text(point)) = &after {
+                        if point.covers(&next.range) {
+                            return Checkpoint::Text(point.clone());
+                        }
+                    }
+                    retain_checkpoint(core, allocated, target.map(|_| &next.range))
+                });
                 if let Some(preview) = &preview {
                     if preview.changed {
                         Self::apply_replacement(core, &preview.range, &preview.text)?;
+                    }
+                    if breaks.is_some() {
+                        check_structured_window(core, &preview.selection, Some(preview))?;
                     }
                 }
                 Ok((after, preview_before))
             })?;
         // Every fallible operation precedes publication of editor-owned state.
-        let old = self.composition.take();
+        self.composition = None;
         if history_changed {
+            let before = match old_before {
+                Some(point @ Checkpoint::Text(_)) if breaks.is_some() => rollback
+                    .take()
+                    .expect("break has a rollback")
+                    .before_break(point),
+                Some(point) => point,
+                None => rollback.take().expect("changing action baseline"),
+            };
             self.record(HistoryEntry {
-                before: old_before.or(rollback).expect("changing action baseline"),
-                after: after.expect("changing action snapshot"),
+                before,
+                after: after.expect("changing action checkpoint"),
+                after_revision: self.session.revision(),
+                text_section: None,
                 selection_before: undo_selection,
                 selection_after: committed_selection.clone(),
             });
-        } else if let Some(old) = &old {
-            self.session.core.discard_snapshot_native(old.before);
+        } else if let Some(prior) = old_before {
+            self.release_checkpoint(&prior);
         }
         if let Some(rollback) = rollback {
-            if old_before.is_some() || !history_changed {
-                self.session.core.discard_snapshot_native(rollback);
-            }
+            self.release_checkpoint(&rollback);
         }
         self.selection = committed_selection.clone();
         if let Some(preview) = preview {
@@ -476,26 +522,15 @@ impl NativeEditor {
             .checked_sub(expected.context.text.chars().count())
             .and_then(|value| value.checked_add(result.chars().count()))
             .ok_or_else(|| limit("IME paragraph length overflow"))?;
-        if u32::try_from(length).is_err() {
-            return Err(limit("IME paragraph exceeds native scalar addresses"));
-        }
-        let start =
-            (selection.focus.scalar_offset as usize).saturating_sub(NATIVE_IME_CONTEXT_SCALARS / 2);
-        let end = length.min(start.saturating_add(NATIVE_IME_CONTEXT_SCALARS));
-        let contains = |offset: u32| (start..=end).contains(&(offset as usize));
-        if !contains(selection.anchor.scalar_offset) || !contains(selection.focus.scalar_offset) {
-            return Err(limit(
-                "resulting IME selection exceeds the next bounded context",
-            ));
-        }
-        if let Some(preview) = preview {
-            if !contains(native_position(expected, preview.start)?.scalar_offset)
-                || !contains(native_position(expected, preview.end)?.scalar_offset)
-            {
-                return Err(limit("resulting preedit exceeds the next bounded context"));
-            }
-        }
-        Ok(())
+        let preview = preview
+            .map(|span| {
+                Ok::<_, NativeHostError>((
+                    native_position(expected, span.start)?.scalar_offset,
+                    native_position(expected, span.end)?.scalar_offset,
+                ))
+            })
+            .transpose()?;
+        validate_ime_window(length, selection, preview)
     }
 
     /// The core event log remains append-only, matching edit_transaction. Only
@@ -505,13 +540,14 @@ impl NativeEditor {
         &mut self,
         snapshot_slots: usize,
         mutation: bool,
+        target: Option<&NativeTextSelection>,
         edit: impl FnOnce(&mut DocumentCore, &mut Vec<u32>) -> Result<T, NativeHostError>,
-    ) -> Result<(T, Option<u32>), NativeHostError> {
+    ) -> Result<(T, Option<Checkpoint>), NativeHostError> {
         self.check_snapshot_slots(snapshot_slots)?;
         if mutation {
             self.check_mutation_capacity()?;
         }
-        let rollback = mutation.then(|| self.session.core.save_snapshot_native());
+        let rollback = mutation.then(|| Checkpoint::capture(&mut self.session.core, target));
         let mut allocated = Vec::new();
         let result = edit(&mut self.session.core, &mut allocated).and_then(|result| {
             if mutation {
@@ -526,7 +562,7 @@ impl NativeEditor {
                     self.session.core.discard_snapshot_native(snapshot);
                 }
                 Err(match rollback {
-                    Some(snapshot) => self.rollback_and_discard(snapshot, error),
+                    Some(point) => self.rollback_and_release(point, error),
                     None => error,
                 })
             }
@@ -534,10 +570,16 @@ impl NativeEditor {
     }
 }
 
-fn retain_snapshot(core: &mut DocumentCore, allocated: &mut Vec<u32>) -> u32 {
-    let id = core.save_snapshot_native();
-    allocated.push(id);
-    id
+fn retain_checkpoint(
+    core: &mut DocumentCore,
+    allocated: &mut Vec<u32>,
+    target: Option<&NativeTextSelection>,
+) -> Checkpoint {
+    let point = Checkpoint::capture(core, target);
+    if let Some(id) = point.snapshot() {
+        allocated.push(id);
+    }
+    point
 }
 
 fn same_text_address(a: &NativeTextPosition, b: &NativeTextPosition) -> bool {
@@ -553,7 +595,7 @@ fn same_paragraph(selection: &NativeTextSelection) -> Result<(), NativeHostError
     Ok(())
 }
 
-fn check_text_bound(text: &str) -> Result<(), NativeHostError> {
+pub(super) fn check_text_bound(text: &str) -> Result<(), NativeHostError> {
     if text.len() > MAX_IME_EDIT_BYTES || text.chars().count() > MAX_IME_EDIT_SCALARS {
         return Err(limit("IME text exceeds the bounded input limit"));
     }
@@ -561,16 +603,24 @@ fn check_text_bound(text: &str) -> Result<(), NativeHostError> {
 }
 
 fn check_input(text: &str, preview: Option<&str>) -> Result<(), NativeHostError> {
+    check_ime_input(text, preview, false)
+}
+
+fn check_ime_input(
+    text: &str,
+    preview: Option<&str>,
+    allow_breaks: bool,
+) -> Result<(), NativeHostError> {
     if text.len().saturating_add(preview.map_or(0, str::len)) > MAX_IME_EDIT_BYTES {
         return Err(limit(
             "combined IME commit and preedit exceed the input limit",
         ));
     }
     check_text_bound(text)?;
-    NativeEditor::validate_text(text)?;
+    validate_ime_characters(text, allow_breaks)?;
     if let Some(preview) = preview {
         check_text_bound(preview)?;
-        NativeEditor::validate_text(preview)?;
+        validate_ime_characters(preview, false)?;
         if text.len() + preview.len() > MAX_IME_EDIT_BYTES
             || text.chars().count() + preview.chars().count() > MAX_IME_EDIT_SCALARS
         {
@@ -578,6 +628,69 @@ fn check_input(text: &str, preview: Option<&str>) -> Result<(), NativeHostError>
                 "combined IME commit and preedit exceed the input limit",
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_ime_characters(text: &str, allow_breaks: bool) -> Result<(), NativeHostError> {
+    if text.chars().any(|c| {
+        if is_break(c) {
+            !allow_breaks
+        } else {
+            c.is_control() && c != '\t'
+        }
+    }) {
+        return Err(NativeHostError::Unsupported(
+            "unsupported control character or paragraph break in IME text".into(),
+        ));
+    }
+    Ok(())
+}
+
+// A structural commit creates new paragraphs. Validate the actual leaf inside
+// the transaction so an out-of-window selection rolls back the entire edit.
+fn check_structured_window(
+    core: &DocumentCore,
+    selection: &NativeTextSelection,
+    preview: Option<&PlannedPreedit>,
+) -> Result<(), NativeHostError> {
+    let length = core
+        .native_text_paragraph(&selection.focus)?
+        .text
+        .chars()
+        .count();
+    let preview = preview
+        .map(|p| {
+            Ok::<_, NativeHostError>((
+                p.range.anchor.scalar_offset,
+                NativeEditor::replacement_end(&p.range, &p.text)?
+                    .focus
+                    .scalar_offset,
+            ))
+        })
+        .transpose()?;
+    validate_ime_window(length, selection, preview)
+}
+
+fn validate_ime_window(
+    length: usize,
+    selection: &NativeTextSelection,
+    preview: Option<(u32, u32)>,
+) -> Result<(), NativeHostError> {
+    if u32::try_from(length).is_err() {
+        return Err(limit("IME paragraph exceeds native scalar addresses"));
+    }
+    let start =
+        (selection.focus.scalar_offset as usize).saturating_sub(NATIVE_IME_CONTEXT_SCALARS / 2);
+    let window = start..=length.min(start.saturating_add(NATIVE_IME_CONTEXT_SCALARS));
+    let contains = |point: u32| window.contains(&(point as usize));
+    if !contains(selection.anchor.scalar_offset) || !contains(selection.focus.scalar_offset) {
+        return Err(limit(
+            "resulting IME selection exceeds the next bounded context",
+        ));
+    }
+    if preview.is_some_and(|(start, end)| !contains(start) || !contains(end)) {
+        return Err(limit("resulting preedit exceeds the next bounded context"));
     }
     Ok(())
 }

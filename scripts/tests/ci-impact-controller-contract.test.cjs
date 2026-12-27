@@ -21,9 +21,9 @@ const pull = () => ({ number: 123, state: 'open', commits: 2, created_at: '2026-
   user: { login: 'edwardkim' }, base: { ref: 'devel', sha: BASE, repo: clone(repository) },
   head: { sha: HEAD, ref: 'topic', repo: clone(repository) } });
 
-function scriptAt(marker) {
-  assert.equal(controller.split(marker).length, 2, 'unique workflow step: ' + marker);
-  const section = controller.split(marker)[1];
+function scriptAt(marker, workflow = controller) {
+  assert.equal(workflow.split(marker).length, 2, 'unique workflow step: ' + marker);
+  const section = workflow.split(marker)[1];
   assert.ok(section.includes('script: |'), 'inline script missing');
   const lines = [];
   for (const line of section.split('script: |')[1].split('\n').slice(1)) {
@@ -75,6 +75,7 @@ async function executeWorkerTail(config, change = () => {}) {
   let failure;
   try {
     await vm.runInNewContext('(async () => {\n' + script.join('\n') + '\n})()', {
+      process: { env: { TRUSTED_CLASSIFIER_CHECKOUT: 'failure' } },
       context: { eventName: 'pull_request', repo: { owner: 'edwardkim', repo: 'rhwp' },
         payload: { pull_request: pr } },
       core: { setOutput: (key, value) => { outputs[key] = String(value); },
@@ -310,20 +311,181 @@ const auditContext = (linked = [{ number: 123, base: { ref: 'devel' } }]) => ({ 
   eventName: 'workflow_run', payload: { workflow_run: { id: 789, event: 'pull_request',
     head_sha: HEAD, head_branch: 'topic', head_repository: clone(repository), pull_requests: linked } } });
 
-test('actual job condition skips known non-devel PRs and non-PR runs', () => {
-  const condition = controller.split('    if: >-\n')[1].split('    runs-on:')[0].trim();
-  assert.ok(condition.startsWith('${{') && condition.endsWith('}}'));
+function evaluateJobExpression(value, ctx) {
+  assert.ok(value.startsWith('${{') && value.endsWith('}}'));
   // Only the workflow's property lookups are adapted. The Boolean expression itself is executed.
-  const expression = condition.slice(3, -2).replace(/github(?:\.[a-zA-Z_]\w*|\[\d+\])+/g,
+  const expression = value.slice(3, -2).replace(/github(?:\.[a-zA-Z_]\w*|\[\d+\])+/g,
     (key) => 'lookup(' + JSON.stringify(key) + ')');
-  const evaluate = (ctx) => Boolean(vm.runInNewContext(expression, { lookup: (key) => {
-    const values = { github: { event_name: ctx.eventName, event: ctx.payload } };
-    return key.replace(/\[(\d+)\]/g, '.$1').split('.').reduce((value, part) => value?.[part], values) ?? null;
-  } }));
+  return vm.runInNewContext(expression, {
+    always: () => true,
+    needs: { preflight: { outputs: {} } },
+    lookup: (key) => {
+      const values = { github: { event_name: ctx.eventName, event: ctx.payload } };
+      return key.replace(/\[(\d+)\]/g, '.$1').split('.').reduce((value, part) => value?.[part], values) ?? null;
+    },
+  });
+}
+
+test('PR entry jobs and unconditional aggregates skip Draft but allow Ready and manual runs', () => {
+  const jobs = {
+    'ci.yml': ['trusted_postmerge_reuse', 'build-and-test'],
+    'codeql.yml': ['trusted_postmerge_reuse', 'analyze'],
+    'proptest-roundtrip.yml': ['trusted_postmerge_reuse'],
+    'adapter-diff.yml': ['trusted_postmerge_reuse'],
+    'render-diff.yml': ['preflight'],
+    'skill-router-gate.yml': ['gate'],
+  };
+  for (const [name, jobIds] of Object.entries(jobs)) {
+    const workflow = readWorkflow(name);
+    const triggers = workflow.split('  pull_request:\n')[1].split(/\n  [a-z_]+:/)[0];
+    assert.match(triggers, /types: \[[^\n]*\bready_for_review\b[^\n]*\bconverted_to_draft\b/);
+    assert.match(workflow, /group: [^\n]*\$\{\{ github\.ref \}\}/);
+    for (const jobId of jobIds) {
+      const job = workflow.split('\n  ' + jobId + ':\n')[1].split(/\n  [\w-]+:\n/)[0];
+      const condition = job.match(/^    if: (.+)$/m)[1];
+      for (const action of ['opened', 'reopened', 'synchronize', 'converted_to_draft']) {
+        assert.equal(evaluateJobExpression(condition, {
+          eventName: 'pull_request', payload: { action, pull_request: { ...pull(), draft: true } },
+        }), false, name + ':' + jobId + ':' + action);
+      }
+      for (const action of ['ready_for_review', 'synchronize']) {
+        assert.equal(evaluateJobExpression(condition, {
+          eventName: 'pull_request', payload: { action, pull_request: { ...pull(), draft: false } },
+        }), true, name + ':' + jobId + ':' + action);
+      }
+      assert.equal(evaluateJobExpression(condition, { eventName: 'workflow_dispatch', payload: {} }), true);
+    }
+  }
+});
+
+
+const skillWorkflow = readWorkflow('skill-router-gate.yml');
+const skillGateSteps = [
+  'Gate new skill (3×)', 'Route unit tests', 'Skill-router gate tests',
+  'Catalog route tests', 'Author-skill unit tests', 'Catalog sync',
+  'Probe unit tests', 'Precommit path tests',
+];
+
+async function evaluateSkillTail(change = {}) {
+  const pr = pull();
+  pr.draft = false;
+  pr.base.repo.id = pr.head.repo.id = 1234;
+  const candidate = 'c'.repeat(40);
+  const olderCandidate = 'd'.repeat(40);
+  const files = [{ filename: 'mydocs/pr/archive.md', status: 'added' }];
+  const commits = {
+    [HEAD]: { sha: HEAD, parents: [{ sha: candidate }], files },
+    [candidate]: { sha: candidate, parents: [{ sha: olderCandidate }], files },
+  };
+  const run = {
+    id: 789, run_attempt: 1, name: 'Skill router gate', path: '.github/workflows/skill-router-gate.yml',
+    event: 'pull_request', head_sha: candidate, head_branch: pr.head.ref, head_repository: pr.head.repo,
+    created_at: '2026-09-15T00:00:00Z', status: 'completed', conclusion: 'success', pull_requests: [],
+  };
+  const job = {
+    name: 'Skill router gate', run_id: run.id, run_attempt: run.run_attempt,
+    head_sha: run.head_sha, status: 'completed', conclusion: 'success',
+    steps: skillGateSteps.map(name => ({ name, status: 'completed', conclusion: 'success' })),
+  };
+  const outputs = {};
+  const inspected = [];
+  const github = { rest: { repos: {}, actions: {}, pulls: {} } };
+  github.rest.repos.getContent = async ({ ref }) => {
+    assert.equal(ref, BASE);
+    return { data: { type: 'file', encoding: 'base64', content: fs.readFileSync(path.join(root, 'scripts/ci-impact-policy.cjs')).toString('base64') } };
+  };
+  github.rest.actions.listWorkflowRuns = async ({ head_sha }) => {
+    inspected.push(head_sha);
+    if (change.apiError) throw new Error('rate limit');
+    if (change.noRuns) return [];
+    if (head_sha === candidate) return [{ ...run, ...change.run }];
+    if (change.reusedParent && head_sha === olderCandidate) {
+      return [{ ...run, id: 790, head_sha, created_at: '2026-09-14T02:00:00Z' }];
+    }
+    return [];
+  };
+  github.rest.actions.listJobsForWorkflowRun = async ({ run_id }) => {
+    if (run_id === 790) return [{ ...job, run_id, head_sha: olderCandidate }];
+    return [{
+      ...job, ...change.job,
+      steps: change.reusedParent ? job.steps.map(step => ({ ...step, conclusion: 'skipped' })) : job.steps,
+    }];
+  };
+  github.rest.pulls.list = async () => change.branchPulls ?? [pr];
+  github.paginate = (method, parameters) => method(parameters);
+  github.paginate.iterator = async function* (_method, { ref }) {
+    const commit = commits[ref];
+    if (commit) yield { data: ref === HEAD ? { ...commit, ...change.commit } : commit };
+  };
+  const source = scriptAt('      - name: Find a successful Skill router run for the review-only tail', skillWorkflow);
+  const script = vm.runInNewContext('(async (context, github, core, require, Buffer) => {\n' + source + '\n})');
+  const summary = { addRaw: () => summary, write: async () => {} };
+  const core = { setOutput: (key, value) => { outputs[key] = value; }, summary, info() {} };
+  await script({ ...context(), eventName: change.eventName ?? 'pull_request',
+    payload: { pull_request: { ...pr, ...change.pull } } }, github, core, require, Buffer);
+  return { reuse: outputs.reuse, inspected };
+}
+
+test('Skill router fast-pass checks a real successful inspection and skips checkout and tests', async () => {
+  assert.equal((await evaluateSkillTail()).reuse, 'true');
+  assert.equal((await evaluateSkillTail({ reusedParent: true })).reuse, 'true');
+  for (const name of ['Check out Skill router validation inputs', 'Set up Python 3.12', ...skillGateSteps]) {
+    assert.ok(skillWorkflow.includes(`      - name: ${name}\n        if: \${{ steps.review_tail.outputs.reuse != 'true' }}`), name);
+  }
+});
+
+test('Skill router runs fully when changes or workflow evidence cannot prove safe reuse', async () => {
+  for (const change of [
+    { commit: { files: [{ filename: '.claude/skills/catalog.md', status: 'modified' }] } },
+    { commit: { files: [{ filename: 'mydocs/renamed.md', previous_filename: 'tools/skill_router/gate.py', status: 'renamed' }] } },
+    { commit: { parents: [{ sha: HEAD }, { sha: BASE }] } },
+    { noRuns: true },
+    { run: { status: 'in_progress', conclusion: null } },
+    { run: { conclusion: 'failure' } },
+    { run: { pull_requests: [{ number: 456, base: { ref: 'devel', sha: BASE }, head: { ref: 'topic' } }] } },
+    { run: { created_at: '2026-09-13T00:00:00Z' } },
+    { branchPulls: [pull(), { ...pull(), number: 456 }] },
+    { job: { run_attempt: 2 } },
+    { job: { conclusion: 'skipped' } },
+    { pull: { head: { ...pull().head, repo: { id: 5678, full_name: 'someone/rhwp' } } } },
+  ]) {
+    assert.equal((await evaluateSkillTail(change)).reuse, undefined, JSON.stringify(change));
+  }
+  await assert.rejects(evaluateSkillTail({ apiError: true }), /rate limit/);
+  assert.match(skillWorkflow, /id: review_tail\n[^\n]*\n        continue-on-error: true/);
+});
+
+test('Skill router Draft skips the job and manual runs do not classify a review tail', async () => {
+  assert.equal((await evaluateSkillTail({ pull: { draft: true } })).inspected.length, 0);
+  assert.equal((await evaluateSkillTail({ eventName: 'workflow_dispatch' })).inspected.length, 0);
+  const name = skillWorkflow.match(/^    name: (.+)$/m)[1];
+  assert.equal(evaluateJobExpression(name, {
+    eventName: 'pull_request', payload: { pull_request: { draft: true } },
+  }), 'Draft Skill router gate');
+});
+
+test('Draft cannot post a skipped check under the Ready branch protection name', () => {
+  const job = readWorkflow('ci.yml').split('\n  build-and-test:\n')[1];
+  const name = job.match(/^    name: (.+)$/m)[1];
+  const event = draft => ({ eventName: 'pull_request', payload: { pull_request: { draft } } });
+  assert.equal(evaluateJobExpression(name, event(true)), 'Draft Build & Test');
+  assert.equal(evaluateJobExpression(name, event(false)), 'Build & Test');
+  assert.equal(evaluateJobExpression(name, { eventName: 'workflow_dispatch', payload: {} }), 'Build & Test');
+});
+
+test('actual controller job condition skips Draft, skipped completions and irrelevant PRs', () => {
+  const condition = controller.split('    if: >-\n')[1].split('    runs-on:')[0].trim();
+  const evaluate = (ctx) => Boolean(evaluateJobExpression(condition, ctx));
   assert.equal(evaluate(context()), true);
+  const draft = context(); draft.payload.pull_request.draft = true;
+  assert.equal(evaluate(draft), false);
+  draft.payload.action = 'ready_for_review'; draft.payload.pull_request.draft = false;
+  assert.equal(evaluate(draft), true);
   const main = context(); main.payload.pull_request.base.ref = 'main';
   assert.equal(evaluate(main), false);
   assert.equal(evaluate(auditContext()), true);
+  const skipped = auditContext(); skipped.payload.workflow_run.conclusion = 'skipped';
+  assert.equal(evaluate(skipped), false);
   assert.equal(evaluate(auditContext([{ number: 123, base: { ref: 'main' } }])), false);
   assert.equal(evaluate(auditContext([{ number: 123, base: { ref: 'release' } }])), false);
   assert.equal(evaluate(auditContext([])), true, 'missing fork linkage needs live resolution');
@@ -412,6 +574,21 @@ test('resolve accepts an exact open devel PR', async () => {
   assert.equal(result.outputs.active, 'true');
   assert.equal(result.outputs.base_ref, 'devel');
 });
+test('both controller paths stop at an exact live Draft PR and resume on Ready', async () => {
+  const live = { ...pull(), draft: true };
+  for (const ctx of [context(), auditContext(), auditContext([])]) {
+    const result = await execute(resolveScript, ctx, { live, candidates: [live] });
+    assert.equal(result.outputs.active, 'false');
+    assert.equal(result.outputs.scope_reason, 'draft-pr');
+    assert.ok(!result.calls.includes('permission'));
+  }
+  const ready = context();
+  ready.payload.action = 'ready_for_review';
+  ready.payload.pull_request.draft = false;
+  const result = await execute(resolveScript, ready, { live: { ...live, draft: false } });
+  assert.equal(result.outputs.active, 'true');
+  assert.equal(result.outputs.head_sha, HEAD);
+});
 test('resolve rejects retarget, stale and incomplete identity before permission lookup', async () => {
   const mutations = [(p) => { p.base.ref = 'main'; }, (p) => { p.state = 'closed'; },
     (p) => { p.head.sha = 'c'.repeat(40); }, (p) => { p.head.ref = 'other'; },
@@ -477,11 +654,11 @@ test('non-PR completed workflows cannot activate an audit', async () => {
 test('API failure cannot publish or synthesize an active identity', async () => {
   await assert.rejects(execute(resolveScript, context(), { apiError: true }), /mock API failure/);
 });
-test('publish rejects retarget, base advancement, head or repository changes and closed PR', async () => {
+test('publish rejects retarget, base advancement, head or repository changes and closed or Draft PR', async () => {
   for (const mutate of [(p) => { p.base.ref = 'main'; }, (p) => { p.base.sha = 'c'.repeat(40); },
     (p) => { p.base.repo.full_name = 'other/repo'; }, (p) => { p.head.sha = 'c'.repeat(40); },
     (p) => { p.head.repo.full_name = 'other/repo'; }, (p) => { p.head.ref = 'other'; },
-    (p) => { p.state = 'closed'; }]) {
+    (p) => { p.state = 'closed'; }, (p) => { p.draft = true; }]) {
     const live = pull(); mutate(live);
     const result = await execute(publishScript, context(), { live, env: publishEnv() });
     assert.equal(result.posted.length, 0, JSON.stringify(live));
@@ -582,7 +759,7 @@ test('actual completion audit keeps unresolved listing absent without fabricatin
 });
 
 test('actual completion audit does not poll workflows excluded by path policy', async () => {
-  const { calls } = await executeCollection({ files: [{ filename: 'README.md', status: 'modified' }], missingLists: 10 });
+  const { calls } = await executeCollection({ files: [{ filename: 'CHANGELOG.md', status: 'modified' }], missingLists: 10 });
   assert.equal(calls.lists, 1); assert.equal(calls.sleeps, 0);
 });
 
@@ -599,7 +776,7 @@ test('actual completion audit returns present running or failed workflows withou
 
 // #8267: run each real workflow preflight with a complete PR file list.
 for (const workflow of ['ci.yml', 'codeql.yml', 'render-diff.yml', 'adapter-diff.yml', 'proptest-roundtrip.yml']) {
-  test(`#8267 ${workflow}: root instruction documents fast-pass; source and rename do not`, async () => {
+  test(`${workflow}: root review documents fast-pass; source and rename do not`, async () => {
     const lines = readWorkflow(workflow).split('          script: |\n')[1].split('\n');
     const script = [];
     for (const line of lines) {
@@ -607,16 +784,24 @@ for (const workflow of ['ci.yml', 'codeql.yml', 'render-diff.yml', 'adapter-diff
       script.push(line.slice(12));
     }
     const { isAllowedReviewFile, selectReviewOnlyCandidate, workflowRunExpected } = require('../ci-impact-policy.cjs');
-    for (const filename of ['AGENTS.md', 'CLAUDE.md']) {
+    for (const [filename, expectedWorkflows] of [
+      ['AGENTS.md', ['CI', 'CodeQL', 'Render Diff']],
+      ['CLAUDE.md', ['CI', 'CodeQL', 'Render Diff']],
+      ['README.md', ['CI']],
+      ['README_EN.md', ['CI']],
+    ]) {
       for (const check of ['CI', 'CodeQL', 'Render Diff']) {
-        assert.equal(workflowRunExpected(check, [{ filename, status: 'modified' }]), true);
+        assert.equal(workflowRunExpected(check, [{ filename, status: 'modified' }]), expectedWorkflows.includes(check), `${filename}: ${check}`);
       }
       for (const [files, accepted] of [
         [[{ filename, status: 'modified' }], true],
         [[{ filename, status: 'added' }], true],
+        [[{ filename, status: 'modified' }, { filename: 'mydocs/pr/readme-review.md', status: 'added' }], true],
+        [[{ filename: 'README.md', status: 'modified' }, { filename: 'README_EN.md', status: 'modified' }], true],
         [[{ filename, status: 'modified' }, { filename: 'src/lib.rs', status: 'modified' }], false],
         [[{ filename, status: 'removed' }], false],
         [[{ filename, previous_filename: 'src/lib.rs', status: 'renamed' }], false],
+        [[{ filename: 'mydocs/renamed.md', previous_filename: filename, status: 'renamed' }], false],
         [[{ filename: `tools/${filename}`, status: 'modified' }], false],
       ]) {
         const outputs = {}, errors = [];

@@ -127,6 +127,8 @@ function makeWasm({ body = '', cell = '', objects = [], ranges = [], cellRanges 
   return {
     doc,
     fragments,
+    getParagraphCount: () => 1,
+    getControlTextPositions: () => doc.objects.map(() => 0),
     getParagraphLength: () => [...doc.body].length,
     getLogicalLength: () => [...doc.body].length + doc.objects.length,
     logicalToTextOffset: (_s, _p, off) => logicalPosition(off).scalar,
@@ -149,6 +151,10 @@ function makeWasm({ body = '', cell = '', objects = [], ranges = [], cellRanges 
     insertTextInCellDeferredPagination: (_s, _pp, _ci, _cei, _cpi, off, t) => {
       editCell(off, 0, [...t]);
       return cellResult(off + [...t].length);
+    },
+    deleteTextInCellDeferredPagination: (_s, _pp, _ci, _cei, _cpi, off, n) => {
+      editCell(off, n, []);
+      return cellResult(off);
     },
     replaceTextInCellDeferredPagination: (_s, _pp, _ci, _cei, _cpi, off, del, t) => {
       editCell(off, del, [...t]);
@@ -341,7 +347,7 @@ scenario('2. 삽입 모드는 그대로 끼워 넣는다', () => {
   const wasm = makeWasm({ body: 'abcd' });
   makeHandler(wasm, bodyPos(0), { insertMode: true }).type('XY');
   assert.equal(wasm.doc.body, 'XYabcd');
-  assert.equal(wasm.fragments.size, 0, '삽입 모드는 문단 조각을 잡지 않는다');
+  assert.equal(wasm.fragments.size, 1, '삽입 모드는 저장된 줄 배치를 되돌릴 첫 조각 하나만 잡는다');
 });
 
 scenario('3. 문단 끝에서는 덮을 글자가 없어 삽입한다', () => {
@@ -386,6 +392,137 @@ scenario('6. IME 조합: 음절마다 한 글자를 한 번만 덮고, 한 번�
   h.undo();
   assert.equal(wasm.doc.body, 'abcd', '조합 입력도 일반 입력처럼 한 번에 되돌아가야 한다');
   assert.equal(wasm.fragments.size, 0, '병합된 조합의 문단 조각도 모두 정리돼야 한다');
+});
+
+scenario('받침 이동과 동일 음절 확정은 글자·캐럿·이력을 보존하며 중복 쓰기를 하지 않는다', () => {
+  const wasm = makeWasm({ body: '앞뒤' });
+  const h = makeHandler(wasm, bodyPos(1), { insertMode: true });
+  const replace = h.replaceTextAtRaw;
+  const writes = [];
+  h.replaceTextAtRaw = (pos, del, value) => {
+    writes.push(value);
+    return replace(pos, del, value);
+  };
+  h.compose('ㄱ', '가', '간', '가', '가');
+  h.compose('ㄴ', '나', '나');
+  h.compose('나', '나');
+  assert.deepEqual(writes, ['ㄱ', '가', '간', '가', 'ㄴ', '나', '나']);
+  assert.equal(wasm.doc.body, '앞가나나뒤');
+  assert.equal(h.cursor.getPosition().charOffset, 4);
+  h.undo();
+  assert.equal(wasm.doc.body, '앞뒤');
+  h.redo();
+  assert.equal(wasm.doc.body, '앞가나나뒤');
+});
+
+// #10395: 입력창과 IME 이벤트가 서로 다른 값을 전할 수 있다.
+function composeHangul(h, value, data, final) {
+  const listener = InputHandler.prototype;
+  listener.onCompositionStart.call(h);
+  for (const [raw, update] of [['ㅎ', 'ㅎ'], [value, data]]) {
+    h.textarea.value = raw;
+    listener.onInput.call(h, { inputType: 'insertCompositionText', isComposing: true, data: update });
+  }
+  const preview = h._lastCompositionText;
+  listener.onCompositionEnd.call(h, { data: final });
+  return preview;
+}
+
+scenario('한글 조합 중 또는 확정 시 받은 완성 음절을 본문과 셀에 한 번 기록한다', () => {
+  for (const [key, pos] of [['body', bodyPos], ['cell', cellPos]]) {
+    for (const [value, data, final, preview, expected] of [
+      ['ㅏ', '하', '하', '하', '하'],
+      ['ㅏ', 'ㅏ', '하', 'ㅏ', '하'],
+      ['ㅘ', '황', '황', '황', '황'],
+      ['ㅏ', 'ㅏ', 'ㅏ', 'ㅏ', 'ㅏ'],
+      ['ㅏ', '허', '허', 'ㅏ', 'ㅏ'],
+      ['ㅏ', '하나', '하나', 'ㅏ', 'ㅏ'],
+      ['하', '하', '하', '하', '하'],
+    ]) {
+      const wasm = makeWasm({ [key]: '앞뒤' });
+      const h = makeHandler(wasm, pos(1), { insertMode: true });
+      assert.equal(composeHangul(h, value, data, final), preview);
+      assert.equal(wasm.doc[key], '앞' + expected + '뒤');
+      assert.equal(h.cursor.getPosition().charOffset, 2);
+      h.undo();
+      assert.equal(wasm.doc[key], '앞뒤');
+      assert.equal(h.history.canUndo(), false);
+      h.redo();
+      assert.equal(wasm.doc[key], '앞' + expected + '뒤');
+    }
+  }
+});
+
+scenario('확정 이벤트의 뒤늦은 음절로 다른 위치나 이미 바뀐 글자를 덮지 않는다', () => {
+  for (const changed of ['section', 'cell', 'external', 'cancel', 'protected']) {
+    const wasm = makeWasm({ cell: '뒤' });
+    const h = makeHandler(wasm, cellPos(0), { insertMode: true });
+    text.onCompositionStart.call(h);
+    h.input('ㅏ');
+    if (changed === 'section') h.cursor.moveTo({ ...cellPos(1), sectionIndex: 1 });
+    if (changed === 'cell') h.cursor.moveTo({ ...cellPos(1), cellIndex: 1 });
+    if (changed === 'external') wasm.replaceTextInCellDeferredPagination(0, 0, 0, 0, 0, 0, 1, '새');
+    if (changed === 'cancel') h.input('');
+    if (changed === 'protected') h.canDeleteTextInFormMode = () => false;
+    InputHandler.prototype.onCompositionEnd.call(h, { data: '하' });
+    const expected = changed === 'cancel' ? '' : changed === 'external' ? '새' : 'ㅏ';
+    assert.equal(wasm.doc.cell, expected + '뒤', changed);
+    if (changed === 'protected') assert.equal(h._lastComposedText, 'ㅏ');
+  }
+});
+
+scenario('확정 시 교체 실패는 원래 모음 뒤에 새 음절을 덧붙이지 않는다', () => {
+  const wasm = makeWasm({ cell: '앞뒤' });
+  const h = makeHandler(wasm, cellPos(1), { insertMode: true });
+  text.onCompositionStart.call(h);
+  h.input('ㅏ');
+  const replace = h.replaceTextAtRaw;
+  let attempts = 0;
+  h.replaceTextAtRaw = (...args) => {
+    if (++attempts === 1) throw new Error('교체 거절');
+    return replace(...args);
+  };
+  InputHandler.prototype.onCompositionEnd.call(h, { data: '하' });
+  assert.equal(wasm.doc.cell, '앞ㅏ뒤');
+  assert.equal(attempts, 1);
+  h.undo();
+  assert.equal(wasm.doc.cell, '앞뒤');
+  h.redo();
+  assert.equal(wasm.doc.cell, '앞ㅏ뒤');
+});
+
+scenario('표 셀은 같은 조합의 반복만 건너뛰고 받침 이동과 다음 같은 음절은 반영한다', () => {
+  const wasm = makeWasm({ cell: '앞뒤' });
+  const h = makeHandler(wasm, cellPos(1), { insertMode: true });
+  const writes = [];
+  const replace = h.replaceTextAtRaw;
+  h.replaceTextAtRaw = (pos, count, value) => {
+    writes.push(value);
+    return replace(pos, count, value);
+  };
+  h.compose('ㄱ', '가', '간', '가', '가');
+  h.compose('나', '나');
+  h.compose('나', '나');
+  assert.deepEqual(writes, ['ㄱ', '가', '간', '가', '나', '나']);
+  assert.equal(wasm.doc.cell, '앞가나나뒤');
+  assert.equal(h.cursor.getPosition().charOffset, 4);
+  h.undo();
+  assert.equal(wasm.doc.cell, '앞뒤');
+  h.redo();
+  assert.equal(wasm.doc.cell, '앞가나나뒤');
+});
+
+scenario('중복 IME 이벤트 사이 문서가 바뀌었으면 실제 조합 범위를 다시 갱신한다', () => {
+  const wasm = makeWasm({ body: '뒤' });
+  const h = makeHandler(wasm, bodyPos(0), { insertMode: true });
+  text.onCompositionStart.call(h);
+  h.input('가');
+  wasm.replaceBodyTextLocal(0, 0, 0, 1, 'A');
+  h.input('가');
+  text.onCompositionEnd.call(h);
+  assert.equal(wasm.doc.body, '가뒤');
+  h.undo();
+  assert.equal(wasm.doc.body, '뒤');
 });
 
 scenario('7. 조합 취소: 덮었던 글자를 되살리고 아무것도 기록하지 않는다', () => {

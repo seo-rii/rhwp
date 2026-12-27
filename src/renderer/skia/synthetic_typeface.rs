@@ -1,14 +1,26 @@
-use super::line_replay::floor_stroke_to_device;
+use super::{cache::BoundedCache, line_replay::floor_stroke_to_device};
+use crate::renderer::font_paths::{MAX_NATIVE_CUSTOM_FONT_BYTES, MAX_NATIVE_CUSTOM_FONT_FILES};
 use skia_safe::{
     font_arguments::VariationPosition, Canvas, Data, Font, FontArguments, FontMgr, Paint, Point,
     Typeface,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SyntheticStyle {
+    Weight,
+    Slant,
+}
+
+#[derive(Clone)]
+enum PhysicalFace {
+    Original,
+    Reopened(Typeface),
+}
 
 thread_local! {
-    static UNEMBOLDENED_TYPEFACES: RefCell<HashMap<u32, Option<Typeface>>> = RefCell::new(HashMap::new());
-    static UNOBLIQUED_TYPEFACES: RefCell<HashMap<u32, Option<Typeface>>> = RefCell::new(HashMap::new());
+    static PHYSICAL_FACES: RefCell<BoundedCache<Option<PhysicalFace>, (u32, SyntheticStyle)>> =
+        RefCell::new(BoundedCache::new(MAX_NATIVE_CUSTOM_FONT_FILES, MAX_NATIVE_CUSTOM_FONT_BYTES as usize));
 }
 
 /// 합성 굵기는 장치 격자에 맞춘 글자 mask 대신 원 프로그램의 윤곽선을 채우고 그린다.
@@ -20,6 +32,7 @@ pub(super) fn draw_synthetic_bold_paths(
     origin: (f32, f32),
     paint: &Paint,
     raster_target: bool,
+    pdf_source: Option<&str>,
 ) -> bool {
     let mut path_font = font.clone();
     path_font.set_hinting(skia_safe::FontHinting::None);
@@ -47,7 +60,7 @@ pub(super) fn draw_synthetic_bold_paths(
         floor_stroke_to_device(canvas, &mut stroke, true);
         (fill, stroke)
     });
-    for (path, position) in paths.iter().zip(positions) {
+    for (path, position) in paths.iter().zip(&positions) {
         canvas.save();
         canvas.translate((position.x, position.y));
         if let Some((fill, stroke)) = &raster_paints {
@@ -59,24 +72,60 @@ pub(super) fn draw_synthetic_bold_paths(
         }
         canvas.restore();
     }
+    if let Some(source) = pdf_source {
+        // The painted paths have no text mapping. Keep the original cluster
+        // (including compatibility substitutions) at the same absolute positions.
+        // No text is added on the fallback path, where draw_str owns it.
+        let mut invisible = Paint::default();
+        invisible.set_alpha(0);
+        canvas.draw_glyphs_utf8(
+            &glyphs,
+            &positions,
+            &vec![0; glyphs.len()],
+            source,
+            (0.0, 0.0),
+            &path_font,
+            &invisible,
+        );
+    }
     true
 }
 
 /// 시스템의 합성 weight를 제거하되 같은 font program·collection·가변 축을 보존한다.
 /// 실제 Bold 또는 판정 근거가 없는 프로그램은 변경하지 않는다.
 pub(super) fn unemboldened_typeface(font_mgr: &FontMgr, typeface: &Typeface) -> Option<Typeface> {
-    UNEMBOLDENED_TYPEFACES.with(|cache| {
-        let id = typeface.unique_id();
-        if let Some(cached) = cache.borrow().get(&id) {
-            return cached.clone();
+    physical_face(font_mgr, typeface, SyntheticStyle::Weight)
+}
+
+fn physical_face(
+    font_mgr: &FontMgr,
+    typeface: &Typeface,
+    style: SyntheticStyle,
+) -> Option<Typeface> {
+    let key = (typeface.unique_id(), style);
+    PHYSICAL_FACES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let resolved = cache.get(key).unwrap_or_else(|| {
+            let prepared = match style {
+                SyntheticStyle::Weight => regular_program_typeface(font_mgr, typeface),
+                SyntheticStyle::Slant => physical_upright_typeface(font_mgr, typeface),
+            };
+            let bytes = prepared.as_ref().map_or(0, |(_, bytes)| *bytes);
+            let face = prepared.map(|(face, _)| face);
+            cache.insert(key, face.clone(), bytes);
+            face
+        });
+        match resolved? {
+            PhysicalFace::Original => Some(typeface.clone()),
+            PhysicalFace::Reopened(face) => Some(face),
         }
-        let result = regular_program_typeface(font_mgr, typeface);
-        cache.borrow_mut().insert(id, result.clone());
-        result
     })
 }
 
-fn regular_program_typeface(font_mgr: &FontMgr, typeface: &Typeface) -> Option<Typeface> {
+fn regular_program_typeface(
+    font_mgr: &FontMgr,
+    typeface: &Typeface,
+) -> Option<(PhysicalFace, usize)> {
     let coordinates = typeface.variation_design_position().unwrap_or_default();
     let weight = coordinates
         .iter()
@@ -85,7 +134,7 @@ fn regular_program_typeface(font_mgr: &FontMgr, typeface: &Typeface) -> Option<T
         return None;
     }
     if *typeface.font_style().weight() < 600 {
-        return Some(typeface.clone());
+        return Some((PhysicalFace::Original, 0));
     }
     let mut os2 = [0; 6];
     if typeface.get_table_data(u32::from_be_bytes(*b"OS/2"), &mut os2) != os2.len() {
@@ -114,7 +163,7 @@ fn regular_program_typeface(font_mgr: &FontMgr, typeface: &Typeface) -> Option<T
     if regular.font_style().slant() != typeface.font_style().slant() {
         return None;
     }
-    Some(regular)
+    Some((PhysicalFace::Reopened(regular), bytes.len()))
 }
 
 /// fontconfig가 일반 프로그램에 붙인 가상 slant를 paint의 합성 shear와 구분한다.
@@ -123,18 +172,13 @@ pub(super) fn unobliqued_typeface(font_mgr: &FontMgr, typeface: &Typeface) -> Op
     if typeface.font_style().slant() == skia_safe::font_style::Slant::Upright {
         return None;
     }
-    UNOBLIQUED_TYPEFACES.with(|cache| {
-        let id = typeface.unique_id();
-        if let Some(cached) = cache.borrow().get(&id) {
-            return cached.clone();
-        }
-        let result = physical_upright_typeface(font_mgr, typeface);
-        cache.borrow_mut().insert(id, result.clone());
-        result
-    })
+    physical_face(font_mgr, typeface, SyntheticStyle::Slant)
 }
 
-fn physical_upright_typeface(font_mgr: &FontMgr, typeface: &Typeface) -> Option<Typeface> {
+fn physical_upright_typeface(
+    font_mgr: &FontMgr,
+    typeface: &Typeface,
+) -> Option<(PhysicalFace, usize)> {
     let coordinates = typeface.variation_design_position().unwrap_or_default();
     if coordinates.iter().any(|coordinate| {
         (coordinate.axis == u32::from_be_bytes(*b"ital").into()
@@ -156,5 +200,6 @@ fn physical_upright_typeface(font_mgr: &FontMgr, typeface: &Typeface) -> Option<
         arguments.set_collection_index(index as usize);
         physical = physical.clone_with_arguments(&arguments)?;
     }
-    (physical.font_style().slant() == skia_safe::font_style::Slant::Upright).then_some(physical)
+    (physical.font_style().slant() == skia_safe::font_style::Slant::Upright)
+        .then_some((PhysicalFace::Reopened(physical), bytes.len()))
 }

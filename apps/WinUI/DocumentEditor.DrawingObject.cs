@@ -71,8 +71,10 @@ public sealed partial class DocumentEditor
     {
         if (editorInfo is { Editing: true } active && active.Target == context.Page.Target)
             return;
-        var address = details.Address;
-        var start = details.TextStart ?? new TextPosition(address.Section, address.Paragraph, 0, address.CellPath ?? []);
+        // An inline shape's host paragraph need not contain any scalar caret.
+        // The subsequent object command uses the exact shape address.
+        var start = details.TextStart ?? (await worker.GetPageSetupAsync(context.Page, token)).StartPosition
+            ?? throw new InvalidOperationException("도형 편집을 시작할 수 있는 문서 위치가 없습니다.");
         editorInfo = await worker.BeginEditAsync(context.Page.Target, new TextSelection(start, start), token);
     }
 

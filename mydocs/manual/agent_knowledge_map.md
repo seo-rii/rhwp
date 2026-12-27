@@ -158,6 +158,7 @@ IR·provenance·plan 네 축을 한 번에 조립하고, 빠진 축은 `missingA
 |---|---|---|---|
 | 두 문서 IR 차이 | `ir-diff --json` (`hwp_ir_diff`) | `identical`·`diffCount`·`categories`·`pageCountA`·`pageCountB` | [ir-diff 매뉴얼](ir_diff_command.md) |
 | 라운드트립 시각 회귀 | `render-diff --json` (`hwp_render_diff`) | `status`·`maxDisp`·`regression` | [CLI 매뉴얼](cli_commands.md) §render-diff |
+| 렌더·편집 비용 비교 | `bench --json` (`hwp_bench`) | `samples[].timings`·`unavailable`·`work` | [CLI 매뉴얼](cli_commands.md) §bench |
 | 조판 결과 덤프 | `dump-pages --json` | `pages[].columns[].items[]` | [dump 매뉴얼](dump_command.md) |
 | IR 모양 코드 생성 | `export-ir-schema --json` | `schema`·`definitionCount` | [CLI 매뉴얼](cli_commands.md) |
 | 명령 표면 코드 생성 | `export-capabilities-schema --json` | `schema`·`mcpSchema` | 같은 문서 |
@@ -238,20 +239,9 @@ IR·provenance·plan 네 축을 한 번에 조립하고, 빠진 축은 `missingA
 | [9 — 폴더 문서 대량 추출·변환](recipes/09_bulk_extract_convert.md) | 폴더 단위 메타·본문·표 데이터 추출과 일괄 변환 | `batch info`·`batch export-text`·`batch extract-data`·`batch convert` |
 | [10 — 배포 전 보안 점검 스윕](recipes/10_security_sweep_before_share.md) | 송신 전 은닉·주입·유니코드 기만·개인정보 재검사 | `inspect hidden-text`·`inspect injection`·`inspect unicode`·`edit redact`·`edit sanitize` |
 
-### 1-3-2. Gym 과제를 풀거나 벤치마크를 감사하려는가
+### 1-3-2. 기존 Gym 주소를 사용하는 경우
 
-먼저 참가자와 메인테이너 감사 역할을 분리한다. 참가자는 기준풀이 `reference/`를 읽지
-않고 task를 스스로 수행한다. 메인테이너 감사는 exact source·runner·binary 신원을 고정한
-뒤 양성 기준풀이, 음성 판별력, 경로 필요성을 각각 판정한다.
-
-| 역할 | 첫 문서 | 운영 정본 |
-| --- | --- | --- |
-| Gym 참가자 | [Gym 참가자 안내](../../gym/README.md) | [Gym 범위 AI 에이전트 지침](../../gym/AGENTS.md)의 참가자 모드 |
-| 인간 개발자·메인테이너 | [Gym 벤치마크 수동 운영 매뉴얼](gym_benchmark_operations.md) | 개별 [`gym/docs/`](../../gym/docs/) 도구 규약 |
-| AI 메인테이너·감사자 | [Gym 범위 AI 에이전트 지침](../../gym/AGENTS.md) | [Gym 벤치마크 수동 운영 매뉴얼](gym_benchmark_operations.md) |
-
-Gym은 에이전트 능력 벤치마크다. 결과만으로 한컴 조판 동등성이나 제품 릴리스 적합성을
-판정하지 않는다.
+MCP `rhwp://docs/gym`에서 [운영 종료 안내와 이전 자료](gym_optional_tool.md)를 확인할 수 있다.
 
 ### 1-4. 다른 언어에서 쓰려는가 — 기계 스키마 사용
 
@@ -326,10 +316,9 @@ Gym은 에이전트 능력 벤치마크다. 결과만으로 한컴 조판 동등
 `edit set-cell` 은 `oldText` 때문에 `untrustedContent:true`,
 `edit fill-fields`·`replace-text` 는 `false` 다(실측).
 
-### 2-2. 전수 사전 — 346개 필드
+### 2-2. 전수 사전 — 353개 필드
 
-`capabilities` 의 `recordFields` 고유 **338개**와 그 밖의 실측·참조 필드를 합친
-346개다. `등장 명령` 은 자기서술
+`capabilities` 의 `recordFields`와 그 밖의 실측·참조 필드를 합친 목록이다. `등장 명령` 은 자기서술
 기준이며, 실제 봉투에는 조건부로 더 실리는 필드가 있다(§2-5).
 
 #### 신원·스키마
@@ -520,6 +509,7 @@ Gym은 에이전트 능력 벤치마크다. 결과만으로 한컴 조판 동등
 | `changedPages` | number[]\|null | **재조판 후 0 기준으로 바뀐 쪽.** `null` = 확정 불가(전체를 봐야 한다). dry-run 은 항상 `null` | `edit` 3종·`csv-to-table`·`run` |
 | `verify` | object\|null | `{identical,diffCount}` 자기검증 결과. `--verify` 를 주지 않으면 **`null`** (실측) | `run`·`export-hwpx`·`csv-to-table`·`convert`·`edit` |
 | `verifyPages` | object\|null | 쪽 수 대조 결과. `--verify-pages` 없으면 `null` | `export-hwpx`·`convert` |
+| `imageAssets` | object\|null | HWPX 그림 참조의 내장 자산 존재·외부 참조·빈 참조 개수 및 미해결 ID 목록 또는 `error`. `--verify` 없으면 `null` | `export-hwpx` |
 | `replacedCount` | number | 치환 건수. **0 이면 출력 파일을 만들지 않는다** | `edit replace-text` |
 | `overflow` | array | 넘침 보고. 빈 배열이면 안 넘쳤다. **채우기를 막지 않는다** | `edit set-cell`·`edit insert-image` |
 | `inPlace` | bool | 원본을 덮어썼나 | `edit redact` |
@@ -848,6 +838,16 @@ Gym은 에이전트 능력 벤치마크다. 결과만으로 한컴 조판 동등
 |---|---|---|---|
 | `respectVposReset` | bool | `LINE_SEG vpos=0` 리셋을 쪽 경계로 봤나 | `dump-pages` |
 
+#### 단계별 성능 측정 (`bench`)
+
+| 필드 | 타입 | 의미 | 등장 명령 |
+|---|---|---|---|
+| `metric` / `unit` | string | 측정 시간의 통계량 `median`과 단위 `ms` | `bench` |
+| `iterations` / `warmups` | number | 측정한 회차 수와 통계에서 제외한 워밍업 수 | `bench` |
+| `nativeSkia` | bool | Native Skia 단계가 활성화된 빌드인가 | `bench` |
+| `note` | string | 동일 환경에서의 비교 지침과 조판 시간 추정식 | `bench` |
+| `samples` | array | 입력 파일별 측정 결과(§2-3) | `bench` |
+
 ### 2-3. 중첩 원소 사전 — 배열 안쪽 모양
 
 전수 사전이 `matches`·`items` 처럼 배열 이름까지만 준다. **인용·좌표·판정은 원소
@@ -1013,6 +1013,13 @@ Gym은 에이전트 능력 벤치마크다. 결과만으로 한컴 조판 동등
 `pages[].columns[].items[].textPreview` 가 문서 파생이다. 조판 진단용이며 본문
 추출 용도로 쓰지 않는다.
 
+#### `bench`·`hwp_bench` — `samples[]`
+
+`source`, `inputBytes`, `hwpxBytes`, `pageCount`는 입력 경로와 두 파일 크기, 쪽 수다.
+`position`은 편집할 본문 위치, `timings`는 단계별 시간과 기본 네 단계 합계다.
+`unavailable`은 미측정 사유, `work[]`는 워밍업을 뺀 회차별 작업 횟수다.
+[CLI 매뉴얼](cli_commands.md)의 `bench --json` 절에 단계별 측정 범위가 있다.
+
 ### 2-4. `null` 사전 — 없는 값과 "모르겠다"를 구별한다
 
 | 필드 | `null` 일 때의 뜻 | 어떻게 대응하나 |
@@ -1024,6 +1031,8 @@ Gym은 에이전트 능력 벤치마크다. 결과만으로 한컴 조판 동등
 | `items[].normalized` | 값을 **추정하지 않겠다**는 선언(두 자리 연도, 한글 수사) | `raw` 를 사람이 판단 |
 | `highestConfidence` | 주입 신호가 0건 | `clean:true` 와 함께 읽는다 |
 | `sourceB` | `render-diff` 자기 라운드트립 모드 | `via` 로 경유 형식 확인 |
+| `samples[].position` | 지원하는 본문 위치 없음 | `hitTest`와 `insertText`를 제외한다 |
+| `samples[].timings`의 단계 값 | 해당 단계 미측정 | `samples[].unavailable`에서 단계 이름으로 사유를 확인한다 |
 | `pageFilter` | `-p` 없이 전 쪽을 봤다 | 그대로 |
 | `profile` | 프로필 필터를 걸지 않았다(`capabilities --mcp` 기본) | 필요하면 `--profile` |
 | `occurrence` | 치환 순번을 지정하지 않았다(전건 치환) | `replacedCount` 로 규모 확인 |
@@ -1162,6 +1171,8 @@ exit 3 ↔ `isError:false` + `identical:false`. 상세는
 `csv-to-table`·`extract-pages`·`search`·`extract-data`·`fields`·`explain`·`inspect`·
 `convert`·`build-from-ingest`·`thumbnail`·`edit`·`batch`·`scan`·`dump-pages`·
 `ir-diff`·`verify`·`render-diff`·`layout-anomaly`.
+
+`bench --json`은 여러 입력을 한 객체의 `samples`에 담는다. `bench --batch`는 폴더를 재귀 탐색한다.
 
 **batch 로도 도는 축 9개** — `export-text`·`info`·`export-structure`·`export-tables`·
 `fields`·`search`·`extract-data`·`convert`·`fill`. 이 중 파일을 쓰는 축은
@@ -1304,6 +1315,7 @@ exit 3 ↔ `isError:false` + `identical:false`. 상세는
 | `hwp_export_plan_schema` | `export-plan-schema --json` | (없음) |
 | `hwp_render_diff` | `render-diff --json` | `path` |
 | `hwp_layout_anomaly` | `layout-anomaly --json` | `path`,`page`,`strict`,`overflowTolerance`,`overlapTolerance`,`types`,`batch` |
+| `hwp_bench` | `bench --json` | `path` |
 | `hwp_export_ir_schema` | `export-ir-schema --json` | (없음) |
 | `hwp_export_capabilities_schema` | `export-capabilities-schema --json` | (없음) |
 | `hwp_export_provenance_map` | `export-provenance-map --json` | (없음) |
@@ -1405,6 +1417,7 @@ tracked `tests/**/*_contract.rs` **85개**가 있다. 표면을 고칠 때 **어
 | 테스트 | 고정하는 계약 |
 |---|---|
 | `cli_json_contract.rs` | `--json` stdout 순수성·`schemaVersion`·batch NDJSON (#3237/#3238) + 드리프트 가드 |
+| `issue_10231_bench_stages.rs` | 렌더·편집 단계의 측정 여부, 입력 보존과 실패 처리 |
 | `batch_axes_contract.rs` | batch 신규 축(search·export-tables·fields) 레코드 = 단건 봉투와 같은 스키마 (#3346) |
 | `batch_fill_contract.rs` | `batch fill` 메일머지 — 행 순서·이름 충돌 회피·dry-run |
 | `provenance_contract.rs` | `untrustedContent`/`untrustedFields` 표지 — **선언을 믿지 않고** 실제 문서 토큰이 봉투에 나타나는지 본다 |
