@@ -9,6 +9,8 @@ use crate::model::image::ImageEffect;
 use crate::paint::{ResolvedImageKind, ResolvedImagePayload};
 use crate::renderer::render_tree::ImageNode;
 
+pub(super) const MIN_JPEG_RGB_BYTES: usize = 4000;
+
 /// 기본 Print 압축의 고색수 품질 판정은 원본 팔레트와 요청 품질을 소비한다.
 /// 사전 RGB555 변환이나 다른 인코더 진입점이 이 판정을 대신하지 않는다.
 pub(super) fn quality_for_palette(quality: u8, source_colors: usize) -> u8 {
@@ -82,11 +84,14 @@ pub(crate) fn print_device_image_payload(
     width_points: f64,
     logical_size_points: (f64, f64),
     in_shape_group: bool,
+    print_png_rgb555: Option<bool>,
 ) -> Option<ResolvedImagePayload> {
     // 묶음의 원본 그림은 자식 창이 아니라 전체 자원을 Print에 싣는 독립 계약이다.
     // 묶음 재생의 clip·행렬은 기존 경로를 보존한다.
     if !in_shape_group {
-        if let Some(payload) = super::print_bitmap_window::payload(image, width_points, None) {
+        if let Some(payload) =
+            super::print_bitmap_window::payload(image, width_points, print_png_rgb555)
+        {
             return Some(payload);
         }
     }
@@ -131,6 +136,25 @@ pub(crate) fn print_device_image_payload(
     if !header.is_within_decode_limits() {
         return None;
     }
+    // 500dpi JFIF 원본 전체는 검증한 2024 Print에서 원본 RGB로 압축된다.
+    // 96·150dpi 원본의 RGB555 전달과 잘린 창·도형 묶음의 경로는 유지한다.
+    if has_print_jfif_density(source)
+        && !in_shape_group
+        && image.content_inset.is_none()
+        && !image.transform.has_transform()
+        && super::print_window::SourceWindow::for_image(image, header.width, header.height)
+            .is_some_and(|window| window.contained && !window.is_partial())
+    {
+        let quality = requested_quality(width_points, header.width);
+        if let Some(data) = super::print_fill_jpeg::recompress_original_rgb(source, quality) {
+            return Some(ResolvedImagePayload {
+                data,
+                mime: "image/jpeg",
+                kind: ResolvedImageKind::OutputDevice,
+                suppress_effects: false,
+            });
+        }
+    }
     // 색 변환과 압축이 같은 창을 소비하며, 색 전달을 다시 적용하지 않는다.
     let base = super::resolve_image_payload_for_print(image, in_shape_group).unwrap_or_else(|| {
         ResolvedImagePayload {
@@ -169,14 +193,8 @@ pub(crate) fn print_device_image_payload(
             super::print_window::SourceWindow::for_image(image, header.width, header.height)?;
         let (visible, _) =
             super::print_tone::decode_transfer_pixels(source, format, Some(window.bounds))?;
-        let mut colors = HashSet::with_capacity(1025);
-        for pixel in visible.pixels() {
-            colors.insert([pixel[0], pixel[1], pixel[2]]);
-            if colors.len() > 1024 {
-                break;
-            }
-        }
-        quality_for_palette(quality, colors.len())
+        let count = count_colors(visible.pixels().map(|p| [p[0], p[1], p[2]]));
+        quality_for_palette(quality, count)
     } else {
         quality
     };
@@ -197,6 +215,20 @@ pub(crate) fn print_device_image_payload(
     })
 }
 
+fn has_print_jfif_density(source: &[u8]) -> bool {
+    // SOI 다음의 JFIF APP0에서 인치 단위와 두 축의 밀도를 확인한다.
+    let [0xff, 0xd8, 0xff, 0xe0, len_hi, len_lo, b'J', b'F', b'I', b'F', 0, _, _, 1, x_hi, x_lo, y_hi, y_lo, ..] =
+        source
+    else {
+        return false;
+    };
+    let segment_length = usize::from(u16::from_be_bytes([*len_hi, *len_lo]));
+    segment_length >= 16
+        && segment_length <= source.len() - 4
+        && u16::from_be_bytes([*x_hi, *x_lo]) == 500
+        && u16::from_be_bytes([*y_hi, *y_lo]) == 500
+}
+
 fn encode(payload: &ResolvedImagePayload, quality: u8) -> Option<Vec<u8>> {
     let format = match payload.mime {
         "image/png" => image::ImageFormat::Png,
@@ -205,16 +237,33 @@ fn encode(payload: &ResolvedImagePayload, quality: u8) -> Option<Vec<u8>> {
         _ => return None,
     };
     let (rgba, _) = super::print_tone::decode_transfer_pixels(&payload.data, format, None)?;
-    if rgba.as_raw().len() / 4 * 3 < 4000 || rgba.pixels().any(|pixel| pixel[3] != 255) {
+    if rgba.as_raw().len() / 4 * 3 < MIN_JPEG_RGB_BYTES
+        || rgba.pixels().any(|pixel| pixel[3] != 255)
+    {
         return None;
     }
     encode_rgb(image::DynamicImage::ImageRgba8(rgba).to_rgb8(), quality)
 }
 
 pub(super) fn palette_len(rgb: &image::RgbImage) -> usize {
+    palette_len_bytes(rgb.as_raw())
+}
+
+pub(super) fn palette_len_bytes(rgb: &[u8]) -> usize {
+    count_colors(
+        rgb.chunks_exact(3)
+            .map(|pixel| [pixel[0], pixel[1], pixel[2]]),
+    )
+}
+
+fn count_colors(pixels: impl Iterator<Item = [u8; 3]>) -> usize {
     let mut colors = HashSet::with_capacity(1025);
-    for pixel in rgb.pixels() {
-        colors.insert([pixel[0], pixel[1], pixel[2]]);
+    let mut previous = None;
+    for rgb in pixels {
+        if previous.replace(rgb) == Some(rgb) {
+            continue;
+        }
+        colors.insert(rgb);
         if colors.len() > 1024 {
             break;
         }
@@ -228,7 +277,7 @@ pub(super) fn encode_rgb(rgb: image::RgbImage, quality: u8) -> Option<Vec<u8>> {
         u16::try_from(rgb.width()).ok()?,
         u16::try_from(rgb.height()).ok()?,
     );
-    if rgb.as_raw().len() < 4000 || palette_len(&rgb) < 32 {
+    if rgb.as_raw().len() < MIN_JPEG_RGB_BYTES || palette_len(&rgb) < 32 {
         return None;
     }
     let mut data = Vec::new();

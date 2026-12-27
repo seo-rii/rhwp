@@ -40,6 +40,7 @@ pub(crate) fn rasterize(
         .filter_map(|node| Some((node.attribute("id")?, node)))
         .collect::<HashMap<_, _>>();
     let mut edits = Vec::new();
+    super::gray_mask::sampled(&document, frame, matrix, root_matrix, &mut edits)?;
     // 비동기 host는 이 순회에서 모든 자원의 로드를 시작한다. 첫 대기 자원에서
     // 반환하면 사진 수만큼 프레임을 다시 요청해야 하므로 성공한 decode만 모은다.
     let mut decoded_images = HashMap::new();
@@ -83,6 +84,19 @@ pub(crate) fn rasterize(
         return None;
     }
     for node in document.descendants().filter(|node| node.is_element()) {
+        if node.has_tag_name("polygon")
+            && node.attribute("data-rhwp-wmf-cosmetic") == Some("1")
+            && !node.has_attribute("transform")
+        {
+            let unit = 2.0 / (root_matrix[0] + root_matrix[1]);
+            if unit.is_finite() && unit > 0.0 {
+                edits.extend(xml::attributes(
+                    source,
+                    node,
+                    &[("stroke-width", unit.to_string())],
+                )?);
+            }
+        }
         if let Some(marker) = node.attribute(device_coverage::ATTRIBUTE) {
             let sampled = device_coverage::sampled_path(node, marker, matrix, root_matrix)?;
             edits.push((node.range(), sampled));
