@@ -205,7 +205,6 @@ fn open_timings_follow_the_successful_request_and_skip_info_and_cancellation() {
     };
     let open = runtime
         .try_submit(Command::Open {
-            pdf_layout: None,
             replace: None,
             bytes: data.clone(),
             password: None,
@@ -231,7 +230,6 @@ fn open_timings_follow_the_successful_request_and_skip_info_and_cancellation() {
 
     let replace = runtime
         .try_submit(Command::Open {
-            pdf_layout: None,
             replace: Some(initial.target()),
             bytes: data,
             password: None,
@@ -555,7 +553,6 @@ fn open_cancellation_reports_the_outcome_of_document_replacement() {
                 }
             } else {
                 Command::Open {
-                    pdf_layout: None,
                     replace: Some(target),
                     bytes: bytes.clone(),
                     password: None,

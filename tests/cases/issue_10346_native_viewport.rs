@@ -106,7 +106,6 @@ fn edit_exam(viewport: bool) -> (Vec<PageOutput>, Vec<PageOutput>, Box<[u8]>) {
         }
     } else {
         Command::Open {
-            pdf_layout: None,
             replace: None,
             bytes,
             password: None,
@@ -124,7 +123,6 @@ fn edit_exam(viewport: bool) -> (Vec<PageOutput>, Vec<PageOutput>, Box<[u8]>) {
         paragraph: 1,
         scalar_offset: 0,
         cell_path: Vec::new(),
-        inline_affinity: 0,
     };
     let editing = info(
         &mut worker,

@@ -123,7 +123,7 @@ fn a_changed_style_reaches_nested_tables_headers_and_notes() {
     let hwp = source.export_hwp_native().unwrap();
     let hwpx = source.export_hwpx_native().unwrap();
     for bytes in [hwp, hwpx] {
-        let mut saved = HwpDocument::from_bytes(&bytes).unwrap();
+        let saved = HwpDocument::from_bytes(&bytes).unwrap();
         assert_follows(&saved, &places);
         let again = saved.export_hwp_native().unwrap();
         assert_follows(&HwpDocument::from_bytes(&again).unwrap(), &places);

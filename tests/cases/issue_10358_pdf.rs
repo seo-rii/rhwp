@@ -65,7 +65,6 @@ fn export_over_32_pages_with_a_separate_tile_completion() {
     let mut runtime = NativeRuntime::spawn(Default::default()).unwrap();
     runtime
         .try_submit(Cmd::Open {
-            pdf_layout: None,
             replace: None,
             bytes: source.export_hwpx_native().unwrap(),
             password: None,

@@ -561,6 +561,7 @@ fn issue_10643_a_native_export_can_ask_for_tags() {
         }
     };
     let NativeRuntimeOutput::Info(info) = run(Command::Open {
+        pdf_layout: None,
         bytes: std::fs::read("samples/hwpers_test4_complex_table.hwp").unwrap(),
         password: None,
         replace: None,

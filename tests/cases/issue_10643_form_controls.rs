@@ -853,6 +853,7 @@ fn issue_10643_a_form_change_can_be_the_first_edit_of_a_viewer() {
             .result
     };
     let Output::Info(info) = run(Command::Open {
+        pdf_layout: None,
         bytes: std::fs::read(BASIC).unwrap(),
         password: None,
         replace: None,
