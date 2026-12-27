@@ -612,6 +612,14 @@ impl NativeEditor {
             return self.cancel_composition(expected_revision, composition_id);
         }
         let changed = composition.changed;
+        // A host can finish an atomic preview (also on focus loss) with a
+        // range or an interior caret. Only its trailing caret keeps typing.
+        let moved = !self.typing_format.is_empty()
+            && self.selection
+                != Self::replacement_end(
+                    &composition.replacement_range,
+                    composition.preview_text.as_deref().unwrap_or_default(),
+                )?;
         let before = composition.before.clone();
         let after = if changed {
             self.check_snapshot_slots(1)?;
@@ -643,6 +651,9 @@ impl NativeEditor {
         } else {
             self.release_checkpoint(&before);
         }
+        if moved {
+            self.typing_format = NativeTypingFormat::default();
+        }
         Ok(self.outcome(false, changed))
     }
 
@@ -657,7 +668,7 @@ impl NativeEditor {
         let before = composition.before.clone();
         if changed {
             self.check_mutation_capacity()?;
-            before.restore(&mut self.session.core, None)?;
+            before.restore_preedit(&mut self.session.core)?;
             self.session.did_mutate()?;
         }
         let composition = self.composition.take().expect("validated composition");
@@ -1208,7 +1219,7 @@ impl NativeEditor {
     ) -> Result<(), NativeHostError> {
         self.check_mutation_capacity()?;
         let Some(text) = text else {
-            before.restore(&mut self.session.core, None)?;
+            before.restore_preedit(&mut self.session.core)?;
             self.session.did_mutate()?;
             return Ok(());
         };
@@ -1217,8 +1228,13 @@ impl NativeEditor {
         if (range.anchor != range.focus || !formatting.is_empty()) && before.snapshot().is_some() {
             self.check_snapshot_slots(1)?;
             let rollback = Checkpoint::capture(&mut self.session.core, None);
-            let result = before
-                .restore(&mut self.session.core, None)
+            // The first preview already starts from this baseline.
+            let reset = if current.is_some() {
+                before.restore(&mut self.session.core, None)
+            } else {
+                Ok(())
+            };
+            let result = reset
                 .and_then(|_| {
                     Self::apply_replacement_with_format(
                         &mut self.session.core,
@@ -1315,7 +1331,11 @@ impl NativeEditor {
         }
     }
 
-    fn record(&mut self, entry: HistoryEntry) {
+    fn record(&mut self, mut entry: HistoryEntry) {
+        // A formatted composition changes DocInfo too. Restore the full snapshot.
+        if !self.typing_format.is_empty() {
+            entry.text_section = None;
+        }
         while let Some(entry) = self.redo.pop() {
             self.discard_entry(entry);
         }

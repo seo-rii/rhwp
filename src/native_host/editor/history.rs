@@ -8,7 +8,13 @@ pub(super) const DEFAULT_HISTORY_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(super) enum Checkpoint {
-    Document { id: u32, bytes: usize },
+    Document {
+        id: u32,
+        bytes: usize,
+        // A paragraph separator committed during preedit changes the structure.
+        // Restore the original document shape before removing the old preview.
+        undo_preview: Option<Arc<TextCheckpoint>>,
+    },
     Text(Arc<TextCheckpoint>),
 }
 
@@ -17,6 +23,7 @@ impl Checkpoint {
         Self::Document {
             id,
             bytes: core.snapshot_retained_bytes(id),
+            undo_preview: None,
         }
     }
 
@@ -28,11 +35,38 @@ impl Checkpoint {
         Self::document(core, id)
     }
 
+    pub(super) fn before_break(mut self, prior: Self) -> Self {
+        if let (
+            Self::Document {
+                undo_preview,
+                bytes,
+                ..
+            },
+            Self::Text(text),
+        ) = (&mut self, prior)
+        {
+            *bytes = bytes.saturating_add(text.bytes());
+            *undo_preview = Some(text);
+        }
+        self
+    }
+
     pub(super) fn recapture(&self, core: &mut DocumentCore) -> Result<Self, NativeHostError> {
         match self {
             Self::Text(point) => Ok(Self::Text(Arc::new(point.recapture(core)?))),
             Self::Document { .. } => Ok(Self::capture(core, None)),
         }
+    }
+
+    /// Cancelling an ordinary body preedit has the same scope as undoing
+    /// its commit, even when this restores the first HWP5 edit's raw stream.
+    /// Keep the original fallback for cells and whole-document checkpoints.
+    pub(super) fn restore_preedit(&self, core: &mut DocumentCore) -> Result<(), NativeHostError> {
+        let section = match self {
+            Self::Text(point) => point.body_section(),
+            Self::Document { .. } => None,
+        };
+        self.restore(core, section)
     }
 
     pub(super) fn restore(
@@ -42,12 +76,19 @@ impl Checkpoint {
     ) -> Result<(), NativeHostError> {
         match self {
             Self::Text(point) => point.restore(core, section)?,
-            Self::Document { id, .. } => match section {
-                Some(index) => core.restore_snapshot_sections_native(*id, &[index])?,
-                None => {
-                    core.restore_snapshot_native(*id)?;
+            Self::Document {
+                id, undo_preview, ..
+            } => {
+                match section {
+                    Some(index) => core.restore_snapshot_sections_native(*id, &[index])?,
+                    None => {
+                        core.restore_snapshot_native(*id)?;
+                    }
                 }
-            },
+                if let Some(prior) = undo_preview {
+                    prior.restore(core, None)?;
+                }
+            }
         }
         Ok(())
     }
@@ -127,7 +168,8 @@ impl NativeEditor {
     }
 
     pub(super) fn checkpoint(&mut self, range: Option<&NativeTextSelection>) -> Checkpoint {
-        let range = range.filter(|_| !self.has_external_snapshots);
+        // Character formatting can register fonts and shapes outside the edited paragraph.
+        let range = range.filter(|_| !self.has_external_snapshots && self.typing_format.is_empty());
         if let Some(last) = self
             .undo
             .back()

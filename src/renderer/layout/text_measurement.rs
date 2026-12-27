@@ -1166,6 +1166,7 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
                     "Gulim" | "굴림"
                 ),
             hangul_declares_batang_substitute: cs.hangul_declares_batang_substitute,
+            early_batang_bullet: lang_index == 5 && cs.early_batang_bullet,
             // [#7391] 폭만 선언 face 의 표로 되돌린다. 표시 글꼴(`font_family`)은 그대로다.
             metric_font_family: metric_face(lang_index)
                 .map(|face| storage.string(face))
