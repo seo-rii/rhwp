@@ -74,6 +74,31 @@ def fields(src):
 
 
 class Fields(unittest.TestCase):
+    def test_index_marks_and_printed_index(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            run("export-hwpx", BLOCK, work / "source.hwpx")
+            run("convert", work / "source.hwpx", work / "source.hwp")
+            for ext in ("hwpx", "hwp"):
+                src = work / ("source." + ext)
+                original = src.read_bytes()
+                marked = work / ("marked." + ext)
+                result = call(src, marked, action="insert", kind="index", paragraph=1, term="한글", subterm="찾기")
+                self.assertFalse(result.get("isError"), result)
+                out = work / ("index." + ext)
+                result = call(marked, out, action="generateIndex", kind="index")
+                self.assertFalse(result.get("isError"), result)
+                view = out
+                if ext == "hwp":
+                    view = work / "binary-index.hwpx"
+                    run("export-hwpx", out, view)
+                with ZipFile(view) as pkg:
+                    root = ET.fromstring(pkg.read("Contents/section0.xml"))
+                    self.assertEqual([n.text for n in root.iter(HP + "firstKey")], ["한글"])
+                    self.assertEqual([n.text for n in root.iter(HP + "secondKey")], ["찾기"])
+                    self.assertIn("한글 — 찾기  1", [n.text for n in root.iter(HP + "t")])
+                self.assertEqual(src.read_bytes(), original)
+
     def test_native_hwp5_dates_references_and_number_series(self):
         with tempfile.TemporaryDirectory() as d:
             w = Path(d)

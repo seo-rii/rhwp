@@ -44,3 +44,5 @@ generated bookmark detaches its number from automatic processing by this tool.
 For HWP5 the companion first exports to HWPX and reproduces the original binary byte for byte with the installed rhwp runtime. After saving an edit it reopens the binary and checks field IDs, commands, bookmark anchors and cached text. Unsupported source conversions leave the output path empty. A no-op refresh returns the original bytes.
 
 HWP5 stores a series identifier in the generated block-bookmark name so the name-based counters survive saving and reopening in binary format. The identifier is the SHA-256 digest of the normalized series name.
+
+Use `action=insert, kind=index, term=…` with an optional subterm and body section/paragraph. Use `action=generateIndex, kind=index` to append an index on a new page, sorted by term/subterm with duplicate printed page numbers removed. Each invocation inserts a new index. Marked paragraphs that cross printed pages need a more precise page anchor. Binary HWP5 edits require an exact unedited round trip.
