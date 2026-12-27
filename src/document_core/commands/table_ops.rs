@@ -354,6 +354,63 @@ pub(super) fn append_table_rows(
     table.update_ctrl_dimensions();
 }
 
+/// 셀을 나눌 때 새 셀이 쓸 테두리 정의를 모은다. 나누기가 실패하면 문서에 더하지 않는다.
+pub(super) struct SplitBorderFills {
+    fills: Vec<crate::model::style::BorderFill>,
+    stored_len: usize,
+}
+
+impl SplitBorderFills {
+    fn new(fills: &[crate::model::style::BorderFill]) -> Self {
+        Self {
+            fills: fills.to_vec(),
+            stored_len: fills.len(),
+        }
+    }
+
+    /// `id`에서 `side`의 맞은편 선을 `side`의 선으로 바꾼 정의의 번호. 같은 정의가 있으면 다시 쓴다.
+    pub(super) fn for_new_cell(
+        &mut self,
+        id: u16,
+        side: crate::model::table::SplitBorderSide,
+    ) -> u16 {
+        use super::super::helpers::border_fills_equal;
+        use crate::model::table::SplitBorderSide::{Bottom, Left, Right, Top};
+        let Some(source) = usize::from(id)
+            .checked_sub(1)
+            .and_then(|i| self.fills.get(i))
+        else {
+            return id;
+        };
+        // 테두리 배열 차례는 왼쪽·오른쪽·위·아래다.
+        let (from, to) = match side {
+            Left => (0, 1),
+            Right => (1, 0),
+            Top => (2, 3),
+            Bottom => (3, 2),
+        };
+        let mut fill = source.clone();
+        fill.borders[to] = fill.borders[from];
+        // 원본 레코드가 남으면 저장할 때 바꾼 선이 사라진다.
+        fill.raw_data = None;
+        if border_fills_equal(source, &fill) {
+            return id;
+        }
+        if let Some(index) = self.fills.iter().position(|f| border_fills_equal(f, &fill)) {
+            return u16::try_from(index + 1).unwrap_or(id);
+        }
+        let Ok(new_id) = u16::try_from(self.fills.len() + 1) else {
+            return id;
+        };
+        self.fills.push(fill);
+        new_id
+    }
+
+    fn into_added(mut self) -> Vec<crate::model::style::BorderFill> {
+        self.fills.split_off(self.stored_len)
+    }
+}
+
 /// 줄 간격에 영향을 주지 않는 인라인 표와 앞 글자가 공유하는 저장 줄이다.
 /// 원본 괘선은 첫 편집에서 셀 테두리로 바뀌지만, 다음 행 편집이나 재열기
 /// 뒤에도 줄 높이는 본문이 결정한다. 표의 폭이 유지될 때만 이 줄을 재사용한다.
@@ -1169,6 +1226,56 @@ impl DocumentCore {
         )))
     }
 
+    /// 합친 셀의 테두리/배경 ID. 왼쪽·위 선, 배경, 대각선은 첫 셀에서, 오른쪽·아래 선은
+    /// 마지막 셀에서 온다(한글 2022 실측). 첫 셀의 ID를 그대로 쓰면 되면 `None`.
+    fn merged_cell_border_fill_id(&mut self, first_id: u16, last_id: u16) -> Option<u16> {
+        use super::super::helpers::border_fills_equal;
+        if first_id == last_id {
+            return None;
+        }
+        let fills = &self.document.doc_info.border_fills;
+        // ID 0 is the public no-border/no-fill value and has no DocInfo record.
+        let empty = crate::model::style::BorderFill {
+            borders: [crate::model::style::BorderLine {
+                line_type: crate::model::style::BorderLineType::None,
+                ..Default::default()
+            }; 4],
+            ..Default::default()
+        };
+        let lookup = |id: u16| match id {
+            0 => Some(&empty),
+            _ => fills.get(usize::from(id) - 1),
+        };
+        let first = lookup(first_id)?;
+        let last = lookup(last_id)?;
+        let mut merged = first.clone();
+        merged.borders[1] = last.borders[1];
+        merged.borders[3] = last.borders[3];
+        // 원본 레코드가 남으면 저장할 때 바꾼 선이 사라진다.
+        merged.raw_data = None;
+        if border_fills_equal(first, &merged) {
+            return None;
+        }
+        if let Some(index) = fills.iter().position(|f| border_fills_equal(f, &merged)) {
+            return u16::try_from(index + 1).ok();
+        }
+        let id = u16::try_from(fills.len() + 1).ok()?;
+        self.document.doc_info.border_fills.push(merged);
+        self.document.doc_info.raw_stream_dirty = true;
+        Some(id)
+    }
+
+    /// 셀을 나누며 새로 만든 테두리 정의를 문서에 더한다.
+    fn commit_split_border_fills(&mut self, borders: SplitBorderFills) {
+        let added = borders.into_added();
+        if added.is_empty() {
+            return;
+        }
+        self.document.doc_info.border_fills.extend(added);
+        self.document.doc_info.raw_stream_dirty = true;
+        self.rebuild_resolved_styles();
+    }
+
     /// `merge_table_cells_native`의 모델 편집 부분. 호출자가 구역 재조판·쪽 나누기·이벤트를 맡는다.
     pub(super) fn merge_table_cells_edit(
         &mut self,
@@ -1179,6 +1286,10 @@ impl DocumentCore {
     ) -> Result<usize, HwpError> {
         self.ensure_no_direct_border_paint(section_idx, parent_para_idx, control_idx)?;
         let table = self.get_table_mut(section_idx, parent_para_idx, control_idx)?;
+        let corner_border_ids = table
+            .cell_at(start_row, start_col)
+            .zip(table.cell_at(end_row, end_col))
+            .map(|(first, last)| (first.border_fill_id, last.border_fill_id));
         table
             .merge_cells(start_row, start_col, end_row, end_col)
             .map_err(|e| HwpError::RenderError(e))?;
@@ -1208,6 +1319,15 @@ impl DocumentCore {
             table.rebuild_grid();
         }
         let cell_count = table.cells.len();
+        if let Some((first_id, last_id)) = corner_border_ids {
+            if let Some(merged_id) = self.merged_cell_border_fill_id(first_id, last_id) {
+                let table = self.get_table_mut(section_idx, parent_para_idx, control_idx)?;
+                if let Some(cell) = table.cell_at_mut(start_row, start_col) {
+                    cell.border_fill_id = merged_id;
+                }
+                self.rebuild_resolved_styles();
+            }
+        }
 
         // 주 셀 폭이 흡수된 셀들만큼 넓어졌으므로 문단들을 새 폭으로 재배치(line_segs
         // 재계산)한다. set_table_column_widths_native/resize_table_cells_native와 동일 규약
@@ -1256,10 +1376,13 @@ impl DocumentCore {
         row: u16,
         col: u16,
     ) -> Result<String, HwpError> {
-        let cell_count =
-            self.split_table_cells_edit(section_idx, parent_para_idx, control_idx, true, |t| {
-                t.split_cell(row, col)
-            })?;
+        let cell_count = self.split_table_cells_edit(
+            section_idx,
+            parent_para_idx,
+            control_idx,
+            true,
+            |t, _| t.split_cell(row, col),
+        )?;
         self.document.sections[section_idx].raw_stream = None;
         self.finish_table_cell_split(section_idx, parent_para_idx, control_idx, cell_count)
     }
@@ -1376,8 +1499,16 @@ impl DocumentCore {
             parent_para_idx,
             control_idx,
             n_rows != 1 || m_cols != 1,
-            |table| {
-                table.split_cell_into(row, col, n_rows, m_cols, equal_row_height, merge_first)?;
+            |table, borders| {
+                table.split_cell_into_with_borders(
+                    row,
+                    col,
+                    n_rows,
+                    m_cols,
+                    equal_row_height,
+                    merge_first,
+                    &mut |id, side| borders.for_new_cell(id, side),
+                )?;
                 if let Some(heights) = split_heights {
                     for cell in &mut table.cells {
                         if cell.col == col && cell.row >= row && cell.row_span == 1 {
@@ -1399,14 +1530,16 @@ impl DocumentCore {
         parent_para_idx: usize,
         control_idx: usize,
         check_topology: bool,
-        split: impl FnOnce(&mut crate::model::table::Table) -> Result<(), String>,
+        split: impl FnOnce(&mut crate::model::table::Table, &mut SplitBorderFills) -> Result<(), String>,
     ) -> Result<usize, HwpError> {
         if check_topology {
             self.ensure_no_direct_border_paint(section_idx, parent_para_idx, control_idx)?;
         }
+        let mut borders = SplitBorderFills::new(&self.document.doc_info.border_fills);
         let table = self.get_table_mut(section_idx, parent_para_idx, control_idx)?;
-        split(table).map_err(HwpError::RenderError)?;
+        split(table, &mut borders).map_err(HwpError::RenderError)?;
         let cell_count = table.cells.len();
+        self.commit_split_border_fills(borders);
 
         self.reflow_stale_cells_after_split(section_idx, parent_para_idx, control_idx);
         Ok(cell_count)
@@ -1511,8 +1644,8 @@ impl DocumentCore {
             parent_para_idx,
             control_idx,
             n_rows != 1 || m_cols != 1,
-            |t| {
-                t.split_cells_in_range(
+            |t, borders| {
+                t.split_cells_in_range_with_borders(
                     start_row,
                     start_col,
                     end_row,
@@ -1520,6 +1653,7 @@ impl DocumentCore {
                     n_rows,
                     m_cols,
                     equal_row_height,
+                    &mut |id, side| borders.for_new_cell(id, side),
                 )
             },
         )?;
@@ -4372,7 +4506,21 @@ impl DocumentCore {
         let response =
             self.set_table_properties_edit(section_idx, parent_para_idx, control_idx, json)?;
         self.document.sections[section_idx].raw_stream = None;
-        self.recompose_section(section_idx);
+        // 캡션의 자동 번호 변경은 다른 문단에도 영향을 줄 수 있다.
+        if [
+            "\"hasCaption\"",
+            "\"captionDirection\"",
+            "\"captionSpacing\"",
+            "\"captionWidth\"",
+            "\"captionVertAlign\"",
+        ]
+        .iter()
+        .any(|&key| json.contains(key))
+        {
+            self.recompose_section(section_idx);
+        } else {
+            self.recompose_edited_hosts(section_idx, [parent_para_idx]);
+        }
         self.paginate_if_needed();
         Ok(response)
     }

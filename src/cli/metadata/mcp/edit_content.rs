@@ -4,17 +4,21 @@ pub(super) fn extend(tools: &mut Vec<serde_json::Value>) {
     tools.extend([
         tool_with_optional_args(
             "hwp_insert_image",
-            "[#3719 §6-5] 도장·서명 같은 그림을 쪽 좌표에 붙여 새 문서를 만든다 — 채워 넣은 서식에 직인을 얹는 실물 제출의 마지막 조각. **길이 단위는 전부 HWPUNIT(1/7200 inch)이며 픽셀이 아니다** (A4 세로 = 59528 × 84188). 용지 왼쪽 위 모서리 기준 (x, y) 에 놓는 떠 있는 그림이다. 크기를 생략하면 원본 픽셀을 96dpi 로 환산하고, 한쪽만 주면 원본 비율을 지킨다. 쪽 밖으로 나가면 자르지 않고 overflow 로 보고한다. 결과의 section/paragraph/ctrl 이 넣은 그림의 자리다 (dryRun 이면 ctrl 은 null). 지원 형식은 png·jpg·jpeg·bmp·tif·tiff 이며 그 밖은 인자 오류다. 산출물은 입력 형식을 따른다.",
+            "[#3719 §6-5] 도장·서명 같은 그림을 쪽 좌표에 붙여 새 문서를 만든다 — 채워 넣은 서식에 직인을 얹는 실물 제출의 마지막 조각. **길이 단위는 전부 HWPUNIT(1/7200 inch)이며 픽셀이 아니다** (A4 세로 = 59528 × 84188). 용지 왼쪽 위 모서리 기준 (x, y) 에 놓는 떠 있는 그림이다. atText를 지정하면 같은 줄의 표시 문자열 중심으로 글 앞으로 배치하고 page/x/y와 함께 사용하지 않는다. 중복 후보는 occurrence(0부터)로 선택한다. 크기를 생략하면 원본 픽셀을 96dpi 로 환산하고, 한쪽만 주면 원본 비율을 지킨다. 쪽 밖으로 나가면 자르지 않고 overflow 로 보고한다. 결과의 section/paragraph/ctrl 이 넣은 그림의 자리다 (dryRun 이면 ctrl 은 null). 지원 형식은 png·jpg·jpeg·bmp·tif·tiff 이며 그 밖은 인자 오류다. 산출물은 입력 형식을 따른다.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "입력 HWP/HWPX 문서 경로" },
                     "image": { "type": "string", "description": "삽입할 그림 파일 경로 (png/jpg/jpeg/bmp/tif/tiff)" },
                     "page": { "type": "integer", "minimum": 0, "description": "붙일 쪽 (0부터). 생략하면 첫 쪽" },
+                    "atText": { "type": "string", "minLength": 1, "description": "그림 중심과 맞출 한 줄의 표시 문자열" },
+                    "occurrence": { "type": "integer", "minimum": 0, "description": "표시 문자열 후보 번호(0부터)" },
                     "x": { "type": "integer", "minimum": 0, "description": "용지 왼쪽 모서리에서의 가로 위치 (HWPUNIT, 1/7200 inch). 생략하면 0" },
                     "y": { "type": "integer", "minimum": 0, "description": "용지 위쪽 모서리에서의 세로 위치 (HWPUNIT, 1/7200 inch). 생략하면 0" },
                     "width": { "type": "integer", "minimum": 1, "description": "그림 너비 (HWPUNIT, 1/7200 inch). 생략하면 원본 픽셀 × 75" },
                     "height": { "type": "integer", "minimum": 1, "description": "그림 높이 (HWPUNIT, 1/7200 inch). 생략하면 원본 픽셀 × 75" },
+                    "wrap": { "type": "string", "enum": ["front", "behind", "square", "top-bottom", "tight", "through"], "description": "본문과의 배치. 생략하면 삽입 방식의 기본값" },
+                    "treatAsChar": { "type": "boolean", "description": "글자처럼 취급" },
                     "output": { "type": "string", "description": "출력 파일 경로. 생략하면 <입력명>_image.hwp (HWPX 입력이면 _image.hwpx)" },
                     "dryRun": { "type": "boolean", "description": "true 면 파일을 쓰지 않고 배치 예정만 보고" }
                 },
@@ -24,10 +28,14 @@ pub(super) fn extend(tools: &mut Vec<serde_json::Value>) {
             serde_json::json!(["edit", "insert-image", "{path}", "--image", "{image}", "--json"]),
             serde_json::json!([
                 { "when": "page", "args": ["--page", "{page}"] },
+                { "when": "atText", "args": ["--at-text", "{atText}"] },
+                { "when": "occurrence", "args": ["--occurrence", "{occurrence}"] },
                 { "when": "x", "args": ["--x", "{x}"] },
                 { "when": "y", "args": ["--y", "{y}"] },
                 { "when": "width", "args": ["--width", "{width}"] },
                 { "when": "height", "args": ["--height", "{height}"] },
+                { "when": "wrap", "args": ["--wrap", "{wrap}"] },
+                { "when": "treatAsChar", "args": ["--treat-as-char"] },
                 { "when": "output", "args": ["-o", "{output}"] },
                 { "when": "dryRun", "args": ["--dry-run"] }
             ]),
@@ -35,7 +43,7 @@ pub(super) fn extend(tools: &mut Vec<serde_json::Value>) {
         ),
         tool_with_optional_args(
             "hwp_insert_picture",
-            "문단 좌표(search 와 같은 section/paragraph/offset, 0 기준)에 본문 그림을 끼운다. 도장·서명용 쪽 좌표 insert-image 와 다르다. 코어 insert_picture_native 배선. 그림 바이트는 파일 그대로 넘긴다. 결과의 section/paragraph/ctrl 이 넣은 그림의 자리이며 hwp_set_picture·hwp_delete_picture 에 그대로 넘긴다 (dryRun 이면 ctrl 은 null). table/row/col 을 주면 그 표 칸 문단 안에 넣어 그림이 칸과 함께 움직이고, 이때 ctrl 은 null 이며 칸 문단 안 번호는 cellCtrl 에 싣는다.",
+            "문단 좌표(search 와 같은 section/paragraph/offset, 0 기준)에 본문 그림을 끼운다. 도장·서명용 쪽 좌표 insert-image 와 다르다. 코어 insert_picture_native 배선. 그림 바이트는 파일 그대로 넘긴다. 결과의 section/paragraph/ctrl 이 넣은 그림의 자리이며 hwp_set_picture·hwp_delete_picture 에 그대로 넘긴다 (dryRun 이면 ctrl 은 null). table/row/col 을 주면 그 표 칸 문단 안에 넣어 그림이 칸과 함께 움직이고, 이때 ctrl 은 null 이며 칸 문단 안 번호는 cellCtrl 에 싣는다. 칸 속성 변경 시 table/row/col/cellPara와 cellCtrl을 ctrl로 넘긴다.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -52,6 +60,8 @@ pub(super) fn extend(tools: &mut Vec<serde_json::Value>) {
                     "y": { "type": "integer", "minimum": 0, "description": "용지 세로 위치 (HWPUNIT). 생략하면 0" },
                     "width": { "type": "integer", "minimum": 1, "description": "그림 너비 (HWPUNIT). 생략하면 원본 픽셀 × 75" },
                     "height": { "type": "integer", "minimum": 1, "description": "그림 높이 (HWPUNIT). 생략하면 원본 픽셀 × 75" },
+                    "wrap": { "type": "string", "enum": ["front", "behind", "square", "top-bottom", "tight", "through"], "description": "본문과의 배치. 생략하면 삽입 방식의 기본값" },
+                    "treatAsChar": { "type": "boolean", "description": "글자처럼 취급" },
                     "output": { "type": "string" },
                     "dryRun": { "type": "boolean" }
                 },
@@ -71,6 +81,8 @@ pub(super) fn extend(tools: &mut Vec<serde_json::Value>) {
                 { "when": "y", "args": ["--y", "{y}"] },
                 { "when": "width", "args": ["--width", "{width}"] },
                 { "when": "height", "args": ["--height", "{height}"] },
+                { "when": "wrap", "args": ["--wrap", "{wrap}"] },
+                { "when": "treatAsChar", "args": ["--treat-as-char"] },
                 { "when": "output", "args": ["-o", "{output}"] },
                 { "when": "dryRun", "args": ["--dry-run"] }
             ]),

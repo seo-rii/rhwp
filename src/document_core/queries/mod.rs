@@ -13,6 +13,7 @@ pub mod explore;
 mod flow_equation_hit;
 /// [#9748] ←/→ 가 글자처럼 취급한 표를 지나는 자리의 캐럿 이동 조회.
 mod table_arrow_step;
+pub mod text_anchor;
 mod transformed_text;
 // [#3281] `fields` CLI 가 필드 위치(NestedEntry)를 읽어야 하므로 공개한다.
 // 읽기 전용 질의 모듈이며 `structure`·`rendering` 과 같은 가시성이다.
@@ -44,6 +45,8 @@ pub mod injection_scan;
 pub mod navigation;
 /// 각주·미주·머리말·꼬리말 글의 찾기와 모두 바꾸기.
 mod note_search;
+/// [#10643] 접근성 어댑터가 읽는 쪽별 본문 텍스트 범위.
+pub mod page_text;
 /// [#3719 §6-11] 공개 전 개인정보 탐지 — 읽기 전용 판정(마스킹은 CLI 의 치환 경로).
 pub mod pii_scan;
 pub(crate) mod search_query;

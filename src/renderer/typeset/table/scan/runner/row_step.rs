@@ -344,9 +344,8 @@ impl TypesetEngine {
                     // 행의 일반 칸 내용은 이 쪽에 다 들고, 남은 띠는 다음 조각이 같은 행에서
                     // 잇는다(한/글 2020: 자영업 생태계 보고서 부록 1 표 행 84~85 걸침 칸 4줄 중
                     // 3줄은 113쪽, `ls[3]` 되감김 뒤 「명시」는 114쪽 행 85 이어진 조각).
-                    let span_tail_records_page_reset = table
-                        .cells
-                        .iter()
+                    let span_tail_records_page_reset = layout_engine
+                        .spanning_cells(table)
                         .filter(|cell| {
                             cell.row_span > 1
                                 && (cell.row as usize) < r
@@ -371,27 +370,60 @@ impl TypesetEngine {
                         self.dpi,
                     );
                     let closing_box = rest - v.unreserved_outer_bottom - fragment_bottom_inset;
-                    // 저장 HWPX의 자리차지 어울림 표도 noAdjust가 지정한
-                    // 물리 하단에 내용이 들어오면 해당 행을 이 쪽에서 닫는다.
+                    // 닫는 선 규칙은 저장 형식이 아니라 한/글 조판 규칙이다 — 저장 조판을 쓰는
+                    // HWPX 도 HWP5 와 같이 적용한다(#10623, 한/글 2020: 조달청 기술자문위원회
+                    // 규정 HWPX 58쪽 117×3 표 행 59 — 병합 부족분 1132HU 를 받은 선언 45.9px 가
+                    // 남은 30.2px 를 넘지만 내용 18.4px 가 닫는 선 안에 들어 58쪽에서 닫힌다).
+                    // 예전에는 HWPX 중 자리차지 어울림 표(#7808)만 열려 있었다.
                     let stored_closing_frame = st.profile.hwp5_stored_pagination_layout()
-                        || (st.profile.hwpx_stored_layout()
-                            && (table.attr | table.raw_table_record_attr) & 0x08 != 0
-                            && crate::renderer::float_placement::square_float_outer_margin_top_hu(
-                                table,
-                            )
-                            .is_some()
-                            && layout_engine.table_uses_stored_fragment_coordinates(table));
-                    if v.is_continuation
+                        || st.profile.hwpx_stored_layout();
+                    // 직접 저장한 HWPX의 첫 조각에서도 머리행과 별개로 시작한
+                    // 걸침 칸들이 모두 여기서 닫히면 실제 닫는 선을 적용한다.
+                    // 병합 부족분을 마지막 행에 몰아준 선언 높이가 넘더라도,
+                    // 각 단일 칸의 원래 상자와 모든 병합 칸의 실제 내용은 들어야 한다.
+                    let complete_opening_span = !v.is_continuation
+                        && cursor_row == 0
+                        && start_cut.is_empty()
+                        && st.profile.hwpx_stored_layout()
+                        && !st.profile.hwp5_origin_hwpx()
+                        && !st.profile.session_edited()
+                        && table.repeat_header
+                        && !table.common.treat_as_char
+                        && crate::renderer::float_placement::signed_hwpunit(
+                            table.common.vertical_offset,
+                        ) > 0
+                        && v.source_first_fragment_row_end.is_none()
+                        && closing_box > 0.0
+                        && layout_engine.cells_starting_on_row(table, r).all(|cell| {
+                            cell.row_span == 1
+                                && cell.height > 0
+                                && i32::try_from(cell.height).is_ok_and(|height| {
+                                    crate::renderer::hwpunit_to_px(height, self.dpi) <= closing_box
+                                })
+                        })
+                        && layout_engine.spanning_cells(table).all(|cell| {
+                            let first = cell.row as usize;
+                            let end = first + cell.row_span as usize;
+                            first > r || end <= r || (first > 0 && end == r + 1)
+                        })
+                        && layout_engine.stored_closing_span_content_fits(
+                            table,
+                            r,
+                            cursor_row,
+                            whole_row_fit_h,
+                            closing_box,
+                            styles,
+                        );
+                    if (v.is_continuation || complete_opening_span)
                         && !source_certified_band
                         && !table::scan::row::retains_blank_tail(&probe, visible_height, rest)
                         && probe.fully_consumed
                         && row_start_cut.is_empty()
                         // 이 행에서 닫히는 칸의 내용이 있어야 한다. 새 걸침 칸만 시작하는 행은
                         // 끝 행 내용으로 잴 것이 없다(1342000 구역 1 표 행 30).
-                        && table
-                            .cells
-                            .iter()
-                            .any(|cell| cell.row as usize == r && cell.row_span <= 1)
+                        && layout_engine
+                            .cells_starting_on_row(table, r)
+                            .any(|cell| cell.row_span <= 1)
                         && visible_height <= closing_box
                         && stored_closing_frame
                         && !st.profile.session_edited()
@@ -444,19 +476,17 @@ impl TypesetEngine {
                     && !row_has_nested
                     && rest > 0.0
                     && row_start_cut.is_empty()
-                    && table
-                        .cells
-                        .iter()
-                        .any(|cell| cell.row as usize == r && cell.row_span > 1)
+                    && layout_engine
+                        .cells_starting_on_row(table, r)
+                        .any(|cell| cell.row_span > 1)
                 {
                     let table::scan::row::RowBandProbe {
                         probe,
                         visible_height,
                     } = row_query.probe_band(row_start_cut, rest);
-                    let ordinary_fit = table
-                        .cells
-                        .iter()
-                        .filter(|cell| cell.row as usize == r && cell.row_span <= 1)
+                    let ordinary_fit = layout_engine
+                        .cells_starting_on_row(table, r)
+                        .filter(|cell| cell.row_span <= 1)
                         .all(|cell| {
                             mt.cells
                                 .iter()
@@ -465,10 +495,9 @@ impl TypesetEngine {
                                     m.total_content_height + m.padding_top + m.padding_bottom < rest
                                 })
                         });
-                    let span_records_page_reset = table
-                        .cells
-                        .iter()
-                        .filter(|cell| cell.row as usize == r && cell.row_span > 1)
+                    let span_records_page_reset = layout_engine
+                        .cells_starting_on_row(table, r)
+                        .filter(|cell| cell.row_span > 1)
                         .any(|cell| {
                             layout_engine.cell_records_internal_page_reset(cell, table, styles)
                         });
@@ -528,6 +557,36 @@ impl TypesetEngine {
             // end_cut을 선택하면 row_cut_content_height로 분할 높이를 다시 측정하고,
             // 렌더러도 같은 end_cut을 받아 잔여 전체 높이 보정을 생략한다.
             let row_total = row_query.required_height(row_total, consumed, cs_before);
+            // 앞 쪽에서 이미 나뉘어 이어받은 행(시작 컷이 있는 행)의 남은 내용을 이 쪽에서
+            // 마저 받을지는 비끝 조각 닫는 선으로 정한다. 남은 상자가 남은 띠에도 안 들면
+            // 어차피 행 안을 가르는 일반 경로가 맡으므로 이 규칙은 띠에는 들지만 닫는 선을
+            // 넘는 경우에만 쓴다. 한/글은 비끝 조각 상자를 본문 아래
+            // − 바깥 아래 여백 − 100HU(`noAdjust` 표는 0)에서 닫는다(1×1 표 조각·걸침 칸 끝
+            // 행의 닫는 선과 같은 규칙). 남은 상자가 그 선을 넘으면 통째로 받지 않고 그 선을
+            // 예산으로 행 안을 다시 가른다. 나뉘지 않은 온전한 행은 이 규칙의 대상이 아니다
+            // (온전한 행에 적용하면 편람 등에서 쪽 끝 행이 다음 쪽으로 밀려 쪽수가 는다)(한/글 2020: 광주광역시 정비 조례 별지 3×1 표
+            // 15쪽 — 행 1 의 남은 상자 944.19px 가 남은 948.69px 에는 들지만 닫는 선 943.59px
+            // 를 넘어, 저장본도 마지막 빈 문단을 16쪽 첫머리(vpos 0)로 넘겼다).
+            let fragment_closing_avail = avail_for_rows
+                - v.unreserved_outer_bottom
+                - crate::renderer::hwpunit_to_px(
+                    crate::renderer::float_placement::rowbreak_fragment_bottom_inset_hu(table),
+                    self.dpi,
+                );
+            let avail_for_rows = if r + 1 < row_count
+                && !row_start_cut.is_empty()
+                && mt.allows_row_break_split()
+                && !table.common.treat_as_char
+                && (st.profile.hwp5_stored_pagination_layout() || st.profile.hwpx_stored_layout())
+                && !st.profile.session_edited()
+                && !self.render_normalization.table_text_reflowed(table)
+                && consumed + cs_before + row_total <= avail_for_rows
+                && consumed + cs_before + row_total > fragment_closing_avail
+            {
+                fragment_closing_avail.max(consumed + cs_before)
+            } else {
+                avail_for_rows
+            };
             let table::scan::source_frame::SourceFrameSelection {
                 terminal_response_before_empty_spacer,
                 two_line_terminal_response_source_frame,
@@ -562,7 +621,7 @@ impl TypesetEngine {
                         // 닫힌 저장 프레임의 가운데·아래 정렬은 상자 높이를
                         // 바꾸면 내용 원점도 움직인다. 위 정렬의 빈 밴드만
                         // 전체 행 허용량보다 먼저 분할한다.
-                        && table.cells.iter().filter(|cell| cell.row as usize == r).all(
+                        && layout_engine.cells_starting_on_row(table, r).all(
                             |cell| cell.vertical_align == crate::model::table::VerticalAlign::Top,
                         )
                         && {
@@ -1276,7 +1335,7 @@ impl TypesetEngine {
                     )
                     && squeeze_rest > 0.0
                     && res.consumed_height + padding <= squeeze_rest
-                    && table.cells.iter().filter(|cell| cell.row as usize == r).all(|cell| {
+                    && layout_engine.cells_starting_on_row(table, r).all(|cell| {
                         cell.paragraphs.iter().all(|para| {
                             para.controls.is_empty()
                                 && !para.stored_text_partition_is_dirty()
@@ -1297,14 +1356,13 @@ impl TypesetEngine {
                             && squeeze_rest <= TERMINAL_ROW_BOTTOM_SQUEEZE_MAX_REST_PX
                             && squeeze_rest - (res.consumed_height + padding)
                                 >= TERMINAL_ROW_BOTTOM_SQUEEZE_MIN_HEADROOM_PX))
-                    && !table.cells.iter().any(|cell| {
-                        cell.row as usize == r
-                            && cell.paragraphs.iter().any(|paragraph| {
-                                paragraph
-                                    .controls
-                                    .iter()
-                                    .any(|control| matches!(control, Control::Table(_)))
-                            })
+                    && !layout_engine.cells_starting_on_row(table, r).any(|cell| {
+                        cell.paragraphs.iter().any(|paragraph| {
+                            paragraph
+                                .controls
+                                .iter()
+                                .any(|control| matches!(control, Control::Table(_)))
+                        })
                     });
                 if terminal_row_bottom_squeeze {
                     if std::env::var("RHWP_DIAG_SCAN").is_ok() {
@@ -1954,10 +2012,9 @@ impl TypesetEngine {
             // (#8472 선언 2648HU → 198.6px, 합성 선언 5000HU → 66.7px; 선언이 작으면 내용 18.4px).
             let (split_total, source_blank_band) =
                 if deferred_picture_band_keep && row_start_cut.is_empty() {
-                    let declared = table
-                        .cells
-                        .iter()
-                        .filter(|cell| cell.row as usize == r && cell.row_span == 1)
+                    let declared = layout_engine
+                        .cells_starting_on_row(table, r)
+                        .filter(|cell| cell.row_span == 1)
                         .map(|cell| crate::renderer::hwpunit_to_px(cell.height as i32, self.dpi))
                         .fold(0.0f64, f64::max);
                     let band_rest = (avail_for_rows - consumed - cs_before).max(0.0);
@@ -1981,6 +2038,56 @@ impl TypesetEngine {
             // 25px을 조금 넘는다는 이유만으로 첫 줄을 떼면 한컴의 행 시작과
             // 다음 쪽의 짧은 셀 소유가 모두 달라진다. 저장 reset이나 명시적인
             // 첫 줄 컷은 아래 기존 경로가 그대로 보존한다.
+            // 저장 조각 중간에서 시작한 HWPX 이어받기에서는 마지막 행의 새 컷이
+            // 짧은 칸 하나와 이웃 칸의 첫 줄을 함께 담을 수 있다. 앞 조각의
+            // 페이지 경계를 재사용할 수 없고 완전한 한 줄과 안 여백이 남은 띠에
+            // 들어갈 때만 내용 높이 대신 실제로 그릴 상자로 최소 높이를 판정한다.
+            let repaginated_terminal_line = st.profile.hwpx_stored_layout()
+                && !st.profile.hwp5_origin_hwpx()
+                && !st.profile.session_edited()
+                && is_continuation
+                && v.source_frame_origin_unverified
+                && !start_cut.is_empty()
+                && r > cursor_row
+                && r + 1 == row_count
+                && !rowspan_touched[r]
+                && mt.allows_row_break_split()
+                && !table.common.treat_as_char
+                && table.repeat_header
+                && !self.render_normalization.table_text_reflowed(table)
+                && !res.fully_consumed
+                && !res.end_cut.is_empty()
+                && res.end_cut.iter().all(|units| *units == 1)
+                && split_total <= remaining_band
+                && row_split_meets_min_top_keep(res.consumed_height, split_total, true)
+                && {
+                    let mut complete = false;
+                    let mut continuing = false;
+                    let plain = layout_engine.cells_starting_on_row(table, r).all(|cell| {
+                        let Some(first) = cell.paragraphs.first() else {
+                            return false;
+                        };
+                        if cell.dirty_flag
+                            || cell.row_span != 1
+                            || cell.text_direction != 0
+                            || !first.controls.is_empty()
+                            || first.text.trim().is_empty()
+                            || first.line_segs.is_empty()
+                            || first.stored_text_partition_is_dirty()
+                            || first.cell_format_vpos_dirty
+                        {
+                            return false;
+                        }
+                        complete |= cell.paragraphs.len() == 1 && first.line_segs.len() == 1;
+                        continuing |= first.line_segs.len() > 1
+                            && styles
+                                .para_styles
+                                .get(first.para_shape_id as usize)
+                                .is_some_and(|style| !style.keep_lines);
+                        true
+                    });
+                    plain && complete && continuing
+                };
             let defer_single_unit_row_start = st.profile.hwpx_stored_layout()
                 && mt.allows_row_break_split()
                 && r > cursor_row
@@ -1995,10 +2102,9 @@ impl TypesetEngine {
                     // 행에는 이월 규칙을 적용하지 않는다.
                     let mut single_line_cell = false;
                     let mut multi_line_cell = false;
-                    for cell in table
-                        .cells
-                        .iter()
-                        .filter(|cell| cell.row as usize == r && cell.row_span == 1)
+                    for cell in layout_engine
+                        .cells_starting_on_row(table, r)
+                        .filter(|cell| cell.row_span == 1)
                     {
                         let saved_lines: usize = cell
                             .paragraphs
@@ -2031,6 +2137,7 @@ impl TypesetEngine {
                     styles,
                 );
             if r > cursor_row
+                && !repaginated_terminal_line
                 && (defer_single_unit_row_start
                     || (!cellbreak_complete_unit_keep
                         && !plain_paragraph_keep_contract
@@ -2063,15 +2170,15 @@ impl TypesetEngine {
                 // source owner가 drift하는 것은 현재 분할 row에 1×1 nested child가
                 // 직접 있는 경우로 확인됐다. 1×1 child가 없는 giant cell(#1949)은
                 // 같은 측정 차이를 보여도 이 보정 대상이 아니다.
-                let row_has_single_cell_nested = table.cells.iter().any(|cell| {
-                    cell.row as usize == r
-                        && cell.paragraphs.iter().any(|paragraph| {
+                let row_has_single_cell_nested =
+                    layout_engine.cells_starting_on_row(table, r).any(|cell| {
+                        cell.paragraphs.iter().any(|paragraph| {
                             paragraph.controls.iter().any(|control| {
                                 matches!(control, Control::Table(nested)
                                     if nested.row_count == 1 && nested.col_count == 1)
                             })
                         })
-                });
+                    });
                 let continuation_nested_owner_boundary =
                     r == cursor_row && is_continuation && !row_start_cut.is_empty();
                 // 일반 native continuation에 strict cut을 넓히면 원본 giant-cell이

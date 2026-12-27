@@ -17,7 +17,11 @@ pub(in crate::renderer::typeset) struct TacFitPage<'a> {
     pub current_height: f64,
     pub base_column_height: f64,
     pub vpos_page_base: Option<i32>,
+    pub vpos_col_anchor: f64,
     pub current_items: &'a [PageItem],
+    /// 앞 문단이 이 쪽 맨 위로 넘긴 개체가 차지한 자리. 단을 닫을 때 항목이 되므로
+    /// `current_items`에는 아직 없다.
+    pub carried_frame: bool,
 }
 
 pub(in crate::renderer::typeset) struct TacFitPlan {
@@ -279,13 +283,22 @@ pub(super) fn prepare<S: crate::storage::Storage>(
             .filter(|&owner| {
                 crate::renderer::composer::owned_tac_prefix_rows(para, owner)
                     || super::super::terminal_tac_visible_prefix(para, owner)
+                    || super::super::stored_terminal_tac_reset_prefix(
+                        para,
+                        owner,
+                        page.profile,
+                        page.current_height,
+                        page.vpos_page_base,
+                        page.vpos_col_anchor,
+                        dpi,
+                    )
             })
             .is_some_and(|owner| {
                 page.current_height + fmt.line_content_height(0..owner, 0.0) <= available_height()
             })
     });
     let advance_before_place = page.current_height + height_for_fit > available_height()
-        && !page.current_items.is_empty()
+        && (!page.current_items.is_empty() || page.carried_frame)
         && has_tac
         && tac_count <= 1
         && !saved_single_tac_bottom_fits

@@ -639,10 +639,13 @@ pub(crate) fn recompose_horizontal_cell_lines_for_width_with_storage<S: crate::s
     let _: () = {
         let stored_geometry_policy = stored_geometry_policy.into();
         let style = styles.para_styles.get(para.para_shape_id as usize);
-        let stored_minimum_width = (repair_stored_overflow
-            && !stored_geometry_policy.requires_realign)
-            .then(|| stored_minimum_cell_row_width(para, cell_inner_width_px, style, dpi))
-            .flatten();
+        let stored_minimum_width = stored_minimum_cell_row_width(
+            stored_geometry_policy,
+            para,
+            cell_inner_width_px,
+            style,
+            dpi,
+        );
         let cell_box = stored_minimum_width.map_or_else(
             || ParagraphBox::content_for_style(cell_inner_width_px, style, dpi),
             |minimum| ParagraphBox::content(0..minimum),
@@ -731,6 +734,7 @@ pub(crate) fn stored_rows_are_stale(
         inner_width_px,
         styles,
         frame,
+        false,
         &crate::storage::Unbounded,
     ) {
         Ok(value) => value,
@@ -896,6 +900,7 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
     // "한 줄로 입력"(SQUEEZE) 칸. 한/글은 저장 줄 하나에 글을 밀어 넣고 넘치면 겹쳐 찍으므로
     // 과밀만으로는 저장 줄 나눔이 낡았다고 보지 않는다.
     frame: &LayoutFrame,
+    hwpx_stored_layout: bool,
     storage: &S,
 ) -> Result<bool, S::Error> {
     Ok({
@@ -933,7 +938,35 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
                 &ParagraphBox::content(frame.horizontal.clone()),
             );
         if !owns_row && stored_advances_changed(composed, styles, storage)? {
-            return Ok(true);
+            // 각주 번호가 들어간 HWP 본문도 동일한 문단 상자에 저장된 줄을 쓴다.
+            // 문화재 보존관리 권고문 19쪽의 휴먼명조 혼합 굵기는 2024 Print에서도
+            // 각주 11 뒤가 아니라 그 앞의 ‘산출’부터 다음 줄로 넘어간다.
+            // 실제 각주 폭에 따른 넘침은 바로 아래에서 별도로 검사한다.
+            let eligible = if hwpx_stored_layout {
+                para.controls.iter().all(line_breaking::control_is_width_neutral_marker)
+            } else if para.controls.is_empty() {
+                // 일반 본문도 저장된 각 줄이 원래 폭에 들어가면 단어 경계를 유지한다.
+                // 통계청 2024work 6쪽의 '원천자료'는 다음 줄 첫 단어다.
+                let dpi = styles.resolved_dpi.unwrap_or(crate::renderer::DEFAULT_DPI);
+                frame.exclusions.is_empty()
+                    && composed.lines.iter().zip(&para.line_segs).all(|(line, seg)| {
+                        estimate_composed_line_width(line, styles)
+                            <= crate::renderer::hwpunit_to_px(seg.segment_width, dpi)
+                    })
+            } else {
+                line_breaking::is_footnote_text_host(para)
+            };
+            if !eligible
+                || para.text.chars().any(char::is_control)
+                || para.cell_format_vpos_dirty
+                || !stored_word_tail::stored_rows_match_paragraph_box(
+                    para, &ParagraphBox::content(frame.horizontal.clone()),
+                )
+                || stored_rows_hold_resupplied_glyph(composed, styles, storage)?
+                || !mixed_human_myeongjo_emphasis(composed, styles, storage)?
+            {
+                return Ok(true);
+            }
         }
         if !frame.line_wrap_squeeze
             && stored_footnote_row_overflows(
@@ -1013,6 +1046,31 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
             .take(composed.lines.len().saturating_sub(1))
             .any(|(line, seg)| non_last_overfull(line, seg))
     })
+}
+
+/// 같은 휴먼명조의 굵기만 달라지는 본문인지 확인한다.
+/// 다른 한글 글꼴이 섞인 문단과 영문 대체 프로그램을 쓰는 문단은 그대로 다시 잰다.
+fn mixed_human_myeongjo_emphasis<S: crate::storage::Storage>(
+    composed: &ComposedParagraph,
+    styles: &ResolvedStyleSet,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    let mut regular = false;
+    let mut bold = false;
+    for run in composed.lines.iter().flat_map(|line| &line.runs) {
+        if !run.text.chars().any(|c| ('가'..='힣').contains(&c)) {
+            continue;
+        }
+        let style = run.try_text_style(styles, storage)?;
+        if !style.source_font_is_hft
+            || !crate::renderer::legacy_font_advances::uses_human_myeongjo_replacement_metrics(&style)
+        {
+            return Ok(false);
+        }
+        bold |= style.bold;
+        regular |= !style.bold;
+    }
+    Ok(regular && bold)
 }
 
 /// 저장 줄의 휴먼명조 한글을 원본과 다른 글꼴 프로그램으로 재는가

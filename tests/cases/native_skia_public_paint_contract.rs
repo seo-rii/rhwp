@@ -569,3 +569,90 @@ fn plain_hwp_pixels_match_the_observed_font_lookup_path() {
         assert!(pixels.bytes == reference.bytes, "page {}", page + 1);
     }
 }
+
+#[test]
+fn tibetan_and_myanmar_stacks_match_the_supplied_font_in_hwpx() {
+    // The green consonant stack and blue stack with vowel use the natural
+    // 64 px RAQM/FreeType ink extents of the original fonts. The red unmarked
+    // base retains its previous HWPX layout advance and nominal rendering.
+    for (script, file, font, expected) in [
+        (
+            "Tibetan",
+            include_bytes!("../fixtures/native_stacked_scripts/tibetan.hwpx").as_slice(),
+            include_bytes!("../fixtures/native_stacked_scripts/tibetan.ttf").as_slice(),
+            [(31, 74), (39, 54), (39, 78)],
+        ),
+        (
+            "Myanmar",
+            include_bytes!("../fixtures/native_stacked_scripts/myanmar.hwpx").as_slice(),
+            include_bytes!("../fixtures/native_stacked_scripts/myanmar.ttf").as_slice(),
+            [(31, 36), (64, 64), (105, 64)],
+        ),
+    ] {
+        let core = rhwp::DocumentCore::from_bytes(file).unwrap();
+        assert_eq!(core.page_count(), 1);
+        let page = core.build_page_layer_tree(0).unwrap();
+        let output = SkiaLayerRenderer::new()
+            .try_with_font_data(&[font.to_vec()])
+            .unwrap()
+            .render_raster_with_options(&page, Default::default())
+            .unwrap();
+        let image = decode_rgba(&output.bytes);
+        for (channel, (width, height)) in expected.into_iter().enumerate() {
+            let mut left = u32::MAX;
+            let mut top = u32::MAX;
+            let mut right = 0;
+            let mut bottom = 0;
+            for (x, y, pixel) in image.enumerate_pixels() {
+                if pixel[3] > 128
+                    && (0..3).all(|i| i == channel || pixel[channel].saturating_sub(pixel[i]) > 65)
+                {
+                    left = left.min(x);
+                    right = right.max(x);
+                    top = top.min(y);
+                    bottom = bottom.max(y);
+                }
+            }
+            assert!(left < right && top < bottom, "{script} ink {channel}");
+            let actual = (right - left + 1, bottom - top + 1);
+            assert!(
+                actual.0.abs_diff(width) <= 2 && actual.1.abs_diff(height) <= 2,
+                "{script} run {channel}: {actual:?} vs ({width}, {height})"
+            );
+        }
+    }
+}
+
+#[test]
+fn tibetan_section_opening_line_keeps_the_saved_baseline_inside_its_box() {
+    use rhwp::renderer::hwpunit_to_px;
+    use rhwp::renderer::render_tree::{RenderNode, RenderNodeType, TextLineNode};
+
+    fn section_opening_line(node: &RenderNode) -> Option<&TextLineNode> {
+        match &node.node_type {
+            RenderNodeType::TextLine(line)
+                if line.section_index == Some(0)
+                    && line.para_index == Some(0)
+                    && line.line_index == Some(0) =>
+            {
+                Some(line)
+            }
+            _ => node.children.iter().find_map(section_opening_line),
+        }
+    }
+
+    // 관계형: 같은 저장 줄의 기준선과 출력 줄을 비교한다.
+    // 한컴 2024 Print 1쪽에서 Native·fresh WASM 모두 raw 100.00%를 확인했다.
+    let fixture = include_bytes!("../../samples/issue8701/tibetan-stacked-resaved-2024.hwpx");
+    let source = rhwp::parser::parse_document(fixture).unwrap();
+    let saved = &source.sections[0].paragraphs[0].line_segs[0];
+    assert!(saved.text_height < saved.baseline_distance);
+    assert!(saved.baseline_distance <= saved.line_height);
+
+    let mut core = rhwp::DocumentCore::from_bytes(fixture).unwrap();
+    core.set_hangul2024_compat(true);
+    let tree = core.build_page_render_tree(0).unwrap();
+    let line = section_opening_line(&tree.root).expect("구역의 첫 저장 줄");
+    let stored_baseline = hwpunit_to_px(saved.baseline_distance, 96.0);
+    assert!((line.baseline - stored_baseline).abs() <= f64::EPSILON);
+}
