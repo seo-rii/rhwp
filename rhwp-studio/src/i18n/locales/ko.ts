@@ -992,6 +992,10 @@ const catalog = {
   "dialog.charShape.tab.borderFill": "테두리/배경",
   "dialog.charShape.tab.extended": "확장",
   "dialog.charShape.titleBar.text": "글자 모양",
+  "dialog.chartData.type": "차트 종류",
+  "dialog.chartData.column": "묶은 세로 막대형",
+  "dialog.chartData.bar": "묶은 가로 막대형",
+  "dialog.chartData.line": "꺾은선형",
   "dialog.chartData.corner.text": "카테고리",
   "dialog.chartData.labelCell.tooltip": "계열마다 X 가 달라 한 열로 편집할 수 없습니다.",
   "dialog.chartData.labelCell.tooltip.x3df2db": "다층 또는 계열별 카테고리라 한 열로 편집할 수 없습니다.",
@@ -2822,6 +2826,9 @@ const catalog = {
   "ui.image.unreadable": "브라우저가 이 이미지 파일을 읽지 못했습니다.",
   "ui.image.noParagraph": "그림을 넣을 문단을 찾지 못했습니다.",
   "ui.image.noSize": "이미지 크기를 확인할 수 없습니다.",
+  "law.checking": "로그인 세션을 확인하고 있습니다.",
+  "law.unavailable": "로그인 세션을 확인하지 못했습니다.",
+  "law.retry": "다시 시도",
 } as const;
 
 export default catalog;

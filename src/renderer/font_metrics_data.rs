@@ -149,6 +149,15 @@ pub(crate) fn source_descent_em(name: &str, bold: bool, italic: bool) -> Option<
     }
 }
 
+/// EMF의 TA_TOP용 상승량. 일반 문단의 줄 상자나 글자 하강량에는 적용하지 않는다.
+pub(crate) fn emf_ascent_em(name: &str, bold: bool, italic: bool) -> Option<f64> {
+    // #8677 최종보고서 17쪽 한컴 2020 Print의 ArialMT hhea.
+    if name == "Arial" && !bold && !italic {
+        return Some(1854.0 / 2048.0);
+    }
+    source_descent_em(name, bold, italic).map(|descent| 1.0 - descent)
+}
+
 #[derive(Debug)]
 pub struct LatinRange {
     pub start: u32,
@@ -377,6 +386,9 @@ pub(crate) fn verified_missing_glyph_supplier(
         // CID 글꼴로 출력한다. U+2027도 화학 원본의 독립2020 Print에서 같은
         // 공급자와 178/1024em 전진을 확인했다. 다른 weight/style은 추정하지 않는다.
         ("Batang", 1024, false, false, '\u{2024}' | '\u{2027}') => Some("Haansoft Batang"),
+        // 같은 batang.ttc 의 Gungsuh face 에도 U+2024 가 없다. 취임사(docs#219) 5~7쪽의
+        // 독립 한컴 Print 는 궁서 사이의 `․`만 Haansoft Batang CID 글꼴로 그린다.
+        ("Gungsuh", 1024, false, false, '\u{2024}') => Some("Haansoft Batang"),
         // 같은 Batang 프로그램에는 U+220E(증명 끝 네모)도 없다. HACCP 시설 컨설팅 보고서
         // 14쪽 한컴 2020 Print 는 바탕 사이의 `∎`만 Haansoft Batang CID 글꼴로 그리고
         // 11pt 에서 11.03pt(1024/1024em) 전진한다(뒤 공백 0.5em, 다음 낱말 원점 일치).
@@ -409,13 +421,17 @@ pub(crate) fn verified_missing_glyph_supplier(
         ("Malgun Gothic", 2048, _, false, '\u{2218}') => Some("HCR Dotum"),
         // 기호 슬롯을 HY신명조 TTF로 지정한 독립2020 Print의 두 점은
         // HBATANG이다. HFT 한양신명조의 전진은 해당 overlay가 보존한다.
-        ("HYSinMyeongJo-Medium", 1024, false, false, '\u{2024}' | '\u{2027}') => {
+        // 글머리 U+2981도 같은 프로그램의 결측이며 HBATANG이 공급한다(36300012 4쪽).
+        ("HYSinMyeongJo-Medium", 1024, false, false, '\u{2024}' | '\u{2027}' | '\u{2981}') => {
             Some("Haansoft Batang")
         }
         // H2HDRM의 확인된 U+2024 결측과 독립 한컴2020 Print의 실제 공급자다.
         // 음영/양각의 세 replay 모두 HBATANG을 사용하며 자연 전진은 기존
         // 공급 프로그램의 hmtx를 소비한다. 다른 문자·weight는 추정하지 않는다.
         ("HYHeadLine-Medium", 1024, false, false, '\u{2024}') => Some("Haansoft Batang"),
+        // H2GTRM.TTF 의 cmap 에도 U+2024 가 없다. 39191(docs#378) 18쪽의 독립 한컴 Print 는
+        // HY중고딕 본문 사이의 `․`만 Haansoft Batang 으로 그린다.
+        ("HYGothic-Medium", 1024, false, false, '\u{2024}') => Some("Haansoft Batang"),
         _ => None,
     }
 }

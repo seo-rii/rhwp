@@ -125,6 +125,13 @@ fn verified_technical_symbol_entry(metric: &FontMetric, ch: char) -> Option<(boo
     {
         return Some((true, 1024));
     }
+    // HBATANG.TTF 35f84328…의 U+2981 hmtx는 1024/1024em이다. 36300012 4쪽의 독립 한컴
+    // 2020 Print에서도 14pt 글머리 뒤의 글자가 18.56px 뒤에서 시작한다.
+    if (metric.name, metric.em_size, metric.bold, metric.italic, ch)
+        == ("Haansoft Batang", 1024, false, false, '\u{2981}')
+    {
+        return Some((true, 1024));
+    }
     // 위 HBATANG.TTF 1.21의 cmap과 hmtx에서 U+2500..U+257F 128자 모두 1024/1024em.
     // 한컴 Print의 U+2502도 9pt에서 9pt 전진한다. HNC 반각 괘선은 이 범위 밖이다.
     // 기존 U+257A는 화학 원본 Print의 Haansoft Batang(xref 28, glyph 6)으로도 확인했다.
@@ -213,6 +220,14 @@ pub(crate) fn verified_program_has_glyph(metric: &FontMetric, ch: char) -> Optio
     {
         return Some(false);
     }
+    // H2MJSM.TTF f78f5388…925b 제0 face의 cmap에도 U+2981이 없다. 독립 한컴 2020
+    // Print(36300012 4쪽)는 HBATANG 글리프로 찍고 1em 뒤에서 다음 글자를 시작한다.
+    if ch == '\u{2981}'
+        && (metric.name, metric.em_size, metric.bold, metric.italic)
+            == ("HYSinMyeongJo-Medium", 1024, false, false)
+    {
+        return Some(false);
+    }
     // 같은 등록 프로그램의 cmap 결측이다. 폭 표에 없다는 사실만으로
     // 결측을 추정하지 않으며, 다른 weight/style 프로그램에는 적용하지 않는다.
     // U+2027도 같은 원 프로그램에서 결측이고 Haansoft Batang이 공급한다.
@@ -232,10 +247,15 @@ pub(crate) fn verified_program_has_glyph(metric: &FontMetric, ch: char) -> Optio
             // H2HDRM.TTF e50c7200521c3ea59840e5dd42e79708905a74a607f2300ed862fe2491caf831:
             // 원 프로그램 cmap의 확인된 결측이다. 폭 표의 미수집을 뜻하지 않는다.
             ("HYHeadLine-Medium", 1024, false, false) if ch == '\u{2024}' => return Some(false),
+            // H2GTRM.TTF 0b18f81f9d46… regular cmap 의 확인된 결측이다. U+2024 만 해소한다.
+            ("HYGothic-Medium", 1024, false, false) if ch == '\u{2024}' => return Some(false),
             // [#8419] batang.ttc 51d9a8d4205239c865e24b6eb7e6e6dbacfd59c3e2c46f623db0af45e169c9d8:
             // Batang regular cmap에 U+2024·U+2027이 모두 없다. 후자의 공급자도
             // 화학 원본 27쪽의 독립 Print xref28·glyph7(178/1024em)로 확인했다.
             ("Batang", 1024, false, false) => return Some(false),
+            // 같은 batang.ttc 의 Gungsuh regular cmap 결측. 공급자는 독립 Print 로
+            // 확인한 U+2024 만 해소한다.
+            ("Gungsuh", 1024, false, false) if ch == '\u{2024}' => return Some(false),
             // batang.TTC의 BatangChe에는 U+2024와 U+2027이 모두 없으며
             // 독립 한컴 Print의 실제 공급자는 Haansoft Batang이다.
             ("BatangChe", 1024, false, false) => return Some(false),

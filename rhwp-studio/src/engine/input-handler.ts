@@ -426,6 +426,7 @@ export class InputHandler {
   } | null = null;
 
   // 표 이동 드래그 상태
+  private inlineDrag: import('./inline-control-drag').InlineDrag | null = null;
   private isMoveDragging = false;
   private moveDragState: {
     tableRef: { sec: number; ppi: number; ci: number };
@@ -4277,14 +4278,7 @@ export class InputHandler {
             this.caret.update(rect, zoom);
           } else {
             const charWidth = rect.x - startRect.x;
-            const text = _text.hangulCompositionText(_text.typedText.call(this) || '', this._lastCompositionText);
-            // 현재 커서 위치의 글꼴 정보
-            let fontFamily = 'sans-serif';
-            try {
-              const props = this.getCharPropertiesAtCursor();
-              if (props.fontFamily) fontFamily = props.fontFamily;
-            } catch { /* fallback */ }
-            this.caret.showComposition(startRect, charWidth, zoom, text, fontFamily);
+            this.caret.showComposition(startRect, charWidth, zoom);
           }
         } catch {
           // getCursorRect 실패 시 일반 캐럿
@@ -5034,6 +5028,11 @@ export class InputHandler {
   /** textarea에 포커스를 복원한다 (대화상자 닫힌 후 등) */
   focus(): void {
     this.focusTextarea();
+  }
+
+  /** 포커스가 편집기 textarea에 있는지 — 전역 단축키가 편집기 포커스를 빼앗지 않게 판단한다 */
+  isEditorFocused(): boolean {
+    return document.activeElement === this.textarea;
   }
 
   deactivate(): void {
