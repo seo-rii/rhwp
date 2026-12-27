@@ -63,7 +63,7 @@ fn cmd_gated(name: &str, summary: &str, available: bool) -> serde_json::Value {
 /// (`batch.subcommands` 선례를 commands[] 항목으로 옮긴 모양 — 1차는 이름·요약만,
 /// 하위별 recordFields 분화는 별도 판단). 선언 ↔ 디스패치 실물의 대조는
 /// `tests/capabilities_subcommands_contract.rs` 가 USAGE 문자열과 실행 거동으로 잡는다.
-const EDIT_SUBCOMMANDS: [(&str, &str); 114] = [
+const EDIT_SUBCOMMANDS: [(&str, &str); 115] = [
     (
         "fill-fields",
         "누름틀(필드) 값 채우기 — --data 이름=값, 같은 이름은 [k] 순번 지목",
@@ -307,7 +307,7 @@ const EDIT_SUBCOMMANDS: [(&str, &str); 114] = [
     ),
     (
         "insert-image",
-        "도장·서명 그림 삽입 — --image/--page/--x/--y (HWPUNIT)",
+        "도장·서명 그림 삽입 — --image/--page/--x/--y (HWPUNIT), --wrap/--treat-as-char",
     ),
     (
         "group-shapes",
@@ -321,12 +321,16 @@ const EDIT_SUBCOMMANDS: [(&str, &str); 114] = [
     ),
     (
         "insert-picture",
-        "본문·표 칸 그림 삽입 — --image/--section/--para/--offset 또는 --table/--row/--col",
+        "본문·표 칸 그림 삽입 — --image/--section/--para/--offset 또는 --table/--row/--col, --wrap/--treat-as-char",
+    ),
+    (
+        "replace-image",
+        "본문·표 칸 그림의 이미지 교체 — --image/--ctrl/--section/--para 또는 --table/--row/--col",
     ),
     ("delete-picture", "본문 그림 삭제 — --section/--para/--ctrl"),
     (
         "set-picture",
-        "본문 그림 속성 — --section/--para/--ctrl/--props",
+        "본문·표 칸 그림 속성 — --section/--para 또는 --table/--row/--col, --ctrl/--props",
     ),
     (
         "move-picture",

@@ -6,9 +6,17 @@ rhwp 내부 보안 패치 dependency이며, 원 저작권·라이선스·NOTICE�
 소스 루트의 `Cargo.toml.orig`도 원문이지만 Cargo는 패키징 시 이 경로를 현재 manifest로
 다시 생성하므로, 패키지 안의 원본 확인에는 `upstream/Cargo.toml.orig`를 사용한다.
 코드 import 호환성을 위한 lib 이름 `pdf_oxide`와 별개로 package 이름은
-`rhwp-pdf-import-backend`, 내부 버전은 `0.3.78-rhwp.1`이다.
+`rhwp-pdf-import-backend`, 내부 버전은 `0.3.78-rhwp.3`이다.
 
 ## 원본과 추적
+
+### 0.3.78-rhwp.3 변경 사항
+
+- #10076에서 여러 글꼴이 공유하는 간접 ToUnicode 스트림을 가져오기 요청 안에서 재사용한다.
+- #10154에서 색인 이미지 조각을 이어서 처리하는 `PdfImageHandle::consecutive_indexed_strip`과
+  `PdfImageHandle::decode_indexed_strips`를 추가했다. Type3 글꼴에서 잉크가 없는 문자는
+  `FontInfo::type3_empty_unicode`로 전달한다. 이 세 API를 사용하는 rhwp는
+  `0.3.78-rhwp.2`와 호환되지 않는다.
 
 ### #8415 요청 예산 내 PDF 암호 인증
 
@@ -36,7 +44,11 @@ parser 모든 할당 경계의 보장은 이 변경으로 주장하지 않는다
 `extract_paths_with_clips`의 실제 text-show 장부에 `Tr=1/2`의 획 두께·색·채움 여부·
 투명도·선 연결·miter를 추가한다. page/Form의 q/Q 상태와 ExtGState를 재사용하며,
 획 두께는 글자 크기가 아니라 사용자 좌표계와 균일 CTM으로 변환한다. 텍스트를 그림으로
-치환하거나 weight를 강제로 올리지 않는다. 비균일 CTM·점선·글리프 clip 결합 등 아직
+치환하거나 weight를 강제로 올리지 않는다. 직교하는 두 축의 획 폭 차이가 저장 단위인
+1/1000pt 하나를 넘지 않으면 균일한 획으로 받는다. 두 축 중 좁은 폭에 0.001pt를 더한 뒤
+비교 상한을 입력 정밀도에 맞춘다. 1pt와 1.001pt는 축 순서에 관계없이 수용하고
+1pt와 1.00101pt는 거절한다. 인쇄 드라이버가 X/Y 해상도를 따로
+반올림한 CTM이 여기에 해당한다. 그보다 큰 비균일 CTM·점선·글리프 clip 결합 등 아직
 표현하지 못하는 획은 `UnsupportedTextPaint`로 전달한다. 호출자는
 `PDF_TEXT_UNSUPPORTED`로 표시한다. 일반 검색 API의 반환 계약은 바꾸지 않는다.
 
