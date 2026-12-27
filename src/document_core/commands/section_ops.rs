@@ -50,17 +50,19 @@ impl DocumentCore {
         let length = logical_paragraph_length(para);
         let char_offset = char_offset.min(length);
         let last = para_idx + 1 == section.paragraphs.len();
-        // 쪽·단 나누기가 걸린 문단의 처음에서는 한/글처럼 문단을 나눠, 나누기를 지닌 빈 문단을 앞
-        // 구역에 남긴다(한/글 12.30에서 확인: 쪽이 하나 는다). HWP 3.0의 자연 쪽 경계에서 합성한
-        // 쪽 나누기는 사용자가 넣은 나누기가 아니다.
-        let broken = match para.column_type {
+        // 쪽·단·다단 설정 나누기가 걸린 문단의 처음에서는 한/글처럼 문단을 나눠, 나누기를 지닌 빈
+        // 문단을 앞 구역에 남긴다(한/글 12.30에서 확인: 쪽이 하나 는다). 다음 문단에 나누기가 걸린
+        // 문단의 끝에서도 문단을 나눠 새 구역이 빈 문단으로 시작하고, 나누기는 뒤 문단에 남는다.
+        // HWP 3.0의 자연 쪽 경계에서 합성한 쪽 나누기는 사용자가 넣은 나누기가 아니다.
+        let broken = |para: &Paragraph| match para.column_type {
             ColumnBreakType::Page => !para.page_break_synthesized,
-            ColumnBreakType::Column => true,
+            ColumnBreakType::Column | ColumnBreakType::MultiColumn => true,
             _ => false,
         };
-        let first_moved = if char_offset == 0 && para_idx > 0 && !broken {
+        let next_broken = section.paragraphs.get(para_idx + 1).is_some_and(broken);
+        let first_moved = if char_offset == 0 && para_idx > 0 && !broken(para) {
             para_idx
-        } else if char_offset == length && length > 0 && !last {
+        } else if char_offset == length && length > 0 && !last && !next_broken {
             para_idx + 1
         } else {
             self.split_paragraph_native(section_idx, para_idx, char_offset, None)?;
@@ -88,7 +90,11 @@ impl DocumentCore {
         section_def.equation_num = 0;
         let mut paragraphs = section.paragraphs.split_off(first_moved);
         section.raw_stream = None;
-        section.raw_provenance = None;
+        let source_cache_seal = section
+            .raw_provenance
+            .take()
+            .filter(|seal| seal.preserves_source_line_cache);
+        section.raw_provenance = source_cache_seal.clone();
         // 읽을 때 구역 정의는 구역 안 마지막 정의를 따른다. 옮긴 쪽에 정의가 있었으면 남은 구역은
         // 제 첫 문단의 정의를 되찾는다.
         let moved_def = paragraphs.iter().any(|para| {
@@ -160,7 +166,7 @@ impl DocumentCore {
                 paragraphs,
                 trailing_lists: None,
                 raw_stream: None,
-                raw_provenance: None,
+                raw_provenance: source_cache_seal,
             },
         );
         if tail_sealed {
@@ -200,7 +206,11 @@ impl DocumentCore {
         let rewrap = (self.body_wrap_width(section_idx) - self.body_wrap_width(previous)).abs()
             > f64::EPSILON;
         let tail_sealed = crate::model::section_tail::validate_preservation(&self.document).is_ok();
-        let mut paragraphs = self.document.sections.remove(section_idx).paragraphs;
+        let removed = self.document.sections.remove(section_idx);
+        let removed_source_cache = removed
+            .raw_provenance
+            .filter(|seal| seal.preserves_source_line_cache);
+        let mut paragraphs = removed.paragraphs;
         if rewrap {
             for para in &mut paragraphs {
                 para.invalidate_layout_inputs();
@@ -230,7 +240,11 @@ impl DocumentCore {
         let target = &mut self.document.sections[previous];
         target.paragraphs = merged;
         target.raw_stream = None;
-        target.raw_provenance = None;
+        target.raw_provenance = target
+            .raw_provenance
+            .take()
+            .filter(|seal| seal.preserves_source_line_cache)
+            .or(removed_source_cache);
         if tail_sealed {
             self.document.seal_section_tail_provenance();
         }

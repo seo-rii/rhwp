@@ -105,10 +105,13 @@ internal sealed partial class NativeWorkerDispatcher
         JsonElement result = Poll(handle, submitted.RootElement.GetProperty("requestId").GetUInt64(), cancellation);
         if (result.TryGetProperty("saveCleanup", out JsonElement cleanup))
         {
+            // This prepare reached Native and replaced any earlier token.
+            preparedCheckpoint = null;
             RequireSuccess(cleanup);
             GetCompleted(Poll(handle, cleanup.GetProperty("requestId").GetUInt64(), CancellationToken.None));
         }
         GetCompleted(result);
+        preparedCheckpoint = null;
 
         ulong buffer = result.GetProperty("buffer").GetUInt64();
         ulong token = result.GetProperty("token").GetUInt64();
@@ -129,6 +132,7 @@ internal sealed partial class NativeWorkerDispatcher
 
                 byte[] bytes = CopyExactBuffer(buffer, length);
                 cancellation.ThrowIfCancellationRequested();
+                preparedCheckpoint = new SaveCheckpoint(token, expected.Revision, historyPosition);
                 return new PreparedDocumentSave(expected, token, bytes, report);
             }
             finally
@@ -163,10 +167,13 @@ internal sealed partial class NativeWorkerDispatcher
 
         DocumentSaveStatus status = Read<DocumentSaveStatus>(result.GetProperty("status"));
         target = new DocumentTarget(documentId, status.Revision);
-        if (command == "acknowledgeSave" && status.SavedRevision is ulong saved &&
-            saved >= committedRevision)
-            dirty = false;
+        if (preparedCheckpoint is { } prepared && prepared.Token == token)
+        {
+            preparedCheckpoint = null;
+            if (command == "acknowledgeSave")
+                savedPosition = status.SavedRevision == prepared.Revision ? prepared.Position : null;
+        }
 
-        return status with { Dirty = dirty };
+        return status with { Dirty = IsDirty };
     }
 }

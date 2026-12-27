@@ -17,7 +17,7 @@ code head의 기존 CI·증적 재사용은 그 조건을 확인해 기록한다
 | 적용 역할 | 검증 책임 |
 | --- | --- |
 | 일반 사용자·외부 contributor | 변경 범위에 따른 일반 검증과 Native/fresh WASM 시각 증적 제출. 조판 영향 PR의 편람 HWPX Native 383쪽 통과도 포함한다. 비공개 기준 글꼴 보유나 정본 보호 TSV 전체의 특별 하락 금지 검증은 제출 조건이 아니다. |
-| 통합 담당 collaborator·maintainer | 위 일반 검증에 더해 조판·렌더링 영향 PR의 정본 보호 TSV 전체에 대한 특별 하락 금지 검증을 완료한다. 이 특별 검증의 원본 글꼴 확보·환경 정합·보정·재검증도 통합 담당자의 책임이다. |
+| 통합 담당 collaborator·maintainer | 위 일반 검증에 더해 조판·렌더링 영향 PR의 정본 보호 TSV 전체에 대한 특별 하락 금지 검증을 완료한다. 이 특별 검증의 원본 글꼴 확보·환경 정합·보정·재검증도 통합 담당자의 책임이다. 보호문서 일괄 실행 계획에는 실제 연결 그림 공급도 이관하고, `sample10` WASM 첫 쪽의 그림 세 개를 [연결 그림 공급 절차](../verification/visual_sweep_guide.md)에 따라 전쪽 실행 전에 확인한다. |
 
 **조판에 영향을 주는 변경이 포함된 PR은 일반 기여자를 포함하여 제출 전 최종 head에서
 행정업무운영 편람 HWPX Native 383쪽을 정본에 대조해 통과해야 한다.**
@@ -30,7 +30,7 @@ code head의 기존 CI·증적 재사용은 그 조건을 확인해 기록한다
 어느 경로든 하한 미달·정본 대비 하락·누락·쪽수 불일치는 제출 보류다. 실행 head·명령·결과와
 전체 TSV를 기록한다.
 편람 gate와 별도로, [정본 보호 TSV 전체의 특별 하락 금지 검증](../verification/visual_verification_governance.md#정본-보호-tsv의-공식-표시값-보존)은
-통합 담당 collaborator·maintainer만 수행한다. 일반 기여자에게 비공개 기준 글꼴 설치나 이 특별 검증의 재현을 요구하지 않는다.
+통합 담당 collaborator·maintainer만 수행한다. 고정한 devel에서도 재현되는 글꼴 차이는 위 절의 환경별 리뷰 하한으로 판정한다. 일반 기여자에게 비공개 기준 글꼴 설치나 이 특별 검증의 재현을 요구하지 않는다.
 기본 검증 환경에서 Native·fresh WASM 전쪽을 확인하며 추가 OS 실행은 위 절의 적용 조건과 영향 범위를 따른다.
 일반 시각 검증의 자동 90% 하한과 쪽수·내용 보존을 확인한다. 제출 전 조판·렌더링 차이는
 Native·fresh WASM 양쪽 모두 전쪽 98% 이상으로 보정하고, 가능한 경우 100%까지 개선한다.
@@ -201,6 +201,61 @@ WASM 패키지를 `--wasm-pkg`로 지정한다. 후보 역시 별도 output 경�
 후보 브랜치에서 실행 중인 검증이나 미커밋 변경이 있으면, 같은 SHA로 이미 고정한 기준 산출물을
 사용하거나 해당 작업이 끝난 뒤 기준을 준비한다. `devel` 동기화로 기준 SHA가 달라졌다면 그 SHA를
 빌드하고 보존한다.
+
+#### 평소 리뷰
+
+변경 범위에 따른 4.3의 검증과 기존 OS별 격리 절차를 따른다. 기준판 비교가 필요한 리뷰에서는
+최신 `upstream/devel`과 일치하는 깨끗한 checkout에서 다음 명령으로 기준판을 고정하거나 재사용한다.
+
+~~~sh
+python3 scripts/review_base_tools.py
+~~~
+
+기본 기준 ref는 `upstream/devel`이다. 이미 지정된 `CARGO_TARGET_DIR` 또는 Cargo에 설정된
+별도 target을 사용한다. Cargo가 일반 `target/`을 사용하는 환경에서는 Git 기본 작업공간의
+`target/pr-review`를 사용한다. 기본 출력은 같은 기본 작업공간의
+`output/pr-review/<기준 커밋의 전체 SHA>/base-tools/`다. 검토명이 주어지지 않은 경우 SHA를
+검토명으로 사용하므로 연결된 worktree에서도 같은 기준판을 찾는다. 기존의 검토명 디렉터리를
+사용하려면 `--out output/pr-review/<검토명>/base-tools`를 지정한다. 다른 공용 target은
+`--target-dir`, 다른 기준 커밋은 `--ref`로 각각 바꿀 수 있다. 명시한 상대 경로는 실행 위치 기준이다.
+
+최초 실행은 Native Skia CLI와 표준 release web 패키지를 전용 임시 위치에 빌드한 뒤 한 번에
+공개한다. Cargo가 보고한 실행 파일과 설치본의 해시, Native·WASM 의존 파일에 기록된
+소스 경로도 확인해 공용 target의 다른 checkout 산출물이 섞이면 중단한다. 같은 명령을 다시 실행하면 기준 SHA, 빌드 조건, 도구 및 고정 파일의 해시를 검사한다.
+기준판을 만든 checkout의 도구·Cargo 설정으로 재사용하려면 다른 worktree에서도
+`--source <기준-checkout>`을 지정할 수 있다. 빌드 조건을 의도적으로 바꾼 경우에는 새 출력 경로를 지정한다. 알려진 수정 전 증상이 있는 경우 실제 입력과 독립적으로 확인한
+결과를 사용한다. 결정적인 CLI 출력은 `--probe <JSON>`의 `args` 배열과 `stdout_sha256`으로
+빌드·재사용 직후 확인할 수 있다. 그림·편집 동작은 기존 재현 절차로 확인한다.
+비교 시 고정한 `rhwp`(Windows는 `rhwp.exe`)와 `pkg`를 지정한다. Studio 또는 직접 WASM PNG
+검증의 `RHWP_WASM_BUILD_MANIFEST`에 `base-tools/wasm/build.json`을 지정하면 실제 브라우저 초기화
+응답 해시를 대조한다. 후보를 실행할 때는 후보의 manifest로 바꾼다.
+
+#### 글꼴 환경이 바뀐 경우
+
+- **회귀 검사의 격리 환경이나 임시 폴더를 바꾼 경우**에는 전체 회귀에 사용할 동일한 격리
+  프로세스 안에서 `python3 scripts/review_font_preflight.py isolated --binary <release-test-libtest>`로
+  합성 글꼴 검사 한 건을 먼저 실행한다. 바이너리를 아직 준비하지 않았으면 `--binary` 대신
+  `--target-dir <공용-target>`을 사용한다. 파일 접근을 차단하는 격리 방식은 호스트에서
+  읽히는 개인 글꼴을 `--blocked-font <파일>`로 지정해 차단을 확인할 수 있다. 실제 노출 목록과
+  집중·전체 회귀는 기존 [최소 글꼴 환경 절차](#회귀-테스트의-최소-글꼴-환경)에 따라 확인한다.
+- **보호 문서의 시각 검증에 쓰는 글꼴 공급이 바뀐 경우**에는
+  [대표 쪽 글꼴 진단](../verification/visual_sweep_guide.md#글꼴-공급이-바뀐-경우의-대표-쪽-진단)에 따라
+  `review_font_preflight.py visual`로 해당 backend의 선택 기록을 대조한 뒤, 기존의 동일 조건
+  기준판·후보 전쪽 비교와 판독을 진행한다.
+
+#### nextest 성능을 조사하는 경우
+
+평소에는 기존 `cargo nextest run`을 사용한다. 단계별 시간이 필요할 때만 같은 격리 환경에서
+아래처럼 실행한다. `--` 뒤에는 평소 쓰던 `cargo nextest run`의 인자 전체를 그대로 넣는다.
+필터·스레드 수·프로필도 원래 실행에 맞춘다. `--timing`은 이번 실행의 새 파일 경로다.
+
+~~~sh
+python3 scripts/review_nextest.py --timing <검토-output>/nextest-time.json -- --locked --cargo-profile release-test --target-dir <공용-target> --tests --no-fail-fast
+~~~
+
+JSON은 Cargo 완료, 목록 수집 후 실행 시작, 첫 결과, 최종 집계와 종료 시각을 기록한다.
+첫 테스트 시작은 결과 수신 시각과 개별 실행 시간에서 구한 추정값이다. 출력에서 확인할 수
+없는 경계는 생략한다.
 
 ### 리베이스로 반영한 PR의 기능 보존 검증
 
@@ -625,6 +680,10 @@ remote push, PR 생성, ready 전환, merge 승인과는 별개다.
 렌더링 baseline·golden·래칫 허용치 변경은 위 테스트 통과만으로 수용하지 않는다.
 [조판 규칙과 기준값 변경 증거](visual_fixture_evidence.md#조판-규칙과-기준값-변경-증거)를 확인하고,
 역할에 관계없이 [공통 준수 검토](intake_and_review.md#27-조판-원칙-준수-검토)에 근거와 판정을 남긴다.
+정본 보호 `final.tsv`를 갱신하면 `manifest.json`의 `table_sha256`, `scripts/visual_sweep_handbook.py`의
+`BASELINE_SHA`, `scripts/data/contributor_visual_gate.json`의 `baseline_sha256`를 같은 실측 SHA-256으로
+함께 갱신한다. 해당 PR을 제출하기 전에 CI의 `Validate Visual Sweep PNG contracts`와 같은
+`python -m unittest discover -s scripts/tests -p 'test_visual_sweep*.py'`를 CI에 고정된 Python 의존성으로 실행한다.
 
 분할·이어받기 변경은 [공통 입증 절차](../../../AGENTS.md#분할이어받기-변경의-입증)의 작은 경계
 검사와 영향 페이지 Visual Sweep을 먼저 수행해 수정 방향을 확인한다. 그 뒤 위 범위별 필수 검증을
@@ -667,6 +726,9 @@ GitHub CI에서가 아니라 PR을 열기 전에 누락된 consumer를 발견해
   재로드한 모델을 다시 저장한 뒤에도 변경한 속성·내용과 기존 개체·목록·참조 관계가 보존되어야 한다.
 - 지원하는 HWP/HWPX 저장 형식을 각각 확인한다. 형식 간 저장 경로를 변경했다면 해당 교차 저장도
   포함한다. 같은 저장 영역이나 자원을 공유하는 기능은 함께 사용한 입력과 정상 대조군을 확인한다.
+- 파서·직렬화기의 저장 필드나 레코드 배치를 바꾸면, 새 코드 생성본과 이전 rhwp 릴리스 저장본을
+  각각 검증한다. 영향을 받는 기존 배치별 대표 입력을 새 코드로 열어 값을 확인하고, 편집·재저장·재열기
+  뒤에도 보존되는지 검사한다. 이전 저장본의 저장 버전 또는 커밋과 확인한 필드를 PR 본문에 적는다.
 - 중요한 경계는 실제 공개 API·저장기·파서를 호출하는 자동 회귀 검사로 남긴다. 기대값은 독립 형식
   계약이나 유효한 저장본에서 정하며, 구현의 현재 출력을 그대로 기대값으로 복사하지 않는다.
 - PR 본문 또는 기존 검증 기록에 입력·실행 경로·source SHA·명령·결과와 내용 보존 판정을 적는다.
@@ -806,9 +868,11 @@ env -u RHWP_FONT_PATH cargo nextest run --locked --cargo-profile release-test \
   > output/pr-review/minimal-font/macos-nextest.log 2>&1
 ~~~
 
-Native Skia와 집중 검사도 이 격리 환경에서 같은 target을 순차 재사용한다. 브라우저 검사는
-로컬 글꼴 접근을 거부한 상태에서 기본 동작을 확인하며, 외부 글꼴 공급 기능은 라이선스 확인
-fixture를 명시하는 별도의 검사로 실행한다.
+Native Skia와 집중 검사도 이 격리 환경에서 같은 target을 순차 재사용한다. 최소 글꼴
+브라우저 검사는 로컬 글꼴 접근을 거부한 상태에서 기본 동작과 대체 경로를 확인한다.
+CanvasKit의 로컬 글꼴 소비가 검토 범위에 들면 준비·선택과 실제 화면은
+[CanvasKit 글꼴 준비와 실제 화면 확인](../verification/renderer_backend_verification.md#canvaskit-글꼴-준비와-실제-화면-확인)을
+따라 별도로 검증한다.
 
 현재 계정의 프로세스 파일 sandbox를 격리 환경으로 사용할 때도 같은 검증이 필요하다.
 `~/Library/Fonts`·`/Library/Fonts`와 추가 탐색 경로, 허용 fixture 이외의 `ttfs` 및 이전 글꼴
@@ -824,6 +888,17 @@ fixture를 명시하는 별도의 검사로 실행한다.
 비활성화하는 방식으로 대체하지 않는다. 격리 프로필·허용 파일·실제 목록·환경별 결과를 기록한다.
 OS 버전이나 프로필 차이로 격리를 확인하지 못한 범위는 검증 결과에 명시하며, 확인한 범위만
 최소 글꼴 환경의 검증 결과로 보고한다. 이를 이유로 VM 생성이나 계정 분리를 필수로 요구하지 않는다.
+
+**격리 프로필 사전 검증과 테스트 fixture 허용.** 전체 Cargo/nextest 컴파일 전에 소스의
+`include_bytes!` 및 명시적인 파일 로드가 사용하는 저장소 내 라이선스 확인 글꼴 fixture를
+대조한다. 예를 들어 `tests/cases/issue_4969_shaping_glyph_lowering.rs`는 컴파일 중
+`ttfs/redistributable/happiness-sans/HappinessSansVF.ttf`를 읽는다. 이 파일은 테스트 목적으로
+읽을 수 있어야 하며 자동 시스템 글꼴 공급 목록에는 추가하지 않는다. `ttfs/redistributable`
+전체를 차단하여 `Operation not permitted`로 컴파일이 실패하는 일을 반복하지 않는다.
+동일한 격리 프로필에서 실제 fixture 읽기와 개인 글꼴 읽기 차단을 함께 확인하고,
+CoreText/Fontconfig 노출 목록과 `review_font_preflight.py isolated`의 실제 테스트 성공을 기록한다.
+격리 설정 오류로 실패하면 허용 fixture 경계를 수정한 후 해당 사전 검사와 실패한 Cargo 검증을
+재실행한다. 성공한 동일 head의 검증 결과와 빌드 산출물은 재사용한다.
 
 #### Windows
 
@@ -1012,9 +1087,6 @@ try {
     $env:CARGO_TARGET_DIR = $rhwpReviewTargetDir
     .\scripts\wasm-pack-locked.ps1 --target web --out-dir pkg
     if ($LASTEXITCODE -ne 0) { throw 'fresh WASM 빌드 실패' }
-    foreach ($artifact in @('rhwp.js', 'rhwp_bg.wasm', 'rhwp.d.ts', 'rhwp_bg.wasm.d.ts')) {
-        Copy-Item "pkg/$artifact" "rhwp-studio/public/$artifact" -Force -ErrorAction Stop
-    }
 } finally {
     if ($null -eq $rhwpPreviousTargetDir) {
         Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
@@ -1024,12 +1096,15 @@ try {
 }
 ~~~
 
-어느 경로든 종료 코드·source SHA와 `pkg/`의 실제 산출물을 확인한다. Studio가 읽는
-`rhwp-studio/public/`의 JS·WASM과 해시가 일치하는지 확인하고, 같은 fresh package로 해당
+어느 경로든 종료 코드·source SHA와 `pkg/`의 실제 산출물을 확인한다. Studio가 실제로 받은 JS·WASM의
+해시를 해당 `pkg/`와 대조하고, 같은 fresh package로 해당
 브라우저 동작·Native/fresh WASM Visual Sweep을 완료한다. 컨테이너 빌드 성공만으로 이 검증을
 대신하지 않는다. 호스트에서 최적화까지 성공한 빌드도 정식 로컬 검증으로 인정하며 Docker를
 추가 실행할 필요는 없다. `--no-opt` 결과나 과거 package를 최종 fresh 산출물로 제출하지 않는다.
 최적화 실패 시 잔재·실행 프로세스·도구 환경을 조사해 보정한 뒤 다시 실행하며 검증을 생략하지 않는다.
+
+`public/`을 직접 제공하는 경로를 검증할 때는 빌드 성공 뒤 [명시적 동기화](../dev_environment_guide.md#wasm-빌드)로
+JS·WASM·타입 선언을 복사하고 해당 경로의 실제 응답을 대조한다.
 
 ## 4.3.1 새 HWP/HWPX fixture의 baseline 등록 — 코퍼스 래칫 일곱
 
@@ -1204,7 +1279,7 @@ iframe RPC 완료 시점이나 기본 옵션이 바뀌면 fresh WASM build와 �
 embed E2E를 추가한다. 기본값 변경은 옵션을 생략한 smoke에서도 loadFile 완료와 페이지 수를 기록한다.
 
 ~~~bash
-# 위 환경별 경로 중 하나로 fresh WASM 빌드·Studio 동기화를 완료한 뒤 실행한다.
+# 위 환경별 경로 중 하나로 fresh WASM 빌드를 완료한 뒤 실행한다.
 VITE_URL=http://127.0.0.1:7700 npm --prefix rhwp-studio run e2e:embed
 ~~~
 

@@ -1,7 +1,9 @@
 //! Commit representable body proposals through the same paragraph result as cells.
+use super::super::table_inference::page_rect;
 use super::*;
 use crate::model::shape::{DrawingObjAttr, RectangleShape, TextBox};
 use crate::parser::pdf::recognition::BodyRecognition;
+use pdf_oxide::geometry::Rect;
 
 fn intersects(a: &CommonObjAttr, b: &CommonObjAttr) -> bool {
     let (ax, ay) = (
@@ -143,6 +145,40 @@ fn paints_beneath_body<'a>(
         })
         .map(|(i, _)| i)
 }
+/// 원본 글자의 범위를 온전히 담고 글자보다 먼저 칠한 채움 도형의 그리기 순서. 낱말 상자의
+/// 채움은 흐름 본문 아래에 두고, 본문 옆 도형과 별도로 래스터화한 테두리는 기존 층을 유지한다.
+fn paints_before_body<'a>(
+    page: &'a ExtractedPage,
+    controls: &'a [Control],
+    consumed: &'a BTreeSet<usize>,
+    removed: &'a BTreeSet<usize>,
+    source_spans: &'a [usize],
+) -> impl Iterator<Item = i32> + 'a {
+    let first = consumed
+        .iter()
+        .filter_map(|&i| paint_frame(&controls[i]).map(|f| f.z_order))
+        .min();
+    controls.iter().enumerate().filter_map(move |(i, c)| {
+        let Control::Shape(shape) = c else {
+            return None;
+        };
+        let frame = shape.common();
+        let bounds = Rect::new(
+            frame.horizontal_offset as i32 as f32 / 100.,
+            frame.vertical_offset as i32 as f32 / 100.,
+            frame.width as f32 / 100.,
+            frame.height as f32 / 100.,
+        );
+        (!consumed.contains(&i)
+            && !removed.contains(&i)
+            && frame.z_order < first?
+            && paint_occludes(c)
+            && source_spans.iter().any(|&source| {
+                bounds.contains_rect(&page_rect(page.spans[source].bbox, page.media_box))
+            }))
+        .then_some(frame.z_order)
+    })
+}
 struct Prepared<'a> {
     proposal: &'a ParagraphProposal,
     item: FlowItem,
@@ -164,6 +200,12 @@ fn prepare<'a>(
         .any(|&i| super::super::text_clip::has_nonrectangular(page.span_clips[i].as_deref()))
     {
         return Err("source text clip requires positional editable owner".into());
+    }
+    if p.span_indices
+        .iter()
+        .any(|&i| has_type3_empty_character(page, i))
+    {
+        return Err("mixed Type3 paint requires per-character positional owner".into());
     }
     let allocation = Allocation(&page.import_budget);
     let mut owned = BTreeSet::new();
@@ -274,8 +316,9 @@ impl Output {
         controls: &[Control],
         removed: &mut BTreeSet<usize>,
         next_id: &mut u32,
-        allocation: Allocation<'_>,
+        page: &ExtractedPage,
     ) -> Result<bool, String> {
+        let allocation = Allocation(&page.import_budget);
         if batch.is_empty() {
             return Ok(true);
         }
@@ -329,7 +372,10 @@ impl Output {
         let committed = match built {
             Ok((next, control)) => {
                 self.paragraphs += count;
-                allocation.push(&mut self.reports, request_json!(allocation, {"region":ri,"status":"paragraph_ir","instanceId":*next_id,"paragraphCount":count,"textBox":text_box,"paragraphRights":paragraph_rights,"spans":spans})?).map_err(message)?;
+                let backdrops = allocation
+                    .collect(paints_before_body(page, controls, &owned, removed, &spans))
+                    .map_err(message)?;
+                allocation.push(&mut self.reports, request_json!(allocation, {"region":ri,"status":"paragraph_ir","instanceId":*next_id,"paragraphCount":count,"textBox":text_box,"paragraphRights":paragraph_rights,"backdrops":backdrops,"spans":spans})?).map_err(message)?;
                 allocation
                     .push(&mut self.frames, control)
                     .map_err(message)?;
@@ -365,7 +411,54 @@ pub(super) fn lower(
 ) -> Result<(Vec<Control>, Value, BTreeSet<usize>), String> {
     let allocation = Allocation(&page.import_budget);
     let mut output = Output::default();
+    let unresolved_grid = page.snapshot["tableDetection"]["rejectedComponents"]
+        .as_array()
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["edgeCount"].as_u64().is_some_and(|n| n >= 8))
+        });
     for (ri, region) in page.recognition.body.iter().enumerate() {
+        // Numeric rows with multiple independent fields in an unresolved ruled
+        // grid are not prose paragraphs. Keep their source positioned owners
+        // (including the row labels) until the cell geometry can be recognized.
+        let tabular = unresolved_grid
+            && region
+                .recognition
+                .paragraphs
+                .iter()
+                .flat_map(|p| &p.lines)
+                .filter(|line| {
+                    line.indices
+                        .iter()
+                        .filter(|&&index| {
+                            page.spans.get(index).is_some_and(|span| {
+                                let text = span.text.trim();
+                                text.chars().any(|c| c.is_ascii_digit())
+                                    && text.chars().all(|c| {
+                                        c.is_ascii_digit()
+                                            || c.is_whitespace()
+                                            || ".,%()+-△▲".contains(c)
+                                    })
+                            })
+                        })
+                        .take(5)
+                        .count()
+                        == 5
+                })
+                .take(2)
+                .count()
+                == 2;
+        if tabular {
+            for (pi, paragraph) in region.recognition.paragraphs.iter().enumerate() {
+                allocation.push(&mut output.reports, request_json!(allocation, {
+                    "region":ri,"paragraph":pi,"status":"retained_positioned_spans",
+                    "reason":"unresolved ruled grid with independently positioned numeric fields",
+                    "spans":paragraph.span_indices
+                })?).map_err(message)?;
+            }
+            continue;
+        }
         let mut batch = Vec::new();
         let mut batch_start = checkpoint(doc, typography);
         for (pi, p) in region.recognition.paragraphs.iter().enumerate() {
@@ -401,7 +494,7 @@ pub(super) fn lower(
                         controls,
                         removed,
                         next_id,
-                        allocation,
+                        page,
                     )?;
                 }
             }
@@ -442,7 +535,7 @@ pub(super) fn lower(
                             controls,
                             removed,
                             next_id,
-                            allocation,
+                            page,
                         )?;
                         if !committed {
                             // The failed batch rolled back this paragraph's styles too.
@@ -465,7 +558,7 @@ pub(super) fn lower(
                             controls,
                             removed,
                             next_id,
-                            allocation,
+                            page,
                         )?;
                     }
                 }
@@ -481,7 +574,7 @@ pub(super) fn lower(
                         controls,
                         removed,
                         next_id,
-                        allocation,
+                        page,
                     )?;
                     allocation.push(&mut output.reports, request_json!(allocation, {"region":ri,"paragraph":pi,"status":"retained_positioned_spans","reason":reason,"spans":p.span_indices})?).map_err(message)?;
                 }
@@ -497,7 +590,7 @@ pub(super) fn lower(
             controls,
             removed,
             next_id,
-            allocation,
+            page,
         )?;
     }
     Ok((
