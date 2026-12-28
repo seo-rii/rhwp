@@ -1,0 +1,16 @@
+sample	case	view	search_x_min	search_x_max	y_min	y_max	ink_x_min	ink_x_max	ink_width_px
+pile-9pt	D02	Hancom Print	130	136	205	221	133	134	2
+pile-9pt	D02	Native before	130	136	205	221	134	135	2
+pile-9pt	D02	Native final	130	136	205	221	133	134	2
+pile-9pt	D02	WASM before	130	136	205	221	134	135	2
+pile-9pt	D02	WASM final	130	136	205	221	133	134	2
+pile-18pt	D02	Hancom Print	153	162	170	199	156	158	3
+pile-18pt	D02	Native before	153	162	170	199	160	160	1
+pile-18pt	D02	Native final	153	162	170	199	157	158	2
+pile-18pt	D02	WASM before	153	162	170	199	160	160	1
+pile-18pt	D02	WASM final	153	162	170	199	157	158	2
+pile-18pt	D04	Hancom Print	153	162	321	369	156	158	3
+pile-18pt	D04	Native before	153	162	321	369	160	160	1
+pile-18pt	D04	Native final	153	162	321	369	157	158	2
+pile-18pt	D04	WASM before	153	162	321	369	160	160	1
+pile-18pt	D04	WASM final	153	162	321	369	157	158	2

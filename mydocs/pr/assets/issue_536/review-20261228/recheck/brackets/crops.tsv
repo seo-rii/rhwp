@@ -1,0 +1,7 @@
+sample	page	case	view	x_px	y_px	width_px	height_px	magnification	png	png_sha256
+pile-9pt	1	D01	final	66	149	146	48	4	pile-9pt/final-D01-x4.png	b374ddafec5783763ba53006a9032bcfea49848858ee772cd6b7fbfaf5192547
+pile-9pt	1	D02-D12	final	66	195	100	460	4	pile-9pt/final-D02-D12-x4.png	62ad519c8e45c8668f9eda6215d77be9ad7024983d6fd656d3b46258d25f65b2
+pile-18pt	1	D02-D13	final	65	139	135	698	3	pile-18pt/final-D02-D13-x3.png	980f0c69d80991b390a0a64f698e3dd21dfa3a95ff7bcefd39355c2f0c08bfaf
+pile-9pt	1	D02	compare	109	197	39	34	9	pile-9pt/compare-D02-x9.png	384e51398345336c037f3c15a698e6e38584e40eb2d0ea553bdbf0ab123ac4d6
+pile-18pt	1	D02	compare	140	151	41	70	8	pile-18pt/compare-D02-x8.png	62b741b172d665bce5b872e82a630401ca1c606151f7972fca95ac17af2704c5
+pile-18pt	1	D04	compare	140	302	41	93	8	pile-18pt/compare-D04-x8.png	556bd1a1e835350d7dce319dfdd0a855560f441c27d4344d7f9a46458a89ad4c
