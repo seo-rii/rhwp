@@ -556,6 +556,25 @@ fn bookmark_paragraph_join_is_undone_in_one_step() {
 }
 
 #[test]
+fn oversized_direct_preview_is_rejected_before_editing() {
+    use rhwp::native_host::NativeHostError;
+
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    let mut live = editor(core, &selection(0, &[]), false);
+    let id = live.begin_composition(0).unwrap().composition_id.unwrap();
+    let initial = live.ime_edit_context(0).unwrap();
+    for text in ["가".repeat(4097), "🙂".repeat(4097)] {
+        assert!(matches!(
+            live.update_composition(0, id, &text),
+            Err(NativeHostError::LimitExceeded(_))
+        ));
+        assert_eq!(live.ime_edit_context(0).unwrap(), initial);
+    }
+    live.cancel_composition(0, id).unwrap();
+}
+
+#[test]
 fn first_hwp_body_preedit_restores_pages_without_retypesetting_earlier_sections() {
     use rhwp::native_host::editor::ime_edit::{
         NativeImeEdit, NativeImePreedit, NativeImeReplacement, NativeImeUtf16Range,

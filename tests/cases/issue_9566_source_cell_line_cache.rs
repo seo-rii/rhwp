@@ -28,6 +28,9 @@
 //! 주석 갱신 2026-12-23T01:33:24+09:00. 직전 파일 커밋 2026-12-22T12:05:17+09:00 6e1338ba27784c20a06feb0067bfdb428e7b7dd8.
 //! 칸 여백과 표 기본 여백을 편집한 뒤 다시 짠 칸, 뒤 문단의 위치, 저장한 표 높이를 편집 전 문서와 비교한다.
 //!
+//! 주석 갱신 2026-12-28T17:41:16+09:00. 직전 파일 커밋 2026-12-22T16:35:42+00:00 45eb1d852fa2434510d9204afee8faa3c9bf5873.
+//! 칸을 편집한 조직도의 높이와 다음 표까지의 간격, 표가 놓인 줄의 높이를 편집 직후와 다시 연 저장본에서 비교한다.
+//!
 //! #9566: rewriting a Hancom section must not transfer its cell metrics to rhwp.
 use rhwp::{
     diagnostics::render_geom_diff::diff_render_geometry,
@@ -711,5 +714,74 @@ fn widening_a_reopened_merged_cell_releases_the_old_line_heights() {
         assert_eq!(check(&reopened), wide_frame);
         let saved = DocumentCore::from_bytes(&reopened.export_hwp_native().unwrap()).unwrap();
         assert_eq!(check(&saved), wide_frame);
+    }
+}
+
+/// 칸의 줄을 다시 짜도 조직도의 높이 0인 행은 그대로이고, 표가 놓인 줄도 표와 같은 높이가 된다.
+/// 편집 직후, 저장본, 저장본을 이어 편집한 화면이 같은 행을 쓴다.
+#[test]
+fn an_edited_chart_grows_only_by_its_new_lines() {
+    // 표 높이와 표가 놓인 줄 높이(HWPUNIT).
+    fn saved_heights(doc: &DocumentCore) -> (i64, i64) {
+        let host = &doc.document().sections[0].paragraphs[19];
+        let Control::Table(table) = &host.controls[0] else {
+            panic!("조직도");
+        };
+        (
+            i64::from(table.common.height),
+            i64::from(host.line_segs[0].line_height),
+        )
+    }
+    fn edit(doc: &mut DocumentCore, index: usize, spec: &str) {
+        doc.set_cell_properties_native(0, 19, 0, index, spec)
+            .unwrap();
+    }
+    fn gap(doc: &DocumentCore) -> f64 {
+        let page = doc.build_page_render_tree(1).unwrap();
+        let (chart, next) = chart_and_following_table(&page.root);
+        next.bbox.y - (chart.bbox.y + chart.bbox.height)
+    }
+    // 저장 높이는 HWPUNIT 정수라 조직도의 마지막 한 단위가 남거나 빠질 수 있다.
+    let same = |a: f64, b: f64| (a - b).abs() <= 1.0 / 75.0 + 1e-6;
+
+    // 11번 칸은 첫 행의 높이를 혼자 정하고, 88번 칸은 두 행에 걸쳐 있다.
+    for index in [11, 88] {
+        let mut doc =
+            DocumentCore::from_bytes(include_bytes!("../../samples/multi-table-001.hwp")).unwrap();
+        let original = chart_frame(&doc);
+        let original_gap = gap(&doc);
+        for growth in [300, 2400] {
+            let expected = f64::from(growth) / 75.0;
+            let check = |doc: &DocumentCore, step: &str| {
+                let frame = chart_frame(doc);
+                assert!(
+                    same(frame.0 - original.0, expected) && same(frame.1 - original.1, expected),
+                    "{step} 셀 {index}: 여백 {expected}px, 조직도 {original:?} → {frame:?}"
+                );
+                assert!(
+                    same(gap(doc), original_gap),
+                    "{step} 셀 {index}: 표 사이 간격 {original_gap} → {}px",
+                    gap(doc)
+                );
+                let (table, line) = saved_heights(doc);
+                assert_eq!(table, line, "{step} 셀 {index}: 표와 표가 놓인 줄의 높이");
+                frame
+            };
+            edit(&mut doc, index, &format!(r#"{{"paddingTop":{growth}}}"#));
+            let grown = check(&doc, "편집 직후");
+            let mut saved = DocumentCore::from_bytes(&doc.export_hwp_native().unwrap()).unwrap();
+            assert_eq!(check(&saved, "저장본"), grown);
+            for doc in [&mut doc, &mut saved] {
+                edit(doc, index, r#"{"paddingTop":0}"#);
+                let restored = chart_frame(doc);
+                assert!(
+                    same(restored.0, original.0) && same(restored.1, original.1),
+                    "셀 {index}: 여백을 되돌린 조직도 {original:?} → {restored:?}"
+                );
+                assert!(same(gap(doc), original_gap), "셀 {index}: {}", gap(doc));
+                let (table, line) = saved_heights(doc);
+                assert_eq!(table, line, "셀 {index}: 되돌린 표와 줄의 높이");
+            }
+        }
     }
 }
