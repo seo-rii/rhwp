@@ -1,0 +1,14 @@
+{
+  "python": "3.11.2",
+  "platform": "Linux",
+  "cpu": "x86_64",
+  "pillow": "12.3.0",
+  "pypdfium2": "5.13.0",
+  "fonttools": "4.64.0",
+  "brotli": "1.1.0",
+  "numpy": "1.26.4",
+  "compiler": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
+  "node": "v24.22.1",
+  "chromium_1248": "Google Chrome for Testing 156.0.8078.4",
+  "puppeteer": "24.40.0"
+}

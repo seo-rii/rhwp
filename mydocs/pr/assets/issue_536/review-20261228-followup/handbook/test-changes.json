@@ -1,0 +1,19 @@
+[
+  {
+    "pull_request": "10922",
+    "measured": "f25b2d1a3c7e79cbfd01bd6ef90e5d6c369f788a",
+    "follow_up": "bf03b3495438271f65ff69746220b698f5bd5365",
+    "changed_files": [
+      "tests/cases/native_text_watermark.rs",
+      "tests/cases/pdf_text_stroke_printer_axes.rs"
+    ]
+  },
+  {
+    "pull_request": "10962",
+    "measured": "7e1cd6988eb47bcebde1f8a9c46e6cf8557f5928",
+    "follow_up": "f7055a9cc36ed0c1745e358bccb8fc8ddcc84a9f",
+    "changed_files": [
+      "tests/cases/modern_equation_cdots.rs"
+    ]
+  }
+]

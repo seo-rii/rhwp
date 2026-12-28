@@ -1,0 +1,6 @@
+reference	candidate	pages	same_pdf_png	same_output_png	same_raw	same_display
+10962-native	10962-hft-native	383	383	383	383	383
+10962-wasm	10962-hft-wasm	383	383	383	383	383
+10962-native	10953-native	383	383	383	383	383
+10962-native	10958-native	383	383	383	383	383
+10962-native	10922-native	383	383	383	383	383

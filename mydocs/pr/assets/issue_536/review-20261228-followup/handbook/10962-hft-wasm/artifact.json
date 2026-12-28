@@ -1,0 +1,9 @@
+{
+  "sha": "7e1cd6988eb47bcebde1f8a9c46e6cf8557f5928",
+  "run": "52233009838",
+  "branch": "task/10962-legacy-equation-1228",
+  "artifact": 18025018903,
+  "archive": "sha256:7fd104f8dd84d2586bbe55640b46dc3ce1bf4a47a45234bb9f50f3e374eadc57",
+  "wasm": "87f0b4e14dba136f05a71c7e793e5c1fc0388befb8b2e208d34a7ca16994c3f1",
+  "js": "c0462c4e9fb5364c101731097f4868f9797e291ecb50f49068938141ce069fe7"
+}
