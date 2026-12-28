@@ -93,8 +93,18 @@ test('스타일 생성·수정은 모양 적용까지 한 스냅샷으로 원자
 
 test('기존 스타일 갱신 API는 없는 ID에 false를 반환한다', () => {
   const wasmApi = source('../src/wasm_api.rs');
-  const updateStyle = slice(wasmApi, 'pub fn update_style', '\n    /// 스타일의 CharShape/ParaShape를 수정한다.');
-  const updateStyleShapes = slice(wasmApi, 'pub fn update_style_shapes', '\n    /// 새 스타일을 생성한다.');
+  const wasmUpdateStyle = slice(wasmApi, 'pub fn update_style(', '\n    /// 스타일의 CharShape/ParaShape를 수정한다.');
+  const wasmUpdateStyleShapes = slice(wasmApi, 'pub fn update_style_shapes(', '\n    /// 새 스타일을 생성한다.');
+  // 구현은 네이티브 앱과 함께 쓰는 문서 코어에 있다. WASM은 그 결과를 그대로 돌려준다.
+  assert.match(wasmUpdateStyle, /-> bool \{\s*self\.core\.update_style_native\(style_id, json\)\s*\}/);
+  assert.match(
+    wasmUpdateStyleShapes,
+    /-> bool \{\s*self\.core\s*\.update_style_shapes_native\(style_id, char_mods_json, para_mods_json\)\s*\}/,
+  );
+
+  const styleOps = source('../src/document_core/commands/style_ops.rs');
+  const updateStyle = slice(styleOps, 'pub fn update_style_native(', '\n    /// 스타일의 CharShape/ParaShape를 수정한다.');
+  const updateStyleShapes = slice(styleOps, 'pub fn update_style_shapes_native(', '\n    /// 새 스타일을 생성한다.');
 
   assert.match(updateStyle, /None => return false/, '없는 기존 스타일은 updateStyle=false');
   assert.match(updateStyleShapes, /None => return false/, '없는 기존 스타일은 updateStyleShapes=false');

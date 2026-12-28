@@ -8,7 +8,6 @@ include!("raster_page_core.rs");
 
 pub(super) fn body_point(page: u32) -> NativeTextSelection {
     let point = NativeTextPosition {
-        inline_affinity: 0,
         section: 0,
         paragraph: page * 2 + 1,
         scalar_offset: 1,

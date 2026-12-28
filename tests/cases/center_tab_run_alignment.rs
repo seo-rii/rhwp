@@ -33,6 +33,7 @@ fn layout(parts: &[&str]) -> PageRenderTree {
             position: 45000, // HWP5 탭 위치는 2배 단위이므로 96 dpi에서 300 px
             tab_type: 2,
             fill_type: 3,
+            hwpx_case_position_char: false,
         }],
         ..Default::default()
     });
