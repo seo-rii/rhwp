@@ -316,7 +316,7 @@ MCP `rhwp://docs/gym`에서 [운영 종료 안내와 이전 자료](gym_optional
 `edit set-cell` 은 `oldText` 때문에 `untrustedContent:true`,
 `edit fill-fields`·`replace-text` 는 `false` 다(실측).
 
-### 2-2. 전수 사전 — 352개 필드
+### 2-2. 전수 사전 — 353개 필드
 
 `capabilities` 의 `recordFields`와 그 밖의 실측·참조 필드를 합친 목록이다. `등장 명령` 은 자기서술
 기준이며, 실제 봉투에는 조건부로 더 실리는 필드가 있다(§2-5).
