@@ -143,16 +143,6 @@ impl EqLayout {
         body.x = slot;
         let height = body.height;
         let baseline = body.baseline;
-        let bracket = style == MatrixStyle::Bracket && !self.legacy_math_face && height > fs;
-        let outline = |text, right| {
-            if bracket {
-                Some(super::delimiter_outline::matrix_bracket_outline(
-                    height, fs, right,
-                ))
-            } else {
-                self.delimiter_outline(text, slot, height, baseline, fs, false)
-            }
-        };
         LayoutBox {
             font_size: fs,
             x: 0.0,
@@ -167,8 +157,8 @@ impl EqLayout {
                 right_width: slot,
                 delimiter_height: height,
                 glyph_delimiters: false,
-                left_outline: outline(left, false),
-                right_outline: outline(right, true),
+                left_outline: self.delimiter_outline(left, slot, height, baseline, fs, false),
+                right_outline: self.delimiter_outline(right, slot, height, baseline, fs, false),
                 body: Box::new(body),
             },
         }
