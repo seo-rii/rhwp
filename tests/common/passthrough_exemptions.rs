@@ -5,6 +5,24 @@
 /// 파일 경로는 [`SCAN_ROOT`] 기준 상대 경로다. 병합 `devel` 기준 46건(2026-08-30 동결).
 const EXEMPT: &[(&str, &str, Exempt, &str)] = &[
     (
+        "commands/style_ops.rs",
+        "delete_style_native",
+        Exempt::DelegatesTo("remap_style_ids"),
+        "스타일을 지우기 전 참조 번호를 옮기는 함수에서 각 구역과 DocInfo 원본 스트림을 무효화한다.",
+    ),
+    (
+        "queries/form_action.rs",
+        "apply_form_action_updates_native",
+        Exempt::DelegatesTo("finish_form_edits"),
+        "양식 동작이 바꾼 주소를 모아 해당 구역의 원본 스트림을 비우고 바탕쪽 사본을 맞춘다.",
+    ),
+    (
+        "queries/form_control.rs",
+        "apply_form_control_values_native",
+        Exempt::DelegatesTo("finish_form_edits"),
+        "양식 값을 바꾼 뒤 변경된 주소를 공통 처리에 넘겨 해당 구역의 원본 스트림을 비운다.",
+    ),
+    (
         "commands/foreign_paste.rs",
         "paste_foreign_document_native",
         Exempt::DelegatesTo("paste_foreign_document_impl"),
@@ -75,12 +93,6 @@ const EXEMPT: &[(&str, &str, Exempt, &str)] = &[
         "advance_viewport_layout",
         Exempt::SessionState,
         "저장된 문단·필드를 읽어 조판 커서와 공개 쪽을 갱신한다. 번호 마커와 현재·전체 쪽 표시값은 조판 파생값이며 원본 필드·구역 스트림을 보존한다.",
-    ),
-    (
-        "commands/table_ops.rs",
-        "set_cell_properties_native",
-        Exempt::DelegatesTo("set_cell_properties_by_path_native"),
-        "최상위 셀 주소를 공통 경로로 넘긴다. 중첩 표와 함께 쓰는 구현이 구역 원본 스트림을 무효화한다.",
     ),
     (
         "commands/formatting.rs",
@@ -420,6 +432,12 @@ const EXEMPT: &[(&str, &str, Exempt, &str)] = &[
         "execute_template_operation_native",
         Exempt::DelegatesTo("repeat_and_fill_paragraph_block_native"),
         "#3587: 문단 복제는 공통 commit, 나머지 분기는 fill_template_native·repeat_and_fill_table_rows_native가 직접 구역 원본 스트림을 무효화한다. 세 경로의 저장·재열기는 issue_3587_template_plan 및 template_operation에서 검증한다.",
+    ),
+    (
+        "commands/object_ops/table.rs",
+        "delete_cell_equation_control_by_path_native",
+        Exempt::DelegatesTo("delete_cell_control_by_path_native"),
+        "수식 종류를 지정해 공통 삭제 함수에 넘긴다. 해당 함수가 셀에서 개체를 지운 뒤 구역의 원본 스트림을 비운다.",
     ),
     (
         "commands/object_ops/table.rs",
