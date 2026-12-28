@@ -13,6 +13,10 @@ use rhwp::renderer::render_tree::{BoundingBox, PageRenderTree, RenderNode, Rende
 use rhwp::renderer::style_resolver::resolve_styles;
 
 fn layout(parts: &[&str]) -> PageRenderTree {
+    layout_with_tab(parts, rhwp::model::paragraph::TAB_EXT_PLACEHOLDER)
+}
+
+fn layout_with_tab(parts: &[&str], tab: [u16; 7]) -> PageRenderTree {
     let mut info = DocInfo::default();
     // 글자 모양 번호만 바꿔 런 경계를 만들고 모든 런은 17 px로 잰다.
     info.char_shapes = vec![
@@ -46,7 +50,7 @@ fn layout(parts: &[&str]) -> PageRenderTree {
             segment_width: 31500,
             ..Default::default()
         }],
-        tab_extended: vec![[4200, 0, 0x0303, 0, 0, 0, 9]],
+        tab_extended: vec![tab],
         ..Default::default()
     };
     for (id, text) in parts.iter().enumerate() {
@@ -126,5 +130,26 @@ fn centered_tab_keeps_leading_space_across_runs() {
                 placed.x
             );
         }
+    }
+}
+
+#[test]
+fn stored_leader_uses_its_advance_across_runs() {
+    // 저장한 리더 탭의 전진은 앞 공백까지다. 동적 탭 정지로 다시 맞추면 안 된다.
+    let tab = [4200, 0, 0x0303, 0, 0, 0, 9];
+    for number in ["1", "16"] {
+        let plain = layout_with_tab(&["목차\t", number], tab);
+        let combined = layout_with_tab(&["목차\t ", number], tab);
+        let split = layout_with_tab(&["목차\t", " ", number], tab);
+        let start = run_box(&plain.root, number).unwrap().x;
+        let space = run_box(&split.root, " ").unwrap();
+        assert!(space.width > 0.0);
+        for tree in [&combined, &split] {
+            let placed = run_box(&tree.root, number).unwrap();
+            assert!((placed.x - start - space.width).abs() < 0.001);
+        }
+        let longer = layout_with_tab(&["목차\t", number], [4800, 0, 0x0303, 0, 0, 0, 9]);
+        let moved = run_box(&longer.root, number).unwrap();
+        assert!((moved.x - start - 600.0 * 96.0 / 7200.0).abs() < 0.001);
     }
 }
