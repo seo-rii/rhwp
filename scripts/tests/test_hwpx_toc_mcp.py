@@ -109,6 +109,61 @@ class Toc(unittest.TestCase):
             self.assertFalse(result.get('isError'),result)
             self.assertEqual(result['structuredContent']['page'],page)
 
+    def test_refresh_uses_paragraph_tab_and_preserves_split_page_runs(self):
+        sample = ROOT/'samples/issue5872/toc_midline_right_tab.hwpx'
+        section = 'Contents/section0.xml'
+        with ZipFile(sample) as archive:
+            paragraphs = ET.fromstring(archive.read(section)).findall(HP+'p')
+        entry = next(i for i,p in enumerate(paragraphs) if '총 칙' in ''.join(p.itertext()))
+        args = dict(entryParagraph=entry, headingParagraph=len(paragraphs), headingText='총 칙', originalPage=99)
+        split = b'</hp:t></hp:run><hp:run charPrIDRef="0"><hp:t>'
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            def make_row(name, data):
+                if name != section:
+                    return data
+                data = re.sub(rb'pageStartsOn="([^"]+)" page="[0-9]+"', rb'pageStartsOn="\1" page="23"', data)
+                data = re.sub(rb'<hp:tab [^>]+/> 1</hp:t>',
+                              b'<hp:tab width="0" leader="0" type="1"/> 9'+split+b'9</hp:t>', data, count=1)
+                extra = '<hp:p id="55" paraPrIDRef="0" styleIDRef="0" pageBreak="1" columnBreak="0" merged="0"><hp:run charPrIDRef="0"><hp:t>총 칙</hp:t></hp:run></hp:p>'
+                return data.replace(b'</hs:sec>',extra.encode()+b'</hs:sec>')
+            source, output = work/'split.hwpx', work/'updated.hwpx'
+            package(sample, source, make_row)
+            result = tool(source, output, 'refreshEntry', **args)
+            self.assertFalse(result.get('isError'),result)
+            digits = str(result['structuredContent']['page']).encode()
+            self.assertEqual(len(digits),2)
+            with ZipFile(source) as before, ZipFile(output) as after:
+                expected = before.read(section).replace(b' 9'+split+b'9', b' '+digits[:1]+split+digits[1:], 1)
+                self.assertEqual(after.read(section),expected)
+            no_leader = work/'no-leader.hwpx'
+            package(source, no_leader, lambda name, data: data.replace(b'leader="DASH"', b'leader="NONE"')
+                    if name == 'Contents/header.xml' else data)
+            self.assertTrue(tool(no_leader,work/'rejected.hwpx','refreshEntry',**args)['isError'])
+            self.assertFalse((work/'rejected.hwpx').exists())
+
+    def test_update_does_not_ignore_heading_promotion_on_same_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            original, inserted, changed, updated = (work/(n+'.hwpx') for n in ('src','toc','changed','updated'))
+            fixture(original)
+            self.assertFalse(tool(original,inserted,'insert').get('isError'))
+            def promote(name,data):
+                if name == 'Contents/header.xml':
+                    old = b'<hh:heading type="OUTLINE" idRef="1" level="1"/>'
+                    left, marker, right = data.rpartition(old)
+                    self.assertTrue(marker)
+                    return left + old.replace(b'level="1"', b'level="0"') + right
+                return data
+            package(inserted, changed, promote)
+            result = tool(changed,updated,'update')
+            self.assertEqual(result['structuredContent']['changedCount'],1)
+            with ZipFile(changed) as before, ZipFile(updated) as after:
+                indent = '\u00a0\u00a0Heading 02'.encode()
+                self.assertIn(indent, before.read('Contents/section0.xml'))
+                self.assertNotIn(indent, after.read('Contents/section0.xml'))
+            self.assertEqual(field(changed)[1],field(updated)[1])
+
     def test_field_refresh_and_page_shift(self):
         with tempfile.TemporaryDirectory() as tmp:
             w=Path(tmp)

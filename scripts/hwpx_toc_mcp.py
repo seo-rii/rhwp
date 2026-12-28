@@ -40,9 +40,10 @@ def text_content(xml, node):
     return ''.join(chunks)
 
 
-def paragraph_text(xml, paragraph):
-    return ''.join(text_content(xml, child) for run in paragraph.children if run.name == PARA + 'run'
-                   for child in run.children if child.name == PARA + 't').strip()
+def paragraph_text(xml, paragraph, *, preserve_indent=False):
+    value = ''.join(text_content(xml, child) for run in paragraph.children if run.name == PARA + 'run'
+                    for child in run.children if child.name == PARA + 't')
+    return value.rstrip() if preserve_indent else value.strip()
 
 
 def source_parts(data):
@@ -130,7 +131,11 @@ def source_parts(data):
                     if title:
                         headings.append((section,i,level,title))
             sections.append((path,xml,paragraphs))
-        return sections, headings, pair, normal
+        return sections, headings, pair, normal, header
+
+
+def toc_line(level, title, page):
+    return '\u00a0\u00a0' * (level - 1) + f'{title}  ···  {page}'
 
 
 def toc_xml(rows, pages, field_id, body_format, max_level, paragraph_ids=None):
@@ -142,9 +147,9 @@ def toc_xml(rows, pages, field_id, body_format, max_level, paragraph_ids=None):
             begin = f'<hp:ctrl><hp:bookmark name="RHWP_TOC_{field_id}_{max_level}"/></hp:ctrl>' + begin
         end = (f'<hp:ctrl><hp:fieldEnd beginIDRef="{field_id}" fieldid="{field_id}"/></hp:ctrl>'
                if i+1 == len(rows) else '')
-        indent = '\u00a0\u00a0' * (level - 1)
+        line = toc_line(level, title, page)
         result.append(f'<hp:p xmlns:hp="{HP}" id="{paragraph_ids[i] if paragraph_ids else 0}" paraPrIDRef="{body_format}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">'
-                      f'<hp:run charPrIDRef="0">{begin}<hp:t>{indent}{html.escape(title)}  ···  {page}</hp:t>{end}</hp:run></hp:p>')
+                      f'<hp:run charPrIDRef="0">{begin}<hp:t>{html.escape(line)}</hp:t>{end}</hp:run></hp:p>')
     return ''.join(result).encode()
 
 
@@ -170,7 +175,7 @@ def page_refs(path, addresses, work):
 
 
 def edit(data, args, work, binary_marker=False):
-    sections, headings, pair, normal = source_parts(data)
+    sections, headings, pair, normal, _ = source_parts(data)
     max_level = args.get('maxLevel',pair[4] if pair else 7)
     if type(max_level) is not int or not 1 <= max_level <= 7: raise ValueError("maxLevel must be 1 to 7.")
     rows = [h for h in headings if h[2] <= max_level]
@@ -216,8 +221,8 @@ def edit(data, args, work, binary_marker=False):
         actual = page_refs(candidate,addresses,work)
         if pages == actual:
             if binary_marker and pair and max_level == pair[4]:
-                old_lines = [paragraph_text(xml,p) for p in paragraphs[first:first+previous_count]]
-                if old_lines == [f'{h[3]}  ···  {page}' for h,page in zip(rows,pages)]:
+                old_lines = [paragraph_text(xml,p,preserve_indent=True) for p in paragraphs[first:first+previous_count]]
+                if old_lines == [toc_line(level, title, page) for (_, _, level, title), page in zip(rows, pages)]:
                     result = data
                     candidate.write_bytes(result)
             return result, {'changedCount':int(result!=data),'fieldId':field_id,'headingCount':len(rows),'section':section,'paragraph':first}
@@ -225,7 +230,39 @@ def edit(data, args, work, binary_marker=False):
     raise ValueError("The page references did not stabilize after repagination.")
 
 
-def external_entry(sections, args):
+def paragraph_tab_leader(header, entry, index):
+    # Follow the paragraph's own tab definition, including the style fallback
+    # and the HwpUnitChar branch of hp:switch used by the native parser.
+    def lookup(kind, ident):
+        return next((n for n in header.elements if n.name == HEAD+kind and n.attrs.get('id') == ident), None)
+    ref = entry.attrs.get('paraPrIDRef')
+    if ref is None:
+        style = lookup('style', entry.attrs.get('styleIDRef'))
+        ref = style.attrs.get('paraPrIDRef') if style else None
+    para = lookup('paraPr', ref)
+    tabs = lookup('tabPr', para.attrs.get('tabPrIDRef')) if para else None
+    if not tabs:
+        return False
+    stops = []
+    for child in tabs.children:
+        if child.name == HEAD+'tabItem':
+            stops.append(child)
+        elif child.name == PARA+'switch':
+            case = next((n for n in child.children if n.name == PARA+'case' and
+                         any('HwpUnitChar' in value for value in n.attrs.values())), None)
+            branch = case or next((n for n in child.children if n.name == PARA+'default'), None)
+            if branch:
+                stops.extend(n for n in branch.children if n.name == HEAD+'tabItem')
+    if index >= len(stops):
+        return False
+    return stops[index].attrs.get('leader') in {
+        'SOLID', 'DOT', 'DASH', 'DASH_DOT', 'DASH_DOT_DOT', 'LONG_DASH', 'CIRCLE',
+        'DOUBLE_LINE', 'DOUBLE_SLIM', 'THIN_THICK', 'SLIM_THICK', 'THICK_THIN',
+        'THICK_SLIM', 'TRIM', 'SLIM_THICK_SLIM',
+    }
+
+
+def external_entry(sections, header, args):
     def locate(section_key, paragraph_key):
         section, paragraph = args.get(section_key, 0), args[paragraph_key]
         if (type(section) is not int or type(paragraph) is not int or
@@ -246,39 +283,55 @@ def external_entry(sections, args):
         if run.name != PARA+'run' or any(child.name != PARA+'t' for child in run.children):
             raise ValueError("The entry contains unrelated controls.")
         nodes.extend(run.children)
-    tab = None
-    for node in nodes:
-        for child in node.children:
-            if child.name != PARA+'tab':
-                raise ValueError("The entry contains unsupported inline controls.")
-            tab = child
-    if tab is None or not tab.attrs.get('leader','0').isdigit() or int(tab.attrs.get('leader','0')) == 0:
+    tabs = [child for node in nodes for child in node.children]
+    if any(child.name != PARA+'tab' for child in tabs):
+        raise ValueError("The entry contains unsupported inline controls.")
+    if not tabs:
         raise ValueError("The entry must contain a tab leader before its page number.")
-    text = paragraph_text(xml, entry)
-    last = next((node for node in reversed(nodes) if text_content(xml,node).strip()), None)
-    if last is None:
-        raise ValueError("Empty table-of-contents entry.")
-    start = max(tab.end,last.body)
-    digits = re.fullmatch(rb'\s*([1-9][0-9]*)\s*',xml.data[start:last.close])
-    tails = ''.join(html.unescape(xml.data[max(n.body, tab.end):n.close].decode()) for n in nodes if n.close > tab.end)
-    if not digits or tails.strip() != digits[1].decode():
+    tab = tabs[-1]
+    leader = tab.attrs.get('leader','0')
+    if not leader.isdigit() or (int(leader) == 0 and not paragraph_tab_leader(header, entry, len(tabs)-1)):
+        raise ValueError("The entry must contain a tab leader before its page number.")
+    # Only the number changes. Keep the surrounding whitespace and every run's
+    # XML, including empty runs when the updated number has fewer digits.
+    spans = []
+    tail = bytearray()
+    for node in nodes:
+        start = max(node.body, tab.end)
+        if start >= node.close:
+            continue
+        chunk = xml.data[start:node.close]
+        tail.extend(chunk)
+        for match in re.finditer(rb'[0-9]+', chunk):
+            spans.append((start + match.start(), start + match.end()))
+    digits = re.fullmatch(rb'\s*([1-9][0-9]*)\s*', tail)
+    if not digits:
         raise ValueError("Expected one decimal page number after the tab leader.")
+    text = paragraph_text(xml, entry)
     label = ' '.join(text[:-len(digits[1])].split())
     if not (label == ' '.join(title.split()) or label.endswith(' ' + ' '.join(title.split()))):
         raise ValueError("The entry label does not match its heading.")
-    return target, path, xml, start+digits.start(1), start+digits.end(1), int(digits[1])
+    return target, path, xml, spans, int(digits[1])
 
 
 def refresh_entry(data, args, work):
-    sections, _, _, _ = source_parts(data)
-    target, path, xml, start, end, old = external_entry(sections, args)
+    sections, _, _, _, header = source_parts(data)
+    target, path, xml, spans, old = external_entry(sections, header, args)
     if type(args['originalPage']) is not int or old != args['originalPage']:
         raise ValueError("The displayed page number has changed.")
     candidate = work/'candidate.hwpx'
     os.close(os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     shown = old
     for _ in range(8):
-        result = data if shown == old else replace_part(data,path,xml.patch([(start,end,str(shown).encode())]))
+        result = data
+        if shown != old:
+            remaining = str(shown).encode()
+            edits = []
+            for index, (start, end) in enumerate(spans):
+                take = len(remaining) if index == len(spans)-1 else end-start
+                edits.append((start, end, remaining[:take]))
+                remaining = remaining[take:]
+            result = replace_part(data, path, xml.patch(edits))
         candidate.write_bytes(result)
         actual, = page_refs(candidate,[target],work)
         if actual == shown:
@@ -295,21 +348,21 @@ def prepared(data, args, work):
 
 
 def recover_toc_paragraph_ids(source, original, baseline):
-    sections, _, pair, _ = source_parts(source)
+    sections, _, pair, _, _ = source_parts(source)
     return recover_paragraph_ids(source, original, baseline, len(sections)) if pair else None
 
 
 def edit_hwp(data, args, work):
     def signature(source, path):
-        sections, headings, pair, _ = source_parts(source)
+        sections, headings, pair, _, header = source_parts(source)
         if args["action"] == "refreshEntry":
-            target, _, _, _, _, shown = external_entry(sections, args)
+            target, _, _, _, shown = external_entry(sections, header, args)
             return shown, page_refs(path, [target], work)
         if not pair:
             raise ValueError("The saved document is missing its managed table of contents")
         section, first, last, _, depth = pair
         _, xml, paragraphs = sections[section]
-        lines = [paragraph_text(xml, p) for p in paragraphs[first:last + 1]]
+        lines = [paragraph_text(xml, p, preserve_indent=True) for p in paragraphs[first:last + 1]]
         pages = page_refs(path, [(s, p) for s, p, level, _ in headings if level <= depth], work)
         return pair, headings, lines, pages
     return edit_binary_projection(data, work, lambda source: prepared(source, args, work), signature, recover_toc_paragraph_ids)
