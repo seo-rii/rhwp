@@ -15,19 +15,20 @@ internal static partial class LocalAgentSmoke
         var at = new TextPosition(0, 97, 0, []);
         var caret = new PageCaret(page.Page, 40, 60, 12, null, false);
 
-        DocumentAutomationParagraph Read(uint? pageScope, string? status, PageCaret? start, PageCaret? end)
+        DocumentAutomationParagraph Read(uint? pageScope, string? status, PageCaret? start, PageCaret? end, bool editable = true)
         {
             var response = JsonSerializer.SerializeToElement(new
             {
                 kind = "accessibility", target = page.Target,
                 snapshot = new { revision = page.Target.Revision, page.FontGeneration, scope = "bodyAndTableCellText",
                     page = pageScope, complete = true, truncated = false, nodes = new[] {
-                        new { key = "p", role = "bodyParagraph", start = at, end = at, text = "", textComplete = true,
+                        new { key = "p", role = "bodyParagraph", start = at, end = at, text = "", textComplete = true, editable,
                             geometry = new { status, startCaret = start, endCaret = end } } } },
             }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
             return NativeWorkerDispatcher.ReadAutomationDocument(response, page, pageScope, editRanges: true).Paragraphs.Single();
         }
 
+        Assert(Read(null, "complete", caret, caret, editable: false).Range is null, "protected cells remain read-only");
         Assert(Read(null, "complete", caret, caret).Range is not null, "complete empty scalar endpoints are writable");
         foreach (var status in new string?[] { null, "unsupported", "unavailable", "limited" })
             Assert(Read(null, status, caret, caret).Range is null, "limited or unsupported geometry is read-only");

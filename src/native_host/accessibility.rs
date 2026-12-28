@@ -129,6 +129,10 @@ pub struct NativeAccessibilityNode {
     /// The complete requested range is present. For a page snapshot this is the
     /// page fragment, not necessarily the complete paragraph.
     pub text_complete: bool,
+    /// True only for a full structural text range checked against the editor.
+    /// A page fragment must never grant edit permission.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub editable: bool,
     pub geometry: Option<NativeAccessibilityNodeGeometry>,
     /// Laid-out text fragments on the requested page, in page-local units.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -344,8 +348,25 @@ impl SnapshotWalk<'_> {
             .request
             .geometry
             .then(|| self.node_geometry(paragraph, start, &end));
+        let editable = text_complete
+            && geometry.as_ref().is_some_and(|g| {
+                if g.status != NativeAccessibilityGeometryStatus::Complete {
+                    return false;
+                }
+                let selection = NativeTextSelection {
+                    anchor: start.clone(),
+                    focus: end.clone(),
+                };
+                let core = self.session.document();
+                super::editor::NativeEditor::check_editable_text_span(core, &selection).is_ok()
+                    && matches!(
+                        super::editor::NativeEditor::selection_has_objects(core, &selection),
+                        Ok(false)
+                    )
+            });
         self.snapshot.nodes.push(NativeAccessibilityNode {
             key: node_key(self.session.revision(), start),
+            editable,
             role: node_role(start),
             start: start.clone(),
             end,
@@ -483,6 +504,7 @@ impl SnapshotWalk<'_> {
                 end: node.end,
                 text: node.text,
                 text_complete: node.text_complete,
+                editable: false,
                 geometry,
                 page_bounds: node.page_bounds,
                 cell_layout: node

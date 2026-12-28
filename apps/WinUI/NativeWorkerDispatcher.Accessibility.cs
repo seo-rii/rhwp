@@ -224,7 +224,7 @@ internal sealed partial class NativeWorkerDispatcher
                 Read<TextPosition>(node.End) : null;
             // An empty span may be the caret before an inline table or a cell within it.
             // Keep its complete structural address, including affinity, for the editor.
-            bool editable = expectedPage is null && node.TextComplete && node.Geometry is
+            bool editable = expectedPage is null && node.Editable && node.TextComplete && node.Geometry is
                 { Status: "complete", StartCaret: { } first, EndCaret: { } last } &&
                 ValidPageCaret(first) && ValidPageCaret(last) &&
                 end?.CellPath is not null && end.Section == node.Start.Section &&
@@ -321,7 +321,7 @@ internal sealed partial class NativeWorkerDispatcher
         int? NextNodeOffset = null, AutomationRegion[]? Regions = null);
 
     private sealed record AutomationNode(string Key, string Role, TextPosition Start, string Text,
-        bool TextComplete, GridCellData? CellLayout, CaretBounds[]? PageBounds, JsonElement End,
+        bool TextComplete, bool Editable, GridCellData? CellLayout, CaretBounds[]? PageBounds, JsonElement End,
         NodeGeometry? Geometry, int? HeadingLevel = null, string? Marker = null);
 
     private sealed record NodeGeometry(string? Status, PageCaret? StartCaret, PageCaret? EndCaret);
