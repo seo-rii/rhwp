@@ -1,0 +1,5 @@
+sample	backend	changed_rgb_pixels	left	top	right	bottom
+commands	native	2899	112	157	304	423
+commands	wasm	2383	111	158	304	422
+slots	native	4995	112	157	252	572
+slots	wasm	4440	111	158	252	571

@@ -1,0 +1,9 @@
+sample	rendering	page	raw_percent	unmatched_px	union_px	reconciled_px	gate
+commands	before-native	1	63.98616	1769	4912	0	re_review_required
+commands	after-native	1	97.88588	93	4399	0	not_evaluated
+commands	before-wasm	1	65.51724	1680	4872	0	re_review_required
+commands	after-wasm	1	96.74408	143	4392	0	not_evaluated
+slots	before-native	1	66.41564	2096	6241	0	re_review_required
+slots	after-native	1	96.22359	202	5349	0	not_evaluated
+slots	before-wasm	1	66.49567	2090	6238	0	re_review_required
+slots	after-wasm	1	94.80737	279	5373	0	not_evaluated
