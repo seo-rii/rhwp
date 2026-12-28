@@ -39,6 +39,23 @@ pub struct NativeHeaderFooterTextEdit {
 }
 
 impl NativeHeaderFooter {
+    pub(super) fn retained_bytes(&self) -> usize {
+        let path = self.start_position.as_ref().map_or(0, |pos| {
+            pos.cell_path.capacity().saturating_mul(std::mem::size_of::<
+                crate::document_core::native_interaction::NativeCellPathEntry,
+            >())
+        });
+        let rows = self
+            .paragraphs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<NativeHeaderFooterParagraph>());
+        self.paragraphs
+            .iter()
+            .fold(path.saturating_add(rows), |bytes, row| {
+                bytes.saturating_add(row.text.capacity())
+            })
+    }
+
     /// 그 쪽에 적용되거나 새로 만들 때 쓸 구역과 적용 쪽.
     pub(super) fn target(&self) -> (usize, u8) {
         (self.section as usize, self.apply_to)

@@ -83,6 +83,34 @@ fn render(target: NativeRuntimeTarget) -> Command {
 }
 
 #[test]
+fn header_and_footer_queries_charge_their_retained_paragraphs() {
+    // Even the empty page has one owned paragraph in each result.
+    for budget in [1, 4096] {
+        let mut runtime = NativeRuntime::spawn(NativeRuntimeConfig {
+            max_pending_bytes: budget,
+            ..NativeRuntimeConfig::default()
+        })
+        .unwrap();
+        let target = new(&mut runtime).target();
+        for is_header in [true, false] {
+            runtime
+                .try_submit(Command::HeaderFooter {
+                    target,
+                    page: 0,
+                    is_header,
+                })
+                .unwrap();
+            let result = next(&mut runtime).result;
+            if budget == 1 {
+                assert_eq!(result.unwrap_err().code, "limitExceeded");
+            } else {
+                assert!(matches!(result.unwrap(), Output::HeaderFooter { .. }));
+            }
+        }
+    }
+}
+
+#[test]
 fn runtime_input_contract_is_strict_and_debug_redacts_owned_payloads() {
     for config in [
         NativeRuntimeConfig {

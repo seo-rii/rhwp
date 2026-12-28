@@ -1548,6 +1548,7 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
                 | NativeRuntimeCommand::ParagraphStyles { .. }
                 | NativeRuntimeCommand::TextShape { .. }
                 | NativeRuntimeCommand::PageBorderFill { .. }
+                | NativeRuntimeCommand::HeaderFooter { .. }
                 | NativeRuntimeCommand::Watermark { .. }
                 | NativeRuntimeCommand::TableCellAppearance { .. }
                 | NativeRuntimeCommand::ShapeObject { .. }
@@ -1674,6 +1675,9 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
                                 >()),
                         )
                 })
+            }
+            Ok(NativeRuntimeOutput::HeaderFooter { header_footer, .. }) => {
+                header_footer.retained_bytes()
             }
             Ok(NativeRuntimeOutput::Watermark { watermark, .. }) => watermark.retained_bytes(),
             Ok(NativeRuntimeOutput::ParagraphStyles {
