@@ -1,4 +1,10 @@
-//! `edit set-page-border-fill` 계약.
+//! 관계형·고정형. 쪽 테두리와 배경의 표시 범위 및 첫 쪽 예외.
+//! 주석 갱신 2026-12-28T15:17:43+09:00. 직전 파일 변경 2026-12-28T10:43:13+09:00 d89af33d87cd66e12e8effb439b9fa6339d2c2de.
+//! 2026-12-28 KST 한컴 Print 대조. 96 dpi, 반경 2px, 실루엣 raw. 측정 코드 a415433a884c7df7fcfb951966fbbf928c65a38e.
+//! 33-first.hwpx와 33-hidden.hwpx는 각각 2쪽이다. 각 파일 1·2쪽과 전쪽 최저 모두
+//! Native 100.00000%, fresh WASM 100.00000%. 첫 쪽의 표시 여부와 무늬 영역을 함께 확인했다.
+//! 전쪽 수치와 입력·인쇄본 및 빌드 식별자는 measurements.tsv, inputs.tsv, builds.tsv 참조.
+//! https://github.com/seo-rii/rhwp/tree/9cef117da4cffe64c9e9c0b91c00ab56416c556c/mydocs/pr/assets/issue_536/review-20261228-followup/print12
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::path::{Path, PathBuf};
