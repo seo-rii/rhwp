@@ -1,9 +1,239 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
-if (args is ["--save-history-contract-only"])
+if (args is ["--search-contract-only", var searchForm])
 {
-    await EditorSmoke.CheckSavedHistoryAsync();
+    await SearchSmoke.RunAsync(searchForm);
+    return;
+}
+
+if (args is ["--proofreading-contract-only"])
+{
+    await ProofreadingSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--proofreading-fixture", var proofreadingMode, var proofreadingArgument])
+{
+    await ProofreadingSmoke.RunFixtureAsync(proofreadingMode, proofreadingArgument);
+    return;
+}
+
+if (args is ["--agent-layout-review"] or ["--agent-layout-review-native"])
+{
+    await LocalAgentSmoke.CheckLayoutReviewPolicyAsync();
+    if (args[0].EndsWith("-native", StringComparison.Ordinal))
+        await LocalAgentSmoke.CheckNativeLayoutReviewAsync();
+    return;
+}
+
+if (args is ["--local-agent-formatting-contract-only"] or ["--local-agent-formatting-contract-only", _])
+{
+    await LocalAgentFormattingSmoke.RunAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-objects-contract-only"] or ["--local-agent-objects-contract-only", _])
+{
+    await LocalAgentObjectSmoke.RunAsync(args.Length > 1 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-review-worker"] or ["--local-agent-review-worker", _])
+{
+    await LocalAgentBatchSmoke.RunWorkerAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-batch-contract-only"])
+{
+    await LocalAgentBatchSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--local-agent-conversation-contract-only"])
+{
+    await LocalAgentConversationSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--explorer-preview-registration-contract-only"])
+{
+    ExplorerPreviewRegistrationSmoke.Run();
+    return;
+}
+
+if (args is ["--pdf-open", ..])
+{
+    if (args.Length != 3)
+        throw new ArgumentException("Pass --pdf-open followed by the table PDF and an HWPX path.");
+    await PdfOpenSmoke.RunAsync(args[1], args[2]);
+    return;
+}
+
+if (args is ["--status-progress-contract-only"])
+{
+    StatusProgressSmoke.Run();
+    return;
+}
+
+if (args is ["--image-tile-seam-fixture", var imageFixture])
+{
+    await ResponsivePaintSmoke.WritePictureFixtureAsync(imageFixture);
+    return;
+}
+
+if (args is ["--typing-paint-contract-only"])
+{
+    await ResponsivePaintSmoke.RunAsync();
+    return;
+}
+
+// The interactive Windows probe copies this test host to a private PATH directory.
+if (Environment.GetEnvironmentVariable("RHWP_GUI_AGENT_FIXTURE_APP") is { Length: > 0 } editorExe &&
+    Path.GetFileNameWithoutExtension(Environment.ProcessPath) is "codex" or "claude")
+{
+    Console.InputEncoding = Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+    var provider = args.Contains("app-server") ? LocalAgentProvider.Codex : LocalAgentProvider.Claude;
+    await LocalAgentSmoke.RunPageProviderAsync(provider, args, editorExe);
+    return;
+}
+
+if (args is ["--print-pixels-contract-only"])
+{
+    NativeWorkerDispatcher.CheckPrintPixels();
+    return;
+}
+
+if (args is ["--document-backup-contract-only"])
+{
+    await DocumentBackupSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--status-navigation-contract-only"])
+{
+    await StatusNavigationSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--background-save-contract-only"])
+{
+    await BackgroundSaveSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--document-recovery-contract-only"])
+{
+    await RecoverySmoke.RunAsync();
+    return;
+}
+
+if (args is ["--app-update-contract-only"])
+{
+    await AppUpdateSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--shortcut-settings-contract-only"])
+{
+    EditorShortcutSmoke.Run();
+    return;
+}
+
+if (args is ["--workspace-contract-only"])
+{
+    await WorkspaceSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--memory-pressure-contract-only"])
+{
+    await MemoryPressureSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--d3d-tile-contract-only"])
+{
+    await D3dTileSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--selection-formatting-contract-only"])
+{
+    SelectionFormattingScheduleSmoke.Run();
+    return;
+}
+
+if (args is ["--startup-capability-contract-only"])
+{
+    await StartupCapabilitySmoke.RunAsync();
+    return;
+}
+
+if (args is ["--document-history-contract-only"])
+{
+    await DocumentHistorySmoke.RunAsync();
+    return;
+}
+
+if (args is ["--launch-routing-contract-only"])
+{
+    await EditorLaunchSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--blank-tab-contract-only"])
+{
+    await EditorSmoke.CheckBlankTabContractAsync();
+    return;
+}
+
+if (args is ["--equation-properties-contract"] or ["--equation-properties-contract", "--legacy"])
+{
+    await EquationPropertiesSmoke.RunAsync(expectSupport: args.Length == 1);
+    return;
+}
+
+if (args is ["--drawing-interaction-contract-only"])
+{
+    DrawingInteractionSmoke.Run();
+    return;
+}
+
+if (args is [LocalAgentMcpServer.Command, var sessionId])
+{
+    Environment.ExitCode = LocalAgentMcpServer.RunChild([Environment.ProcessPath!, LocalAgentMcpServer.Command, sessionId]);
+    return;
+}
+
+if (args is ["--local-agent-picture-worker"] or ["--local-agent-picture-worker", _])
+{
+    await LocalAgentSmoke.CheckPictureToolAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-table-worker"] or ["--local-agent-table-worker", _])
+{
+    await LocalAgentSmoke.CheckTableToolsAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-page-worker", var fixture])
+{
+    await LocalAgentSmoke.CheckPageWorkerAsync(fixture);
+    return;
+}
+
+if (args is ["--pinch-zoom-contract-only"])
+{
+    PinchZoomSmoke.Run();
+    return;
+}
+
+if (args is ["--presentation-metrics-contract-only"])
+{
+    PresentationMetricsSmoke.Run();
     return;
 }
 
@@ -25,23 +255,66 @@ if (args is ["--pdf-contract-only"])
     return;
 }
 
+if (args is ["--live-property-contract-only"])
+{
+    LivePropertySmoke.Run();
+    return;
+}
+
+if (args is ["--reference-contract-only"])
+{
+    await ReferenceSmoke.RunAsync();
+    Console.WriteLine("References: ok");
+    return;
+}
+
+if (args is ["--editing-tools-contract-only"])
+{
+    await EditingToolsSmoke.RunAsync();
+    Console.WriteLine("Editing tools: ok");
+    return;
+}
+
+if (args is ["--typing-contract-only", .. var sampleFolder])
+{
+    await TypingSmoke.RunAsync();
+    if (sampleFolder is [var samples])
+        await TypingSmoke.RunPasswordFilesAsync(samples);
+    return;
+}
+
+if (args is ["--story-contract-only"])
+{
+    await StorySmoke.RunAsync();
+    return;
+}
+
 if (args is ["--table-object-contract-only"])
 {
     await TableObjectSmoke.RunAsync();
     return;
 }
 
-if (args is ["--pixel-format-contract-only"])
+if (args is ["--viewport-open-only", var viewportPath])
 {
-    PixelFormatSmoke.Run();
+    await ViewportOpenSmoke.RunAsync(viewportPath);
     return;
 }
 
 bool testLivePdf = args.Length == 3 && args[2] == "--live-pdf";
+await EditorLaunchSmoke.RunAsync();
+
 if (args.Length != 2 && !testLivePdf)
     throw new ArgumentException("Pass a multipage HWP and a second HWPX path, optionally followed by --live-pdf.");
 
-PixelFormatSmoke.Run();
+NativeWorkerDispatcher.CheckPrintPixels();
+SelectionFormattingScheduleSmoke.Run();
+PinchZoomSmoke.Run();
+PresentationMetricsSmoke.Run();
+DrawingInteractionSmoke.Run();
+await StatusNavigationSmoke.RunAsync();
+await MemoryPressureSmoke.RunAsync();
+await StartupCapabilitySmoke.RunAsync();
 
 var dispatcher = new NativeWorkerDispatcher();
 try
@@ -151,10 +424,18 @@ catch (OperationCanceledException)
 }
 
 await EditorSmoke.RunAsync(args[1]);
+await LocalAgentSmoke.CheckPageWorkerAsync(args[1]);
 await DirectEditSmoke.RunAsync();
+await StorySmoke.RunAsync();
+await TypingSmoke.RunAsync();
+await ReferenceSmoke.RunAsync();
+await EditingToolsSmoke.RunAsync();
 await SearchSmoke.RunAsync(args[1]);
+await ProofreadingSmoke.RunAsync();
 await SaveCopySmoke.RunAsync(args[1]);
 await RecoverySmoke.RunAsync();
+await LocalAgentSmoke.CheckLayoutReviewPolicyAsync();
+await LocalAgentSmoke.CheckNativeLayoutReviewAsync();
 await LocalAgentSmoke.RunAsync();
 if (testLivePdf)
     await LivePdfSmoke.RunAsync(expectExport: true, multipageDocument: args[0]);

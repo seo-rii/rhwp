@@ -35,6 +35,11 @@ impl RequestPhase {
         self.transition(CLAIMED, PUBLISHING).is_ok()
     }
 
+    #[cfg(test)]
+    pub(super) fn is_publishing(&self) -> bool {
+        self.0.load(Ordering::Acquire) == PUBLISHING
+    }
+
     pub(super) fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire) == CANCELLED
     }

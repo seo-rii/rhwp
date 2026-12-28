@@ -251,6 +251,24 @@ impl CfbReader {
         self.read_stream_raw(&path)
     }
 
+    /// Identify an actual stream in its own CFB storage without loading a full picture.
+    pub(super) fn embedded_image_format(
+        &mut self,
+        path: &str,
+        compressed: bool,
+    ) -> Option<image::ImageFormat> {
+        let mut prefix = Vec::new();
+        let stream = self.compound.open_stream(path).ok()?;
+        stream
+            .take(if compressed { 4096 } else { 32 })
+            .read_to_end(&mut prefix)
+            .ok()?;
+        if compressed {
+            prefix = decompress_stream_prefix(&prefix, 32).ok()?;
+        }
+        image::guess_format(&prefix).ok()
+    }
+
     /// 출력 예산은 풀린 이미지에 적용한다. 이미 압축된 PNG 등은 CFB에 저장한
     /// deflate 스트림이 원본보다 클 수 있으므로 중간 버퍼 없이 스트림에서 읽는다.
     pub(super) fn read_decoded_bin_data_limited(

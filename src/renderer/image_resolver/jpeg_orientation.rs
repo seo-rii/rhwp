@@ -8,7 +8,7 @@ use image::metadata::Orientation;
 /// 브라우저에 넘길 JPEG 사본의 EXIF 방향만 바로잡는다. 변환이 필요 없으면 복사하지 않는다.
 pub fn upright_jpeg(data: &[u8]) -> Option<Vec<u8>> {
     const EXIF: &[u8] = b"Exif\0\0";
-    let app1 = find_jpeg_segment(data, |marker, payload| {
+    let (_, app1) = find_jpeg_segment(data, |marker, payload| {
         marker == 0xe1 && payload.starts_with(EXIF)
     })?;
     let tiff = app1.start + EXIF.len()..app1.end;

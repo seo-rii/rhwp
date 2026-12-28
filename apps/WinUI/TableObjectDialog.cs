@@ -11,7 +11,7 @@ internal sealed class TableObjectDialog : UserControl
 {
     private const double UnitsPerMillimeter = 7200.0 / 25.4;
     private readonly TextBlock validation = new() { Visibility = Visibility.Collapsed, TextWrapping = TextWrapping.Wrap };
-    private readonly Func<bool> apply;
+    private readonly Func<NativeTableObjectProperties, bool> apply;
 
     public bool CanApply { get; }
     public (uint Width, uint Height)? SizeChange { get; private set; }
@@ -19,11 +19,13 @@ internal sealed class TableObjectDialog : UserControl
 
     public TableObjectDialog(NativeTableObject table, bool resize)
     {
+        HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        VerticalContentAlignment = VerticalAlignment.Top;
         bool editable = CanApply = resize ? table.CanResize : table.Editable;
         AutomationProperties.SetAutomationId(this, resize ? "TableObjectSizeDialog" : "TableObjectPropertiesDialog");
         AutomationProperties.SetLiveSetting(validation, AutomationLiveSetting.Polite);
 
-        var panel = new StackPanel { Spacing = 12, MinWidth = 300 };
+        var panel = new StackPanel { Spacing = 12 };
         panel.Children.Add(new TextBlock { Text = $"{table.RowCount}행 × {table.ColumnCount}열" });
         NativeTableObjectProperties original = table.Properties;
         if (resize)
@@ -31,7 +33,7 @@ internal sealed class TableObjectDialog : UserControl
             NumberBox width = Measurement("너비 (mm)", "TableObjectWidth", original.TableWidth, int.MaxValue);
             NumberBox height = Measurement("높이 (mm)", "TableObjectHeight", original.TableHeight, int.MaxValue);
             panel.Children.Add(Pair(width, height));
-            apply = () =>
+            apply = current =>
             {
                 if (!TryRead(width, original.TableWidth, int.MaxValue, out long widthUnits) || widthUnits == 0 ||
                     !TryRead(height, original.TableHeight, int.MaxValue, out long heightUnits) || heightUnits == 0)
@@ -44,6 +46,11 @@ internal sealed class TableObjectDialog : UserControl
         }
         else
         {
+            ObjectPlacementEditor? placement = original.Placement is { } position
+                ? new(position, editable, "TableObject", table: true) : null;
+            var restrict = PlacementOption("쪽 영역 안에 제한", "RestrictInPage", original.RestrictInPage);
+            var anchor = PlacementOption("기준 문단과 함께 이동", "KeepWithAnchor", original.KeepWithAnchor);
+
             var pageBreak = new ComboBox
             {
                 Header = "쪽 경계에서", HorizontalAlignment = HorizontalAlignment.Stretch, IsEnabled = editable,
@@ -55,10 +62,14 @@ internal sealed class TableObjectDialog : UserControl
             AutomationProperties.SetAutomationId(pageBreak, "TableObjectPageBreak");
             var repeat = new CheckBox { Content = "제목 줄 반복", IsChecked = original.RepeatHeader, IsEnabled = editable };
             AutomationProperties.SetAutomationId(repeat, "TableObjectRepeatHeader");
-            panel.Children.Add(Pair(pageBreak, repeat));
+            var flow = new StackPanel { Spacing = 4, Children = { pageBreak, repeat } };
+            if (restrict is not null) flow.Children.Add(restrict);
+            if (anchor is not null) flow.Children.Add(anchor);
+            panel.Children.Add(flow);
+            if (placement is not null) panel.Children.Add(placement.Content);
 
             NumberBox spacing = Margin("셀 간격 (mm)", "CellSpacing", original.CellSpacing);
-            panel.Children.Add(spacing);
+
 
             (string Label, string Id, short Value)[] fields =
             [
@@ -68,9 +79,14 @@ internal sealed class TableObjectDialog : UserControl
                 ("위쪽", "OuterTop", original.OuterTop), ("아래쪽", "OuterBottom", original.OuterBottom),
             ];
             NumberBox[] boxes = fields.Select(field => Margin(field.Label, field.Id, field.Value)).ToArray();
-            panel.Children.Add(Group("셀 기본 여백 (mm)", boxes[0], boxes[1], boxes[2], boxes[3]));
-            panel.Children.Add(Group("표 바깥 여백 (mm)", boxes[4], boxes[5], boxes[6], boxes[7]));
-            apply = () =>
+            var margins = new StackPanel { Spacing = 8, Children = { spacing,
+                Group("셀 안쪽 (mm)", boxes[0], boxes[1], boxes[2], boxes[3]),
+                Group("표 바깥쪽 (mm)", boxes[4], boxes[5], boxes[6], boxes[7]) } };
+            var marginSection = new Expander { Header = "셀 간격과 여백", Content = margins,
+                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+            AutomationProperties.SetAutomationId(marginSection, "TableObjectMargins");
+            panel.Children.Add(marginSection);
+            apply = current =>
             {
                 if (pageBreak.SelectedIndex < 0 || !TryRead(spacing, original.CellSpacing, short.MaxValue, out long gap))
                 {
@@ -85,8 +101,14 @@ internal sealed class TableObjectDialog : UserControl
                     }
                     values[index] = (short)units;
                 }
+                NativeObjectPlacement? next = placement?.Read();
+                if (placement is not null && next is null)
+                    return Reject("가로와 세로 위치를 확인하세요.");
                 PropertyChanges = new((short)gap, values[0], values[1], values[2], values[3],
-                    values[4], values[5], values[6], values[7], (byte)pageBreak.SelectedIndex, repeat.IsChecked == true);
+                    values[4], values[5], values[6], values[7], (byte)pageBreak.SelectedIndex, repeat.IsChecked == true,
+                    next == current.Placement ? null : next,
+                    restrict?.IsChecked == current.RestrictInPage ? null : restrict?.IsChecked,
+                    anchor?.IsChecked == current.KeepWithAnchor ? null : anchor?.IsChecked);
                 return true;
             };
         }
@@ -98,12 +120,21 @@ internal sealed class TableObjectDialog : UserControl
             var content = new StackPanel { Spacing = 8 };
             content.Children.Add(readOnly);
             content.Children.Add(panel);
-            Content = new ScrollViewer { Content = content, MaxHeight = 370 };
+            Content = content;
         }
         else
         {
             panel.Children.Add(validation);
-            Content = new ScrollViewer { Content = panel, MaxHeight = resize ? 160 : 370 };
+            Content = panel;
+        }
+
+        CheckBox? PlacementOption(string label, string id, bool? originalValue)
+        {
+            if (originalValue is null)
+                return null;
+            var box = new CheckBox { Content = label, IsChecked = originalValue, IsEnabled = editable };
+            AutomationProperties.SetAutomationId(box, "TableObject" + id);
+            return box;
         }
 
         NumberBox Margin(string label, string id, short value) =>
@@ -166,7 +197,11 @@ internal sealed class TableObjectDialog : UserControl
         return true;
     }
 
-    public bool TryApply() => CanApply && apply();
+    public bool TryApply(NativeTableObjectProperties current)
+    {
+        validation.Visibility = Visibility.Collapsed;
+        return CanApply && apply(current);
+    }
 
     private bool Reject(string message)
     {

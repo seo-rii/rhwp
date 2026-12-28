@@ -215,6 +215,7 @@ def run(host, expected_native_skia):
     require(caps["nativeSkia"] is expected_native_skia,
             f"wrong build artifact: expected nativeSkia={expected_native_skia}, got {caps['nativeSkia']}")
     require(caps["renderTiledRegion"] is expected_native_skia, "tiled capability mismatch")
+    require(caps["cachedTiledPreview"] is expected_native_skia, "cached preview capability mismatch")
     require(caps["renderPatch"] is expected_native_skia, "patch capability mismatch")
     require(caps["rasterCacheControls"] is expected_native_skia, "raster cache capability mismatch")
     require(caps["cooperativeTiledCancellation"] is expected_native_skia,
@@ -274,8 +275,17 @@ def run(host, expected_native_skia):
                         "tiled frame lost enclosing device origin")
                 require((viewport["width"], viewport["height"], viewport["stride"],
                          viewport["byteLength"]) == (10, 20, 40, 800), "tiled extent mismatch")
-                copy_buffer_contract(host, viewport)
+                source_pixels = copy_buffer_contract(host, viewport)
                 release_buffer_contract(host, viewport)
+            preview_request = dict(tiled, op="cachedTiledPreview", scale=12)
+            preview = accepted(host.request(a, **preview_request))
+            require(preview["kind"] == "cachedTiledPreview" and preview["hit"]
+                    and preview["scale"] == 8 and preview["requestedScale"] == 12,
+                    "preview scale was lost")
+            for key in ("originX", "originY", "width", "height", "stride", "revision", "fontGeneration"):
+                require(preview[key] == viewport[key], f"preview {key} mismatch")
+            require(copy_buffer_contract(host, preview) == source_pixels, "preview changed source pixels")
+            release_buffer_contract(host, preview)
             patch_region = dict(tiled, op="renderPatch", scale=1.25)
             patch = accepted(host.request(a, **patch_region))
             reference = accepted(host.request(a, **dict(patch_region, op="renderRegion")))
@@ -295,10 +305,13 @@ def run(host, expected_native_skia):
             accepted(host.request(a, op="setRasterCacheLimit", maxBytes=0))
             require(accepted(host.request(a, op="rasterCacheStats"))["stats"]["retainedBytes"] == 0,
                     "zero raster budget did not clear retention")
+            miss = accepted(host.request(a, **preview_request))
+            require(not miss["hit"] and "buffer" not in miss and "scale" not in miss, "disabled cache hit")
         else:
             rejected(frame, "featureDisabled")
             rejected(host.request(a, **region), "featureDisabled")
             rejected(host.request(a, **dict(region, op="renderTiledRegion")), "featureDisabled")
+            rejected(host.request(a, **dict(region, op="cachedTiledPreview")), "featureDisabled")
             rejected(host.request(a, **dict(region, op="renderPatch")), "featureDisabled")
             rejected(host.request(a, op="rasterCacheStats"), "featureDisabled")
             rejected(host.request(a, op="setRasterCacheLimit", maxBytes=0), "featureDisabled")

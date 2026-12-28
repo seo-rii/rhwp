@@ -3,6 +3,8 @@ pub(crate) mod bin_data_prune;
 mod border_paint_bands;
 pub(crate) mod border_paint_edit;
 mod border_paint_structure;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use border_paint_structure::StructureEdit;
 // 한/글 글머리표·그림 글머리표 사용자 정의 모양.
 mod bullet_create;
 // 표 칸 배경 그림 넣기·지우기.
@@ -45,11 +47,15 @@ pub mod page_extract;
 mod table_formula;
 // 구역 나누기·합치기 — 한/글 [쪽-구역 나누기]와 구역 경계 지우기.
 mod section_ops;
+#[cfg(feature = "wasm-api")]
+mod studio_table_grid;
+mod style_ops;
 mod table_ops;
 // 표 안의 표·글상자 안의 표를 셀 경로로 고치는 호출(…ByPath).
 mod table_path_ops;
 mod table_scale;
 mod text_editing;
+mod watermark;
 // [#5769] Stage 4 — 구역 raw 저널. SectionRawCapture 타입이 DocumentCore 필드로
 // 쓰이므로 pub(crate).
 pub(crate) mod section_raw_journal;

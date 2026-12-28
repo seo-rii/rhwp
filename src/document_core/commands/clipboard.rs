@@ -1,5 +1,8 @@
 //! 내부 클립보드 + HTML 내보내기 관련 native 메서드
 
+#[cfg(not(target_arch = "wasm32"))]
+mod native_fragment;
+
 use super::super::helpers::{
     clipboard_color_to_css, clipboard_escape_html, detect_clipboard_image_mime,
     logical_paragraph_length, logical_to_text_offset, utf16_pos_to_char_idx,
@@ -8,7 +11,9 @@ use crate::document_core::{ClipboardData, DocumentCore};
 use crate::error::HwpError;
 use crate::model::control::Control;
 use crate::model::event::DocumentEvent;
-use crate::model::paragraph::{tab_ext_is_placeholder, FieldRange, LineSeg, Paragraph};
+use crate::model::paragraph::{
+    tab_ext_is_placeholder, ColumnBreakType, FieldRange, LineSeg, Paragraph,
+};
 
 /// [Task #1161] 떠 있는 개체 반복 붙여넣기 cascade 1 회당 위치 오프셋(HWPUNIT).
 /// 약 2mm (1mm = 7200/25.4 ≈ 283.46 HWPUNIT). 한컴 정합은 작업지시자 시각 대조로 미세조정.
@@ -886,6 +891,20 @@ impl DocumentCore {
         cell_path: &[(usize, usize, usize)],
         control_idx: usize,
     ) -> Result<String, HwpError> {
+        let data = self.copy_control_data(section_idx, para_idx, cell_path, control_idx)?;
+        let result =
+            super::super::helpers::json_ok_with(&format!("\"text\":\"{}\"", data.plain_text));
+        self.set_control_clipboard(data);
+        Ok(result)
+    }
+
+    pub(crate) fn copy_control_data(
+        &self,
+        section_idx: usize,
+        para_idx: usize,
+        cell_path: &[(usize, usize, usize)],
+        control_idx: usize,
+    ) -> Result<ClipboardData, HwpError> {
         let copied_table_text_reflowed = cell_path.is_empty()
             && self.table_text_reflowed_path_exists(section_idx, para_idx, control_idx);
         // [Task #1161] cell_path 가 비면 본문, 아니면 셀/글상자 안 문단.
@@ -902,11 +921,11 @@ impl DocumentCore {
             Control::Shape(_) => "[도형]".to_string(),
             _ => "[컨트롤]".to_string(),
         };
-        self.set_control_clipboard(clip_para, plain_text.clone(), copied_table_text_reflowed);
-        Ok(super::super::helpers::json_ok_with(&format!(
-            "\"text\":\"{}\"",
-            plain_text
-        )))
+        Ok(ClipboardData {
+            paragraphs: vec![clip_para],
+            plain_text,
+            copied_table_text_reflowed,
+        })
     }
 
     /// Copy selected cells from a top-level or nested table into the normal clipboard.
@@ -952,7 +971,11 @@ impl DocumentCore {
             Self::control_clip_paragraph(para, control_idx, Control::Table(Box::new(table)));
         let copied_table_text_reflowed = owner_path.is_empty()
             && self.table_text_reflowed_path_exists(section_idx, para_idx, control_idx);
-        self.set_control_clipboard(clip_para, plain_text, copied_table_text_reflowed);
+        self.set_control_clipboard(ClipboardData {
+            paragraphs: vec![clip_para],
+            plain_text,
+            copied_table_text_reflowed,
+        });
         Ok("{\"ok\":true}".to_string())
     }
 
@@ -1024,18 +1047,9 @@ impl DocumentCore {
         }
     }
 
-    fn set_control_clipboard(
-        &mut self,
-        clip_para: Paragraph,
-        plain_text: String,
-        copied_table_text_reflowed: bool,
-    ) {
-        self.clipboard = Some(ClipboardData {
-            paragraphs: vec![clip_para],
-            plain_text,
-            copied_table_text_reflowed,
-        });
-        // [Task #1161] 새 컨트롤 복사 → cascade 리셋(다음 첫 붙여넣기부터 누적 시작).
+    fn set_control_clipboard(&mut self, data: ClipboardData) {
+        self.clipboard = Some(data);
+        // [Task #1161] 새 컨트롤을 복사하면 첫 붙여넣기부터 간격을 다시 누적한다.
         self.paste_cascade_count = 0;
     }
 
@@ -1590,7 +1604,7 @@ impl DocumentCore {
             .as_ref()
             .is_some_and(|clipboard| clipboard.copied_table_text_reflowed);
         // 클립보드에서 컨트롤 문단 확인
-        let mut clip_para = match &self.clipboard {
+        let clip_para = match &self.clipboard {
             Some(c) => match c.paragraphs.first() {
                 Some(p) if !p.controls.is_empty() => p.clone(),
                 _ => return Ok("{\"ok\":false,\"error\":\"no control in clipboard\"}".to_string()),
@@ -1598,6 +1612,57 @@ impl DocumentCore {
             None => return Ok("{\"ok\":false,\"error\":\"clipboard empty\"}".to_string()),
         };
 
+        self.paste_detached_control(
+            section_idx,
+            para_idx,
+            char_offset,
+            clip_para,
+            inherit_table_text_reflow,
+        )
+    }
+
+    /// Duplicate an addressed table into a new empty body paragraph without taking ownership of the editing clipboard.
+    pub(crate) fn clone_table_into_body_paragraph(
+        &mut self,
+        source: &crate::document_core::native_interaction::NativeTextPosition,
+        section: usize,
+        paragraph: usize,
+    ) -> Result<(), HwpError> {
+        let path = crate::document_core::native_interaction::legacy_cell_path(&source.cell_path);
+        let (&(control, _, _), owner) = path
+            .split_last()
+            .ok_or_else(|| HwpError::RenderError("source must be a table".into()))?;
+        let mut data = self.copy_control_data(
+            source.section as usize,
+            source.paragraph as usize,
+            owner,
+            control,
+        )?;
+        let data_paragraph = data
+            .paragraphs
+            .pop()
+            .ok_or_else(|| HwpError::RenderError("missing source table".into()))?;
+        if !matches!(data_paragraph.controls.as_slice(), [Control::Table(_)]) {
+            return Err(HwpError::RenderError("source must be a table".into()));
+        }
+        self.paste_detached_control(
+            section,
+            paragraph,
+            0,
+            data_paragraph,
+            data.copied_table_text_reflowed,
+        )?;
+        Ok(())
+    }
+
+    fn paste_detached_control(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        char_offset: usize,
+        mut clip_para: Paragraph,
+        inherit_table_text_reflow: bool,
+    ) -> Result<String, HwpError> {
         // Validate before touching either the document or cascade state.
         if section_idx >= self.document.sections.len() {
             return Err(HwpError::RenderError(format!(
@@ -1784,6 +1849,68 @@ impl DocumentCore {
 
     // === 클립보드 HTML 생성 ===
 
+    /// Serialize the live body, including tables and embedded images, without changing selection.
+    pub(crate) fn export_document_markup(
+        &self,
+        word_compatible: bool,
+        max_output_bytes: usize,
+        is_active: impl Fn() -> bool,
+    ) -> Result<Option<Box<[u8]>>, HwpError> {
+        const HTML: &str = "<!doctype html><html lang=\"ko\">";
+        const WORD: &str = "\u{feff}<html xmlns:o=\"urn:schemas-microsoft-com:office:office\" \
+            xmlns:w=\"urn:schemas-microsoft-com:office:word\" xmlns=\"http://www.w3.org/TR/REC-html40\">";
+        const HEAD: &str =
+            "<head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">\
+            <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
+            img-src data:; style-src 'unsafe-inline'\"><title>RHWP</title>\
+            <style>p {white-space: pre-wrap}</style></head><body>\n";
+        let limit =
+            || HwpError::ResourceLimit("document markup exceeds its reserved byte limit".into());
+        let mut html = Vec::new();
+        let mut append = |text: &str| {
+            if text.len() > max_output_bytes - html.len() {
+                return Err(limit());
+            }
+            let needed = html.len() + text.len();
+            if needed > html.capacity() {
+                let capacity = needed
+                    .max(html.capacity().saturating_mul(2))
+                    .min(max_output_bytes);
+                html.try_reserve_exact(capacity - html.len())
+                    .map_err(|_| limit())?;
+            }
+            html.extend_from_slice(text.as_bytes());
+            Ok(())
+        };
+        append(if word_compatible { WORD } else { HTML })?;
+        append(HEAD)?;
+        for section in &self.document.sections {
+            if !is_active() {
+                return Ok(None);
+            }
+            for para in &section.paragraphs {
+                if !is_active() {
+                    return Ok(None);
+                }
+                if para.column_type == ColumnBreakType::Page && !para.page_break_synthesized {
+                    append("<br style=\"page-break-before:always\">\n")?;
+                }
+                if para.text.len() > max_output_bytes {
+                    return Err(limit());
+                }
+                // 선택 영역 복사와 같은 위치 계산으로 문장 중간의 그림과 표를 보존한다.
+                let text = self.body_paragraph_to_html(para, None, None);
+                if text.is_empty() {
+                    append("<p style=\"margin:0\">&nbsp;</p>\n")?;
+                } else {
+                    append(&text)?;
+                }
+            }
+        }
+        append("</body></html>\n")?;
+        Ok(is_active().then(|| html.into_boxed_slice()))
+    }
+
     /// 선택 영역을 HTML 문자열로 변환한다 (본문).
     pub fn export_selection_html_native(
         &self,
@@ -1965,7 +2092,7 @@ impl DocumentCore {
         for (range_start, range_end, char_shape_id) in &style_ranges {
             let segment: String = chars[*range_start..*range_end]
                 .iter()
-                .filter(|c| !c.is_control() || **c == '\t')
+                .filter(|c| !c.is_control() || matches!(**c, '\t' | '\n'))
                 .collect();
 
             if segment.is_empty() {
@@ -1976,7 +2103,7 @@ impl DocumentCore {
             html.push_str(&format!(
                 "<span style=\"{}\">{}</span>",
                 css,
-                clipboard_escape_html(&segment)
+                clipboard_escape_html(&segment).replace('\n', "<br>")
             ));
         }
 
@@ -2090,7 +2217,18 @@ impl DocumentCore {
         if !fonts.is_empty() {
             let font_list: Vec<String> = fonts
                 .iter()
-                .map(|f| format!("'{}'", clipboard_escape_html(f)))
+                .map(|font| {
+                    use std::fmt::Write as _;
+                    let mut css = String::new();
+                    for ch in font.chars() {
+                        if ch == '\'' || ch == '\\' || ch.is_control() {
+                            let _ = write!(&mut css, "\\{:x} ", ch as u32);
+                        } else {
+                            css.push(ch);
+                        }
+                    }
+                    format!("'{}'", clipboard_escape_html(&css))
+                })
                 .collect();
             css.push_str(&format!("font-family:{};", font_list.join(",")));
         }
@@ -3148,5 +3286,31 @@ mod cell_control_export_tests {
             html.contains("깊이 상한"),
             "깊이 상한에 걸리면 생략 사실을 주석으로 남겨야 함. 실제 HTML: {html}"
         );
+    }
+}
+
+#[cfg(test)]
+mod markup_tests {
+    use crate::document_core::DocumentCore;
+
+    #[test]
+    fn full_html_preserves_breaks_escapes_text_and_obeys_limits() {
+        let mut core = DocumentCore::new_empty();
+        core.create_blank_document_native().unwrap();
+        core.insert_text_native(0, 0, 0, "앞X<뒤").unwrap();
+        core.document.sections[0].paragraphs[0].text = "앞\n<뒤".into();
+        let html = core
+            .export_document_markup(false, 65536, || true)
+            .unwrap()
+            .unwrap();
+        let text = std::str::from_utf8(&html).unwrap();
+        assert!(text.contains("앞<br>&lt;뒤"), "{text}");
+        assert!(core
+            .export_document_markup(false, html.len() - 1, || true)
+            .is_err());
+        assert!(core
+            .export_document_markup(false, html.len(), || false)
+            .unwrap()
+            .is_none());
     }
 }

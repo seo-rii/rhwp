@@ -110,7 +110,8 @@ extension NativeViewer {
               (whole || count <= 32) else {
             throw ViewerError.native("PDF로 저장할 수 있는 범위는 한 번에 최대 32쪽입니다.")
         }
-        return try exportedPDF(document, firstPage: firstPage, count: count, limit: limit, whole: whole)
+        return try exportedPDF(document, firstPage: firstPage, count: count, limit: limit, whole: whole,
+                               tagged: capabilities["taggedPdf"] as? Bool == true)
     }
 
     private func searchRequest(_ query: String) -> [String: Any] {

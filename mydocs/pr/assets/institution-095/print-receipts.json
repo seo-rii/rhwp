@@ -1,0 +1,39 @@
+{
+  "cases": [
+    {
+      "input": "tests/fixtures/institution-rendering/regional-school-symbol.hwpx",
+      "input_sha256": "7bb569e68836271988b65982e1a36ed30f8898cead77a41f8c18bd04de82a3f9",
+      "pdf": "pdf/institution-rendering/regional-school-symbol-hwpx-2020.pdf",
+      "pdf_sha256": "94e34198daea1b27fefbd214b24c462391931c32d4bf1fb23c2fc56531dddb58",
+      "origin": {
+        "kind": "MCP Print",
+        "engine": "2020",
+        "job_id": "dee64da7-0910-41e7-a951-38ff677c8a93",
+        "print_result": {
+          "job_id": "dee64da7-0910-41e7-a951-38ff677c8a93",
+          "engine": "2020",
+          "hancom_version": "11.0.0.9172",
+          "pdf_output_mode": "hancom2020_pdf_driver_one_up",
+          "pdf_print_method": 0,
+          "input_preprocess": "none",
+          "pdf_page_count": 1,
+          "bytes": 24045
+        },
+        "download_result": {
+          "job_id": "dee64da7-0910-41e7-a951-38ff677c8a93",
+          "engine": "2020",
+          "hancom_version": "11.0.0.9172",
+          "pdf_output_mode": "hancom2020_pdf_driver_one_up",
+          "pdf_print_method": 0,
+          "input_preprocess": "none",
+          "pdf_page_count": 1,
+          "size": 24045,
+          "sha256": "94e34198daea1b27fefbd214b24c462391931c32d4bf1fb23c2fc56531dddb58"
+        },
+        "request_options": {
+          "timeout_seconds": 900
+        }
+      }
+    }
+  ]
+}

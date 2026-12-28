@@ -76,11 +76,11 @@ fn scalar_hits_and_backward_selection_match_the_public_body_geometry() {
     doc.insert_text_native(0, 0, 0, "가A😀나second").unwrap();
     doc.split_paragraph_native(0, 0, 4, None).unwrap();
     let position = |paragraph, scalar_offset| NativeTextPosition {
+        inline_affinity: 0,
         section: 0,
         paragraph,
         scalar_offset,
         cell_path: vec![],
-        inline_affinity: 0,
     };
     for offset in 0..=4 {
         compare_hit(&doc, &position(0, offset));
@@ -117,6 +117,7 @@ fn nested_cell_geometry_preserves_the_entire_path_and_leaf_paragraph() {
     let (parent, outer, table) = first_table(&doc.document().sections[0].paragraphs);
     let (nested, inner, _) = first_table(&table.cells[0].paragraphs);
     let position = |paragraph, scalar_offset| NativeTextPosition {
+        inline_affinity: 0,
         section: 0,
         paragraph: parent,
         scalar_offset,
@@ -132,7 +133,6 @@ fn nested_cell_geometry_preserves_the_entire_path_and_leaf_paragraph() {
                 paragraph,
             },
         ],
-        inline_affinity: 0,
     };
     let start = position(0, 0);
     compare_hit(&doc, &start);

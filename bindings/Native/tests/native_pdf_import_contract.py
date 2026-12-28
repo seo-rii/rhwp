@@ -12,6 +12,8 @@ def run(library, expected):
     caps = accepted(host.call("capabilities"))
     require(caps["abiVersion"] == 1, "unexpected native ABI")
     support = caps["pdfImportSupport"]
+    layouts = ["fidelity", "editable"] if expected else []
+    require(caps["pdfImportLayouts"] == layouts, "app PDF modes disagree with the compiled core")
     for field in ("enabled", "jbig2", "jpeg2000", "icc", "boundedXrefRecovery"):
         require(support[field] is expected, f"unexpected {field} capability: {support}")
 

@@ -169,8 +169,7 @@ impl NativeEditor {
 
     pub(super) fn checkpoint(&mut self, range: Option<&NativeTextSelection>) -> Checkpoint {
         // Character formatting can register fonts and shapes outside the edited paragraph.
-        let range =
-            range.filter(|_| !self.has_external_snapshots && self.pending_character.is_none());
+        let range = range.filter(|_| !self.has_external_snapshots && self.typing_format.is_empty());
         if let Some(last) = self
             .undo
             .back()
@@ -190,6 +189,66 @@ impl NativeEditor {
     pub(super) fn release_checkpoint(&mut self, point: &Checkpoint) {
         if let Some(id) = point.snapshot() {
             self.release_snapshot(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document_core::native_interaction::NativeTextPosition;
+    use crate::native_host::NativeDocumentSession;
+
+    #[test]
+    fn paragraph_checkpoint_matches_full_layout_across_sections() {
+        let mut core = DocumentCore::new_empty();
+        core.create_blank_document_native().unwrap();
+        core.insert_text_native(0, 0, 0, "First paragraph").unwrap();
+        core.split_paragraph_native(0, 0, 15, None).unwrap();
+        core.insert_text_native(0, 1, 0, "본문").unwrap();
+        let mut document = core.document().clone();
+        let section = &document.sections[0];
+        document.sections = vec![section.clone(), section.clone(), section.clone()];
+        document.doc_properties.section_count = 3;
+        document.sections[2].section_def.page_num_type = 1;
+        core.set_document(document);
+
+        let position = NativeTextPosition {
+            section: 1,
+            paragraph: 1,
+            scalar_offset: 2,
+            cell_path: Vec::new(),
+            inline_affinity: 0,
+        };
+        let initial_selection = NativeTextSelection {
+            anchor: position.clone(),
+            focus: position,
+        };
+        let mut editor = NativeEditor::new(
+            NativeDocumentSession::from_core(core),
+            initial_selection.clone(),
+        )
+        .unwrap();
+        editor.replace_selection(0, "한😀").unwrap();
+
+        let layout = |core: &DocumentCore| {
+            (0..core.page_count())
+                .map(|page| core.render_page_svg_native(page).unwrap())
+                .collect::<Vec<_>>()
+        };
+        for redo in [false, true] {
+            let revision = editor.session().revision();
+            if redo {
+                editor.redo(revision).unwrap();
+            } else {
+                editor.undo(revision).unwrap();
+                assert_eq!(editor.selection(), &initial_selection);
+            }
+            let core = &mut editor.session.core;
+            let incremental = layout(core);
+            core.rebuild_derived_state();
+            assert_eq!(incremental.len(), 3);
+            assert_eq!(incremental, layout(core));
         }
     }
 }

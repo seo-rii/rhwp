@@ -46,7 +46,9 @@ python3 -B bindings/Native/tests/native_pdf_import_contract.py \
   합쳐질 수 있다. 배포할 파일의 `rhwp_session_capabilities` 응답에서
   `pdfImportSupport.enabled`를 확인한다. `jbig2`, `jpeg2000`, `icc`,
   `boundedXrefRecovery`는 코어에서 사용할 수 있는 세부 기능이다.
-  구버전의 응답에서 `pdfImportSupport`가 없으면 지원 여부가 미확인이다.
+  WinUI와 AppKit은 `pdfImportLayouts`에서 지원하는 열기 모드를 확인한다.
+  이 배열은 PDF 가져오기를 켜면 `["fidelity", "editable"]`이고 끄면 빈 배열이다.
+  구버전의 응답에서 `pdfImportSupport`가 없으면 세부 기능은 확인할 수 없다.
 - PDF 가져오기가 꺼진 라이브러리에서 PDF를 열면 세션을 만들지 않고
   `PDF_IMPORT_DISABLED`를 반환한다. Native Skia로 연 문서를 PDF로
   출력하는 기능은 별도로 `livePdfExport`에서 확인한다.

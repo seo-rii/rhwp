@@ -411,6 +411,375 @@ impl SplitBorderFills {
     }
 }
 
+/// 줄 간격에 영향을 주지 않는 인라인 표와 앞 글자가 공유하는 저장 줄이다.
+/// 원본 괘선은 첫 편집에서 셀 테두리로 바뀌지만, 다음 행 편집이나 재열기
+/// 뒤에도 줄 높이는 본문이 결정한다. 표의 폭이 유지될 때만 이 줄을 재사용한다.
+fn shared_inline_table_line(
+    host: &crate::model::paragraph::Paragraph,
+    control: usize,
+) -> Option<(u32, u32)> {
+    use crate::model::paragraph::LineSeg;
+    let ([Control::Table(table)], [line]) = (host.controls.as_slice(), host.line_segs.as_slice())
+    else {
+        return None;
+    };
+    let height = u32::try_from(line.line_height).ok()?;
+    (control == 0
+        && table.common.treat_as_char
+        && !table.common.affect_line_spacing
+        && !host.stored_text_partition_is_dirty()
+        && !host.cell_format_vpos_dirty
+        && !host.text.is_empty()
+        && line.text_start == 0
+        && line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+        && height > 0
+        && height < table.common.height)
+        .then_some((table.common.width, height))
+}
+
+impl DocumentCore {
+    pub(crate) fn edit_table_structure_at(
+        &mut self,
+        section: usize,
+        para: usize,
+        path: &[(usize, usize, usize)],
+        edit: super::border_paint_structure::StructureEdit,
+    ) -> Result<String, HwpError> {
+        use super::border_paint_structure::StructureEdit;
+        let (&(control, _, _), parents) = path
+            .split_last()
+            .ok_or_else(|| HwpError::RenderError("표 경로가 비어 있습니다".into()))?;
+        let mut host_to_invalidate = parents;
+        let (rows, columns) = if parents.is_empty() {
+            self.mutate_table_structure(section, para, control, edit)?
+        } else {
+            let saved_line = match edit {
+                StructureEdit::InsertRow(..) | StructureEdit::DeleteRow(..) => {
+                    let host = self.resolve_paragraph_by_path(section, para, parents)?;
+                    shared_inline_table_line(host, control)
+                }
+                _ => None,
+            };
+            let table = self.edit_table_topology_at(
+                section,
+                para,
+                path,
+                super::border_paint_structure::TopologyChange::Grid,
+                |table| edit.apply(table, |_, _| {}),
+            )?;
+            if saved_line.is_some_and(|(width, height)| {
+                table.common.width == width && table.common.height > height
+            }) {
+                host_to_invalidate = &[];
+            }
+            (table.row_count, table.col_count)
+        };
+        let ctrl = path[0].0;
+        let event = match edit {
+            StructureEdit::InsertRow(..) => DocumentEvent::TableRowInserted {
+                section,
+                para,
+                ctrl,
+            },
+            StructureEdit::InsertColumn(..) => DocumentEvent::TableColumnInserted {
+                section,
+                para,
+                ctrl,
+            },
+            StructureEdit::DeleteRow(..) => DocumentEvent::TableRowDeleted {
+                section,
+                para,
+                ctrl,
+            },
+            StructureEdit::DeleteColumn(..) => DocumentEvent::TableColumnDeleted {
+                section,
+                para,
+                ctrl,
+            },
+        };
+        self.finish_grid_edit(section, para, host_to_invalidate, event)?;
+        Ok(super::super::helpers::json_ok_with(&format!(
+            "\"rowCount\":{rows},\"colCount\":{columns}"
+        )))
+    }
+
+    fn finish_grid_edit(
+        &mut self,
+        section: usize,
+        paragraph: usize,
+        parents: &[(usize, usize, usize)],
+        event: DocumentEvent,
+    ) -> Result<(), HwpError> {
+        if !parents.is_empty() {
+            self.invalidate_resized_table_host(section, paragraph, parents)?;
+        }
+        self.document.sections[section].raw_stream = None;
+        self.recompose_section(section);
+        self.paginate_if_needed();
+        self.event_log.push(event);
+        Ok(())
+    }
+
+    pub(crate) fn merge_table_cells_at(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        start_row: u16,
+        start_col: u16,
+        end_row: u16,
+        end_col: u16,
+    ) -> Result<String, HwpError> {
+        let table = self.edit_table_topology_at(
+            section_idx,
+            parent_para_idx,
+            path,
+            super::border_paint_structure::TopologyChange::Merge {
+                first: (start_row, start_col),
+                last: (end_row, end_col),
+            },
+            |table| table.merge_cells(start_row, start_col, end_row, end_col),
+        )?;
+        let cell_count = table.cells.len();
+
+        // Merged paragraphs came from separate line coordinate systems. Rewrap at the new width,
+        // then rebuild their vertical offsets inside this same cell.
+        if let Some(index) = table.cell_index_at(start_row, start_col) {
+            let count = table.cells[index].paragraphs.len();
+            if path.len() == 1 {
+                for paragraph in 0..count {
+                    self.reflow_cell_paragraph(
+                        section_idx,
+                        parent_para_idx,
+                        path[0].0,
+                        index,
+                        paragraph,
+                    );
+                }
+                self.rebuild_table_cell_vpos_ladder_native(
+                    section_idx,
+                    parent_para_idx,
+                    path[0].0,
+                    index,
+                );
+            } else {
+                self.reflow_nested_grid_cells(
+                    section_idx,
+                    parent_para_idx,
+                    path,
+                    &[(index, count)],
+                )?;
+            }
+        }
+        self.finish_grid_edit(
+            section_idx,
+            parent_para_idx,
+            &path[..path.len() - 1],
+            DocumentEvent::CellsMerged {
+                section: section_idx,
+                para: parent_para_idx,
+                ctrl: path[0].0,
+            },
+        )?;
+        Ok(super::super::helpers::json_ok_with(&format!(
+            "\"cellCount\":{}",
+            cell_count
+        )))
+    }
+
+    pub(crate) fn split_table_cell_at(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        row: u16,
+        col: u16,
+    ) -> Result<String, HwpError> {
+        let table = self.edit_table_topology_at(
+            section_idx,
+            parent_para_idx,
+            path,
+            super::border_paint_structure::TopologyChange::Grid,
+            |table| table.split_cell(row, col),
+        )?;
+        let cell_count = table.cells.len();
+
+        self.reflow_nested_cells_after_split(section_idx, parent_para_idx, path)?;
+
+        self.finish_grid_edit(
+            section_idx,
+            parent_para_idx,
+            &path[..path.len() - 1],
+            DocumentEvent::CellSplit {
+                section: section_idx,
+                para: parent_para_idx,
+                ctrl: path[0].0,
+            },
+        )?;
+        Ok(super::super::helpers::json_ok_with(&format!(
+            "\"cellCount\":{}",
+            cell_count
+        )))
+    }
+
+    pub(crate) fn split_table_cell_into_at(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        row: u16,
+        col: u16,
+        n_rows: u16,
+        m_cols: u16,
+        equal_row_height: bool,
+        merge_first: bool,
+    ) -> Result<String, HwpError> {
+        let change = if n_rows == 1 && m_cols == 1 {
+            super::border_paint_structure::TopologyChange::Unchanged
+        } else {
+            super::border_paint_structure::TopologyChange::Grid
+        };
+        let table =
+            self.edit_table_topology_at(section_idx, parent_para_idx, path, change, |table| {
+                table.split_cell_into(row, col, n_rows, m_cols, equal_row_height, merge_first)
+            })?;
+        let cell_count = table.cells.len();
+
+        self.reflow_nested_cells_after_split(section_idx, parent_para_idx, path)?;
+
+        self.finish_grid_edit(
+            section_idx,
+            parent_para_idx,
+            &path[..path.len() - 1],
+            DocumentEvent::CellSplit {
+                section: section_idx,
+                para: parent_para_idx,
+                ctrl: path[0].0,
+            },
+        )?;
+        Ok(super::super::helpers::json_ok_with(&format!(
+            "\"cellCount\":{}",
+            cell_count
+        )))
+    }
+
+    pub(crate) fn split_table_cells_in_range_at(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        start_row: u16,
+        start_col: u16,
+        end_row: u16,
+        end_col: u16,
+        n_rows: u16,
+        m_cols: u16,
+        equal_row_height: bool,
+    ) -> Result<String, HwpError> {
+        let change = if n_rows == 1 && m_cols == 1 {
+            super::border_paint_structure::TopologyChange::Unchanged
+        } else {
+            super::border_paint_structure::TopologyChange::Grid
+        };
+        let table =
+            self.edit_table_topology_at(section_idx, parent_para_idx, path, change, |table| {
+                table.split_cells_in_range(
+                    start_row,
+                    start_col,
+                    end_row,
+                    end_col,
+                    n_rows,
+                    m_cols,
+                    equal_row_height,
+                )
+            })?;
+        let cell_count = table.cells.len();
+
+        self.reflow_nested_cells_after_split(section_idx, parent_para_idx, path)?;
+
+        self.finish_grid_edit(
+            section_idx,
+            parent_para_idx,
+            &path[..path.len() - 1],
+            DocumentEvent::CellSplit {
+                section: section_idx,
+                para: parent_para_idx,
+                ctrl: path[0].0,
+            },
+        )?;
+        Ok(super::super::helpers::json_ok_with(&format!(
+            "\"cellCount\":{}",
+            cell_count
+        )))
+    }
+    fn reflow_nested_cells_after_split(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+    ) -> Result<(), HwpError> {
+        let (stale_cells, metrics) = {
+            let table = self.resolve_table_by_path(section_idx, parent_para_idx, path)?;
+            let metrics = Self::table_cell_reflow_metrics(table);
+            let stale_cells: Vec<(usize, usize)> = table
+                .cells
+                .iter()
+                .enumerate()
+                .filter(|(cell_idx, cell)| {
+                    let Some(frame) = metrics.get(*cell_idx) else {
+                        return false;
+                    };
+                    cell.paragraphs
+                        .iter()
+                        .flat_map(|p| p.line_segs.iter())
+                        .any(|ls| i64::from(ls.segment_width) > i64::from(frame.width))
+                })
+                .map(|(ci, cell)| (ci, cell.paragraphs.len()))
+                .collect();
+            (stale_cells, metrics)
+        };
+        if path.len() > 1 {
+            return self.reflow_nested_grid_cells(section_idx, parent_para_idx, path, &stale_cells);
+        }
+        let control_idx = path[0].0;
+        self.reflow_table_cell_paragraphs_after_split(
+            section_idx,
+            parent_para_idx,
+            control_idx,
+            &stale_cells,
+            &metrics,
+        );
+        for &(cell_idx, _) in &stale_cells {
+            self.rebuild_table_cell_vpos_ladder_native(
+                section_idx,
+                parent_para_idx,
+                control_idx,
+                cell_idx,
+            );
+        }
+        Ok(())
+    }
+    fn reflow_nested_grid_cells(
+        &mut self,
+        section: usize,
+        paragraph: usize,
+        table_path: &[(usize, usize, usize)],
+        cells: &[(usize, usize)],
+    ) -> Result<(), HwpError> {
+        let mut path = table_path.to_vec();
+        let last = path.len() - 1;
+        for &(cell, count) in cells {
+            path[last].1 = cell;
+            for index in 0..count {
+                path[last].2 = index;
+                self.reflow_cell_paragraph_by_path(section, paragraph, &path, index);
+            }
+            self.rebuild_nested_grid_cell_ladder(section, paragraph, &path)?;
+        }
+        Ok(())
+    }
+}
+
 impl DocumentCore {
     pub(crate) fn get_table_mut(
         &mut self,
@@ -915,7 +1284,7 @@ impl DocumentCore {
         control_idx: usize,
         (start_row, start_col, end_row, end_col): (u16, u16, u16, u16),
     ) -> Result<usize, HwpError> {
-        self.ensure_table_cell_topology_supported(section_idx, parent_para_idx, control_idx)?;
+        self.ensure_no_direct_border_paint(section_idx, parent_para_idx, control_idx)?;
         let table = self.get_table_mut(section_idx, parent_para_idx, control_idx)?;
         let corner_border_ids = table
             .cell_at(start_row, start_col)
@@ -1164,7 +1533,7 @@ impl DocumentCore {
         split: impl FnOnce(&mut crate::model::table::Table, &mut SplitBorderFills) -> Result<(), String>,
     ) -> Result<usize, HwpError> {
         if check_topology {
-            self.ensure_table_cell_topology_supported(section_idx, parent_para_idx, control_idx)?;
+            self.ensure_no_direct_border_paint(section_idx, parent_para_idx, control_idx)?;
         }
         let mut borders = SplitBorderFills::new(&self.document.doc_info.border_fills);
         let table = self.get_table_mut(section_idx, parent_para_idx, control_idx)?;
@@ -1989,7 +2358,7 @@ impl DocumentCore {
             .map(|_| self.measured_top_level_row_heights(section_idx, parent_para_idx, control_idx))
             .unwrap_or_default();
 
-        let (needs_reflow, wrap_changed, reflow_para_count, inline_height_changed) = {
+        let (needs_reflow, wrap_changed, stored_flow, inline_height_changed) = {
             let mut needs_reflow = false;
             let mut width_changed = false;
             let table = self.resolve_table_mut_by_cell_path(section_idx, parent_para_idx, path)?;
@@ -2016,6 +2385,7 @@ impl DocumentCore {
                 HwpError::RenderError(format!("셀 인덱스 {} 범위 초과", cell_idx))
             })?;
             target_bf_before = cell.border_fill_id;
+            let vertical_padding = cell.effective_vertical_padding_hu(&table.padding);
 
             if let Some(v) = top_u32("width") {
                 needs_reflow |= cell.width != v;
@@ -2045,6 +2415,8 @@ impl DocumentCore {
                 needs_reflow |= cell.apply_inner_margin != v;
                 cell.set_apply_inner_margin(v);
             }
+            // 셀 고유 여백이 꺼져 있으면 저장값 변경만으로 원본 줄을 무효화하지 않는다.
+            needs_reflow |= cell.effective_vertical_padding_hu(&table.padding) != vertical_padding;
             if let Some(v) = top_u8("verticalAlign") {
                 cell.vertical_align = match v {
                     1 => crate::model::table::VerticalAlign::Center,
@@ -2097,7 +2469,7 @@ impl DocumentCore {
             (
                 needs_reflow || wrap_changed,
                 wrap_changed,
-                table.cells[cell_idx].paragraphs.len(),
+                super::text_editing::stored_cell_flow(&table.cells[cell_idx].paragraphs),
                 height_changed
                     && table.common.treat_as_char
                     && table.common.height != original_height,
@@ -2110,7 +2482,7 @@ impl DocumentCore {
         if needs_reflow || wrap_changed {
             let mut cell_path = path.to_vec();
             let depth = cell_path.len() - 1;
-            for cell_para_idx in 0..reflow_para_count {
+            for cell_para_idx in 0..stored_flow.len() {
                 cell_path[depth] = (control_idx, cell_idx, cell_para_idx);
                 self.reflow_cell_paragraph_by_path(
                     section_idx,
@@ -2119,8 +2491,8 @@ impl DocumentCore {
                     cell_para_idx,
                 );
             }
+            cell_path[depth] = (control_idx, cell_idx, 0);
             if wrap_changed {
-                cell_path[depth] = (control_idx, cell_idx, 0);
                 self.recalculate_cell_paragraph_vpos_by_path(
                     section_idx,
                     parent_para_idx,
@@ -2128,6 +2500,21 @@ impl DocumentCore {
                     0,
                     None,
                 );
+            } else {
+                let styles = self.resolve_render_styles();
+                let dpi = self.dpi;
+                let is_hwp3_variant = self.document.layout_profile().hwp3_layout();
+                if let Ok(paragraphs) =
+                    self.get_cell_paragraphs_mut_by_path(section_idx, parent_para_idx, &cell_path)
+                {
+                    super::text_editing::relink_reflowed_cell(
+                        paragraphs,
+                        &stored_flow,
+                        &styles,
+                        dpi,
+                        is_hwp3_variant,
+                    );
+                }
             }
         }
 
@@ -3346,7 +3733,7 @@ impl DocumentCore {
         axis: crate::model::table::CellSizeAxis,
     ) -> Result<String, HwpError> {
         use crate::model::table::CellSizeAxis;
-        self.ensure_table_cell_topology_supported(section_idx, parent_para_idx, control_idx)?;
+        self.ensure_no_direct_border_paint(section_idx, parent_para_idx, control_idx)?;
         let bounds = match axis {
             CellSizeAxis::Width => self
                 .get_table_mut(section_idx, parent_para_idx, control_idx)?
@@ -3469,7 +3856,7 @@ impl DocumentCore {
         delta: i32,
     ) -> Result<String, HwpError> {
         use crate::model::table::CellSizeAxis;
-        self.ensure_table_cell_topology_supported(section_idx, parent_para_idx, control_idx)?;
+        self.ensure_no_direct_border_paint(section_idx, parent_para_idx, control_idx)?;
         let path = [(control_idx, 0, 0)];
         let rows = match axis {
             CellSizeAxis::Width => Vec::new(),
@@ -4215,6 +4602,19 @@ impl DocumentCore {
         if let Some(v) = json_i16(json, "cellSpacing") {
             table.cell_spacing = v;
         }
+        // 자기 안 여백을 쓰는 칸은 표 기본 여백이 바뀌어도 글 상자가 그대로다.
+        let text_insets = |table: &crate::model::table::Table| -> Vec<(i16, i16, i32)> {
+            table
+                .cells
+                .iter()
+                .map(|cell| {
+                    let padding = cell.effective_padding(&table.padding);
+                    let vertical = cell.effective_vertical_padding_hu(&table.padding);
+                    (padding.left, padding.right, vertical)
+                })
+                .collect()
+        };
+        let insets_before = text_insets(table);
         if let Some(v) = json_i16(json, "paddingLeft") {
             table.padding.left = v;
         }
@@ -4227,6 +4627,16 @@ impl DocumentCore {
         if let Some(v) = json_i16(json, "paddingBottom") {
             table.padding.bottom = v;
         }
+        let repadded_cells: Vec<_> = text_insets(table)
+            .into_iter()
+            .zip(insets_before)
+            .enumerate()
+            .filter(|(_, (after, before))| after != before)
+            .map(|(cell_idx, _)| {
+                let paragraphs = &table.cells[cell_idx].paragraphs;
+                (cell_idx, super::text_editing::stored_cell_flow(paragraphs))
+            })
+            .collect();
         if let Some(v) = json_u8(json, "pageBreak") {
             table.page_break = match v {
                 1 => crate::model::table::TablePageBreak::CellBreak,
@@ -4536,6 +4946,28 @@ impl DocumentCore {
                     _ => crate::model::shape::CaptionVertAlign::Top,
                 };
                 caption_changed = true;
+            }
+        }
+        // 칸 여백을 직접 바꿀 때처럼 글 상자가 달라진 칸만 다시 짠다. 저장 줄을 그대로 두면
+        // 늘어난 행이 이 편집의 결과로 기록되지 않아 표 높이가 옛값으로 저장된다.
+        if !repadded_cells.is_empty() {
+            let cells: Vec<_> = repadded_cells
+                .iter()
+                .map(|(cell_idx, flow)| (*cell_idx, flow.len()))
+                .collect();
+            self.reflow_table_cell_paragraphs(section_idx, parent_para_idx, control_idx, &cells);
+            let styles = self.resolve_render_styles();
+            let dpi = self.dpi;
+            let is_hwp3_variant = self.document.layout_profile().hwp3_layout();
+            let table = self.get_table_mut(section_idx, parent_para_idx, control_idx)?;
+            for (cell_idx, flow) in &repadded_cells {
+                super::text_editing::relink_reflowed_cell(
+                    &mut table.cells[*cell_idx].paragraphs,
+                    flow,
+                    &styles,
+                    dpi,
+                    is_hwp3_variant,
+                );
             }
         }
         // BorderFill 변경 — 표 테두리/배경/대각선 변경 시 모든 셀에도 동일 적용

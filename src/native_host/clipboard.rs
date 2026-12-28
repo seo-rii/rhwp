@@ -2,9 +2,13 @@
 //!
 //! HTML uses the core's existing formatting importer/exporter, not a browser or
 //! a general HTML sanitizer. Plain-text paste uses the editor's inline edges when
-//! splitting body paragraphs. Cells support plain text copy and cut across
-//! paragraphs, and paste accepts a single line.
+//! splitting body paragraphs. An explicit cell range may also insert paragraphs.
 //! Empty body HTML and empty text preserve selection/history.
+
+mod fragment;
+mod html_objects;
+pub use fragment::{NativeClipboardSource, MAX_FRAGMENT_BYTES};
+pub use html_objects::MAX_HTML_OBJECT_BYTES;
 
 use std::borrow::Cow;
 
@@ -12,7 +16,9 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 
-use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
+use crate::document_core::native_interaction::{
+    legacy_cell_path, NativeTextPosition, NativeTextSelection,
+};
 use crate::DocumentCore;
 
 use super::editor::{NativeEditOutcome, NativeEditor};
@@ -51,7 +57,7 @@ impl NativeEditor {
         let selection = self.selection();
         // A logical range can contain an object even when its scalar length is zero.
         // The text clipboard cannot round-trip it. Reject before cut can mutate the document.
-        if Self::selection_has_inline_objects(self.session().document(), selection)? {
+        if Self::selection_has_objects(self.session().document(), selection)? {
             return Err(NativeHostError::Unsupported(
                 "text clipboard cannot preserve selected inline objects".into(),
             ));
@@ -66,7 +72,7 @@ impl NativeEditor {
             });
         }
         if !cell {
-            Self::check_body_text_span(self.session().document(), selection)?;
+            Self::check_exportable_text_span(self.session().document(), selection)?;
         }
         let plain_text = self.selected_text(selection);
         check_text_controls(&plain_text)?;
@@ -109,21 +115,46 @@ impl NativeEditor {
         expected_revision: u64,
         text: &str,
     ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.paste_plain_text(expected_revision, None, text)
+    }
+
+    /// Paste into an explicit scalar range. Undo restores the editor selection
+    /// from before the operation, including when it was in a different paragraph.
+    pub fn paste_text_range(
+        &mut self,
+        expected_revision: u64,
+        selection: &NativeTextSelection,
+        text: &str,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.paste_plain_text(expected_revision, Some(selection), text)
+    }
+
+    fn paste_plain_text(
+        &mut self,
+        expected_revision: u64,
+        explicit: Option<&NativeTextSelection>,
+        text: &str,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
         self.check_edit_ready(expected_revision)?;
         check_input_size(text)?;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         check_text_controls(&text)?;
-        if text.is_empty() {
+        if text.is_empty() && explicit.is_none() {
             return self.set_selection(expected_revision, self.selection().clone());
         }
-        let selection = self.selection().clone();
-        if !text.contains('\n') {
-            return self.replace_range(expected_revision, &selection, &text);
+        let selection = explicit
+            .cloned()
+            .unwrap_or_else(|| self.selection().clone());
+        if explicit.is_some() {
+            Self::validate_selection(self.session().document(), &selection)?;
         }
-        if !selection.anchor.cell_path.is_empty() {
-            return Err(NativeHostError::Unsupported(
-                "clipboard paste into a table cell requires a single paragraph".into(),
-            ));
+        if !text.contains('\n') {
+            return self.replace_range_with_controls(expected_revision, &selection, &text);
+        }
+        let (start, end) = selection.ordered();
+        if !start.cell_path.is_empty() {
+            super::commands::check_structural_cell_paragraph(self.session().document(), start)?;
+            super::commands::check_structural_cell_paragraph(self.session().document(), end)?;
         }
         let lines: Vec<&str> = text
             .split('\n')
@@ -134,7 +165,6 @@ impl NativeEditor {
                 "clipboard paragraph limit exceeded".into(),
             ));
         }
-        let (_, end) = selection.ordered();
         // The comparison allocates selected text only after its byte bound is
         // known; replacing a larger selection with a small payload is allowed.
         if clipboard_selection_size(self.session().document(), &selection)
@@ -150,20 +180,31 @@ impl NativeEditor {
                 },
             );
         }
-        self.edit_transaction(expected_revision, |core| {
+        let paste = |core: &mut DocumentCore| {
             let mut caret = Self::replacement_end(&selection, lines[0])?;
             Self::apply_replacement(core, &selection, lines[0])?;
             for line in &lines[1..] {
                 let mut next = caret.focus;
+                let section = next.section as usize;
+                let paragraph = next.paragraph as usize;
                 let offset = core.native_layout_offset(&next)?;
-                core.split_paragraph_native(
-                    next.section as usize,
-                    next.paragraph as usize,
-                    offset,
-                    None,
-                )?;
+                if next.cell_path.is_empty() {
+                    core.split_paragraph_native(section, paragraph, offset, None)?;
+                } else {
+                    core.split_paragraph_in_cell_by_path(
+                        section,
+                        paragraph,
+                        &legacy_cell_path(&next.cell_path),
+                        offset,
+                        None,
+                    )?;
+                }
+                next.set_leaf_paragraph(
+                    next.leaf_paragraph()
+                        .checked_add(1)
+                        .ok_or_else(clipboard_limit)?,
+                );
                 // The following line is inserted before any objects carried into the new paragraph.
-                next.paragraph = next.paragraph.checked_add(1).ok_or_else(clipboard_limit)?;
                 next.scalar_offset = 0;
                 next.inline_affinity = 0;
                 caret = NativeTextSelection {
@@ -176,7 +217,12 @@ impl NativeEditor {
                 }
             }
             Ok(caret)
-        })
+        };
+        if explicit.is_some() {
+            self.edit_explicit_ranges_transaction(expected_revision, paste)
+        } else {
+            self.edit_transaction(expected_revision, paste)
+        }
     }
 
     pub fn paste_html(
@@ -300,9 +346,12 @@ fn invalid_import_caret() -> NativeHostError {
 }
 
 fn check_text_controls(text: &str) -> Result<(), NativeHostError> {
-    if text.chars().any(|ch| ch.is_control() && ch != '\n') {
+    if text
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+    {
         return Err(NativeHostError::Unsupported(
-            "clipboard tabs and control characters are unsupported".into(),
+            "clipboard control characters are unsupported".into(),
         ));
     }
     Ok(())
@@ -461,7 +510,7 @@ fn clipboard_fragment_size(
 ) -> Result<usize, NativeHostError> {
     let mut bytes = 0;
     for ch in text.chars().skip(from).take(count) {
-        if ch.is_control() {
+        if ch.is_control() && !matches!(ch, '\n' | '\t') {
             return Err(NativeHostError::Unsupported(
                 "clipboard paragraph contains unsupported control characters".into(),
             ));

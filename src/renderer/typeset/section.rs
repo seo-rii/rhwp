@@ -134,7 +134,13 @@ impl SectionLayoutCursor {
         raw_prefix: &mut Vec<super::PageContent>,
     ) -> Option<SectionLayoutCheckpoint> {
         let closed = self.closed_page_count();
-        if self.table_slice.is_some() || closed <= raw_prefix.len() {
+        // Column fit below a saved full-width Square table can inspect stored
+        // lines beyond the edit invalidation window. Keep advancing this cursor,
+        // but never restart a later revision from a prefix fitted that way.
+        if self.table_slice.is_some()
+            || self.state.stored_square_section_flow
+            || closed <= raw_prefix.len()
+        {
             return None;
         }
         Some(SectionLayoutCheckpoint {
@@ -278,6 +284,7 @@ impl TypesetEngine {
         endnote_shape: Option<&FootnoteShape>,
         force_break_before: &std::collections::HashSet<usize>,
         endnote_deferral: EndnoteDeferral<'_>,
+        mut reflow: Option<super::reflow::Run<'_>>,
         storage: &S,
     ) -> Result<PaginationResult, S::Error> {
         let input = SectionLayoutInput {
@@ -296,18 +303,45 @@ impl TypesetEngine {
             endnote_shape,
             force_break_before,
         };
-        self.run_layout_input_with_storage(&input, endnote_deferral, storage)
-    }
+        let mut cursor = self.begin_section_layout(&input, storage)?;
+        if let Some(run) = reflow.as_mut() {
+            run.output.paragraphs = paragraphs.len();
+            run.output.uniform_ladder = self.uniform_filler_ladder.get();
+            run.output.float_evidence =
+                storage.collect(self.float_carve_evidence.borrow().iter().cloned())?;
+            if matches!(endnote_deferral, EndnoteDeferral::RenderAll(_))
+                || run.previous.is_some_and(|(cache, _, _)| {
+                    cache.paragraphs != paragraphs.len()
+                        || cache.uniform_ladder != run.output.uniform_ladder
+                        || cache.float_evidence != run.output.float_evidence
+                })
+            {
+                run.previous = None;
+            }
+            cursor.state.enable_reflow(cursor.profile_enabled);
+        }
 
-    pub(crate) fn run_layout_input_with_storage<S: crate::storage::Storage>(
-        &self,
-        input: &SectionLayoutInput<'_>,
-        endnote_deferral: EndnoteDeferral<'_>,
-        storage: &S,
-    ) -> Result<PaginationResult, S::Error> {
-        let mut cursor = self.begin_section_layout(input, storage)?;
-        self.advance_section_layout(&mut cursor, input, NonZeroUsize::MAX, storage)?;
-        self.finish_section_layout(cursor, input, endnote_deferral, storage)
+        let mut matched = None;
+        self.advance_section_with_reflow(
+            &mut cursor,
+            &input,
+            NonZeroUsize::MAX,
+            usize::MAX,
+            reflow.as_ref().map(|run| (run, &mut matched)),
+            storage,
+        )?;
+        if let (Some((page, source)), Some(run)) = (matched, reflow.as_mut()) {
+            let mut result = super::reflow::reuse(cursor.state, run, page, source, storage)?;
+            super::state::finalize::finalize_pages_with_storage(
+                &mut result.pages,
+                &cursor.hf_entries,
+                &cursor.page_number_pos,
+                paragraphs,
+                storage,
+            )?;
+            return Ok(result);
+        }
+        self.finish_section_with_reflow(cursor, &input, endnote_deferral, reflow, storage)
     }
 
     pub(crate) fn begin_section_layout<S: crate::storage::Storage>(
@@ -488,6 +522,25 @@ impl TypesetEngine {
         wanted_closed_pages: usize,
         storage: &S,
     ) -> Result<bool, S::Error> {
+        self.advance_section_with_reflow(
+            cursor,
+            input,
+            paragraph_budget,
+            wanted_closed_pages,
+            None,
+            storage,
+        )
+    }
+
+    fn advance_section_with_reflow<S: crate::storage::Storage>(
+        &self,
+        cursor: &mut SectionLayoutCursor,
+        input: &SectionLayoutInput<'_>,
+        paragraph_budget: NonZeroUsize,
+        wanted_closed_pages: usize,
+        mut reflow: Option<(&super::reflow::Run<'_>, &mut Option<(usize, usize)>)>,
+        storage: &S,
+    ) -> Result<bool, S::Error> {
         let SectionLayoutInput {
             paragraphs,
             composed,
@@ -516,8 +569,15 @@ impl TypesetEngine {
         let end = start
             .saturating_add(paragraph_budget.get())
             .min(paragraphs.len());
+        let mut checked_reflow = 0;
         let mut next_paragraph = start;
         for (offset, para) in paragraphs[start..end].iter().enumerate() {
+            if let Some((run, matched)) = reflow.as_mut() {
+                if let Some(point) = st.matching_reflow_boundary(run, &mut checked_reflow) {
+                    **matched = Some(point);
+                    break;
+                }
+            }
             if st.pages.len() > wanted_closed_pages
                 && SectionLayoutCursor::closed_pages_in(st) >= wanted_closed_pages
             {
@@ -532,6 +592,7 @@ impl TypesetEngine {
             if st.prefilled_paras.contains(&para_idx) {
                 continue;
             }
+            st.begin_reflow_paragraph(para_idx, variant_prev_para_idx);
             let rejoining = matches!(&*self.table_call.borrow(), Some(table_slice::TableCall::Rejoin(p, _, _)) if *p == para_idx);
             let host_entry = if paragraph_budget != NonZeroUsize::MAX && !rejoining {
                 table_slice::oversized_block(
@@ -1048,6 +1109,17 @@ impl TypesetEngine {
         endnote_deferral: EndnoteDeferral<'_>,
         storage: &S,
     ) -> Result<PaginationResult, S::Error> {
+        self.finish_section_with_reflow(cursor, input, endnote_deferral, None, storage)
+    }
+
+    fn finish_section_with_reflow<S: crate::storage::Storage>(
+        &self,
+        cursor: SectionLayoutCursor,
+        input: &SectionLayoutInput<'_>,
+        endnote_deferral: EndnoteDeferral<'_>,
+        mut reflow: Option<super::reflow::Run<'_>>,
+        storage: &S,
+    ) -> Result<PaginationResult, S::Error> {
         let SectionLayoutInput {
             paragraphs,
             composed,
@@ -1225,6 +1297,16 @@ impl TypesetEngine {
             );
         }
 
+        if let Some(run) = reflow.as_mut() {
+            if let Some(trace) = st.take_reflow_trace() {
+                #[cfg(not(target_arch = "wasm32"))]
+                if issue2424_ts_enabled {
+                    eprintln!("RHWP_REFLOW sec={} visited={} reused_pages=0 source_para={} checkpoints={} rejections={:?}",
+                        section_index, trace.visited, paragraphs.len(), trace.boundaries.len(), trace.rejections);
+                }
+                run.output.boundaries = trace.boundaries;
+            }
+        }
         Ok(st.into_result())
     }
 }

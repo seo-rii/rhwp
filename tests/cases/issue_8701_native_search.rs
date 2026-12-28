@@ -16,13 +16,16 @@ use rhwp::native_host::search::{NativeSearchRequest, NativeSearchResult, MAX_SEA
 use rhwp::native_host::NativeDocumentSession;
 use rhwp::DocumentCore;
 
-fn submit(worker: &mut NativeRuntime, command: Command) -> Result<Output, NativeRuntimeFailure> {
+fn submit(
+    worker: &mut NativeRuntime,
+    command: Command,
+) -> Result<Output, Box<NativeRuntimeFailure>> {
     let submitted = worker.try_submit(command).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(completion) = worker.try_recv().unwrap() {
             assert_eq!(completion.request_id, submitted);
-            return completion.result;
+            return completion.result.map_err(Box::new);
         }
         assert!(Instant::now() < deadline, "worker deadline");
         thread::sleep(Duration::from_millis(2));
@@ -33,6 +36,7 @@ fn search_request(query: &str, max_matches: usize) -> NativeSearchRequest {
     NativeSearchRequest {
         query: query.into(),
         case_sensitive: false,
+        include_stories: false,
         max_matches,
         range: None,
     }

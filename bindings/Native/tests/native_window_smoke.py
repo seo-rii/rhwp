@@ -18,7 +18,7 @@ from PySide6.QtCore import QEvent, QMimeData, QPointF, Qt
 from PySide6.QtGui import QAccessible, QFocusEvent, QImage, QInputMethodEvent, QKeyEvent, QKeySequence, QMouseEvent
 from PySide6.QtWidgets import QApplication, QWidget
 from native_accessibility import AccessibilityState, QtAccessibilityBinding
-from qt_native_host import NativeWindow, scalar_from_utf16, utf16_length
+from qt_native_host import NativeWindow, body, scalar_from_utf16, utf16_length
 from native_file_store import FileStamp
 from native_accessibility_contract import position as semantic_position, response as semantic_response
 
@@ -26,6 +26,7 @@ from native_accessibility_contract import position as semantic_position, respons
 class IdleWorker:
     def __init__(self):
         self.requests = []
+        self.capabilities = {"headerFooterEdit": True, "watermarkEdit": True}
         self.finished = True
         self.released = False
     def submit(self, command):
@@ -111,6 +112,68 @@ class AdapterTests(unittest.TestCase):
         window.refresh = lambda: None
         window.update_document_ui()
         return window
+
+    def test_page_area_mode_applies_only_draft_changes_and_cancel_keeps_body(self):
+        window = self.lifecycle_window()
+        window.info["selection"] = {"anchor": body(), "focus": body()}
+        window.view = {"visible": [{"page": 0, "pageRect": {
+            "x": 0, "y": 0, "width": 600, "height": 800,
+        }}]}
+        window.mapped = lambda _page, x, y: QPointF(x, y)
+        bounds = {"x": 100, "y": 60, "width": 400, "height": 35}
+        paragraphs = [{"text": "원래", "editable": True}, {"text": "필드", "editable": False}]
+        window.show_page_edit("header", 0, {
+            "bounds": bounds, "section": 0, "applyTo": 1, "paragraphs": paragraphs,
+        })
+        first, second = window.page_edit_mode.inputs
+        self.assertTrue(second.isReadOnly())
+        self.assertFalse(window.invoke_action("paste"))
+        first.setPlainText("바꿈 😀")
+        window.apply_page_edit()
+        window.pump()
+        self.assertEqual(window.worker.requests[-1]["command"], {
+            "command": "setHeaderFooterText", "section": 0, "isHeader": True, "applyTo": 1,
+            "paragraphs": [{"paragraph": 0, "text": "바꿈 😀"}],
+        })
+        self.complete_step(window)
+        window.pump()
+        self.assertIsNone(window.page_edit_mode)
+        window.show_page_edit("watermark", 0, {"bounds": bounds, "section": 0, "text": "원래"})
+        window.page_edit_mode.inputs[0].clear()
+        window.close_page_edit()
+        self.assertEqual(len(window.worker.requests), 1)
+        self.assertIsNone(window.page_edit_mode)
+
+    def test_page_area_mode_anchors_query_and_accepts_legacy_menu_geometry(self):
+        window = self.lifecycle_window()
+        window.pages = [{"width": 600, "height": 800}]
+        window.view = {"visible": [{"page": 0, "pageRect": {
+            "x": 0, "y": 0, "width": 600, "height": 800,
+        }}]}
+        window.page_geometry_key = window.geometry_key()
+        window.mapped = lambda _page, x, y: QPointF(x, y)
+        window.update_document_ui()
+        target = window.target()
+        window.enter_page_edit("header")
+        window.info["revision"] += 1
+        window.pump()
+        self.assertEqual(window.worker.requests[-1], {
+            "op": "headerFooter", "target": target, "page": 0, "isHeader": True,
+        })
+        legacy = {"section": 0, "applyTo": 0, "paragraphs": [{"text": "", "editable": True}]}
+        self.complete_step(window, headerFooter=legacy)
+        window.pump()
+        self.assertIsNone(window.page_edit_mode)
+
+        window.page_geometry_key = window.geometry_key()
+        window.update_document_ui()
+        window.enter_page_edit("header")
+        window.pump()
+        self.complete_step(window, headerFooter=legacy)
+        window.pump()
+        self.assertEqual(window.page_edit_mode.kind, "header")
+        self.assertFalse(window.canvas.inputMethodQuery(Qt.InputMethodQuery.ImEnabled))
+        window.close_page_edit()
 
     def test_recovery_timer_skips_busy_ime_clean_and_backs_off_failed_attempts(self):
         window = self.lifecycle_window()
@@ -1482,6 +1545,7 @@ class AdapterTests(unittest.TestCase):
     def test_page_sizes_are_fetched_in_bounded_chunks_and_published_once(self):
         worker = IdleWorker()
         worker.max_page_sizes = 256
+        worker.supports_page_dimensions = True
         window = self.idle_window(worker)
         window.info = {"documentId": 7, "revision": 1, "pageCount": 383}
         window.loading_pages = True
@@ -1497,7 +1561,8 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(published, [])
             window.pending = None
             window.step_done({"ok": True, "target": window.target(), "firstPage": first,
-                              "sizes": sizes[first:first + count]})
+                              "sizes": [dict(size, section=0, sectionCount=1)
+                                        for size in sizes[first:first + count]]})
         window.pump()
         self.assertEqual(len(worker.requests), 2)
         self.assertEqual(published, [sizes])
@@ -1532,18 +1597,66 @@ class AdapterTests(unittest.TestCase):
         window.load_page_size(0, 2)
         window.pump()
         window.pending = None
-        window.step_done({"ok": True, "size": {"width": 100, "height": 200}})
+        window.step_done({"ok": True, "size": {"width": 100, "height": 200, "section": 0, "sectionCount": 2}})
         window.pump()
         self.assertEqual(window.pages, [])
         self.assertEqual(published, [])
         window.pending = None
-        window.step_done({"ok": True, "size": {"width": 120, "height": 240}})
+        window.step_done({"ok": True, "size": {"width": 120, "height": 240, "section": 1, "sectionCount": 2}})
         window.pump()
         self.assertEqual(window.pages, [{"width": 100, "height": 200}, {"width": 120, "height": 240}])
         self.assertEqual(published, [window.pages])
         window.finished = True
         window.io.shutdown(wait=True)
         window.close()
+
+    def test_worker_page_dimensions_publish_one_complete_document(self):
+        worker = IdleWorker()
+        worker.supports_page_dimensions = True
+        window = NativeWindow(None, worker=worker)
+        window.timer.stop()
+        window.actions.clear()
+        window.info = {"documentId": 7, "revision": 2}
+        published = []
+        window.rebuild_view = lambda: published.append(list(window.pages))
+        sizes = [{"width": 100 + i, "height": 200 + i} for i in range(383)]
+        try:
+            window.loading_pages = True
+            window.load_page_size(0, len(sizes))
+            window.pump()
+            self.assertEqual(worker.requests, [{"op": "pageDimensions", "pageCount": 383,
+                                                "target": window.target()}])
+            window.pending = None
+            window.step_done({"ok": True, "pages": sizes})
+            window.pump()
+            self.assertEqual(published, [sizes])
+            self.assertEqual(len(worker.requests), 1)
+        finally:
+            window.finished = True
+            window.io.shutdown(wait=True)
+            window.close()
+
+    def test_incomplete_worker_page_dimensions_are_not_published(self):
+        worker = IdleWorker()
+        worker.supports_page_dimensions = True
+        window = NativeWindow(None, worker=worker)
+        window.timer.stop()
+        window.actions.clear()
+        window.info = {"documentId": 7, "revision": 2}
+        try:
+            window.loading_pages = True
+            window.load_page_size(0, 2)
+            window.pump()
+            window.pending = None
+            window.step_done({"ok": True, "pages": [{"width": 100, "height": 200}]})
+            window.pump()
+            self.assertFalse(window.loading_pages)
+            self.assertFalse(window.pages)
+            self.assertTrue(window.errors)
+        finally:
+            window.finished = True
+            window.io.shutdown(wait=True)
+            window.close()
 
     def test_ime_caret_query_during_geometry_load_uses_no_partial_view(self):
         class NotReadyHost:
@@ -1766,6 +1879,53 @@ def actual_smoke(library, screenshot=None):
         app.clipboard().clear()
 
 
+def actual_page_edit_modes(library):
+    app = QApplication.instance() or QApplication([])
+    window = NativeWindow(library)
+    window.show()
+
+    def idle():
+        return not (window.actions or window.job or window.pending or window.io_jobs)
+
+    def open_mode(kind):
+        window.page_edit_actions[kind].trigger()
+        pump(app, lambda: window.page_edit_mode is not None and idle())
+        mode = window.page_edit_mode
+        assert mode.kind == kind and mode.panel.isVisible()
+        return mode.inputs[0]
+
+    def apply():
+        revision = window.info["revision"]
+        window.page_edit_apply.trigger()
+        pump(app, lambda: window.page_edit_mode is None and idle() and window.info["revision"] > revision)
+
+    try:
+        pump(app, lambda: idle() and bool(window.frames))
+        open_mode("header").setPlainText("편집 머리말")
+        apply()
+        open_mode("footer").setPlainText("편집 꼬리말")
+        apply()
+        open_mode("watermark").setText("검토용")
+        apply()
+        try:
+            assert open_mode("watermark").text() == "검토용"
+            window.page_edit_mode.inputs[0].setText("적용 안 함")
+        finally:
+            window.page_edit_cancel.trigger()
+        for kind, expected in (("header", "편집 머리말"), ("footer", "편집 꼬리말")):
+            assert open_mode(kind).toPlainText() == expected
+            window.page_edit_cancel.trigger()
+        assert open_mode("watermark").text() == "검토용"
+        window.page_edit_cancel.trigger()
+        assert not window.errors, window.errors
+    finally:
+        window.close_page_edit()
+        window.confirm_unsaved_changes = lambda: "discard"
+        window.close()
+        pump(app, lambda: window.finished)
+    print('{"ok":true,"qtPageEditModes":["header","footer","watermark"]}')
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", type=Path)
@@ -1776,3 +1936,4 @@ if __name__ == "__main__":
         raise SystemExit(1)
     if args.library:
         actual_smoke(args.library, args.screenshot)
+        actual_page_edit_modes(args.library)

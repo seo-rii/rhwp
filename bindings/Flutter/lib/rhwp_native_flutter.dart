@@ -1,6 +1,10 @@
 export 'rhwp_native.dart';
 export 'src/native_document_view.dart';
 export 'src/native_document_lifecycle.dart';
+export 'src/native_editing.dart';
+export 'src/native_editing_actions.dart';
+export 'src/native_editing_dialog.dart';
+export 'src/native_editing_menus.dart';
 export 'src/native_editor_controller.dart';
 export 'src/native_editor_view.dart';
 export 'src/native_ime.dart';

@@ -662,6 +662,10 @@ impl PaintOp {
                         json_escape(&color_ref_to_css(color))
                     );
                 }
+                if let Some(pattern) = &background.pattern {
+                    buf.push_str(",\"pattern\":");
+                    write_pattern_fill(buf, pattern);
+                }
                 if let Some(color) = background.border_color {
                     let _ = write!(
                         buf,
@@ -2094,6 +2098,8 @@ fn write_symbol_ink(buf: &mut String, run: &TextRunNode, display: &str) {
             continue;
         };
         let (kind, detail) = match shape {
+            // CanvasKit has no arrow path in its symbolInk schema. Keep the text glyph.
+            InkShape::CircledRightArrow => continue,
             InkShape::Ellipse => ("ellipse", 0.),
             InkShape::Rectangle => ("rectangle", 0.),
             InkShape::Ring { inner } => ("ring", inner),
@@ -5310,6 +5316,7 @@ mod tests {
         let image_bytes: Vec<u8> = (0..=255u8).collect();
         let background = PageBackgroundNode {
             background_color: None,
+            pattern: None,
             border_color: None,
             border_width: 0.0,
             gradient: None,

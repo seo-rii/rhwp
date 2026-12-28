@@ -33,27 +33,51 @@
             <string>HWP 문서</string>
             <key>CFBundleTypeRole</key>
             <string>Editor</string>
+            <key>NSDocumentClass</key>
+            <string>RhwpDocument</string>
             <key>LSHandlerRank</key>
             <string>Alternate</string>
             <key>LSItemContentTypes</key>
-            <array><string>kr.rhwp.hwp</string></array>
+            <array><string>org.rhwp.hwp</string></array>
         </dict>
         <dict>
             <key>CFBundleTypeName</key>
             <string>HWPX 문서</string>
             <key>CFBundleTypeRole</key>
             <string>Editor</string>
+            <key>NSDocumentClass</key>
+            <string>RhwpDocument</string>
             <key>LSHandlerRank</key>
             <string>Alternate</string>
             <key>LSItemContentTypes</key>
-            <array><string>kr.rhwp.hwpx</string></array>
+            <array><string>org.rhwp.hwpx</string></array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>PDF 문서</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>NSDocumentClass</key>
+            <string>RhwpDocument</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array><string>com.adobe.pdf</string></array>
         </dict>
     </array>
+    <key>UTExportedTypeDeclarations</key>
+    <array><dict>
+        <key>UTTypeIdentifier</key><string>org.rhwp.clipboard.fragment.v1</string>
+        <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+        <key>UTTypeTagSpecification</key><dict>
+            <key>public.mime-type</key><string>application/vnd.rhwp.fragment.v1+hwpx</string>
+        </dict>
+    </dict></array>
     <key>UTImportedTypeDeclarations</key>
     <array>
         <dict>
             <key>UTTypeIdentifier</key>
-            <string>kr.rhwp.hwp</string>
+            <string>org.rhwp.hwp</string>
             <key>UTTypeConformsTo</key>
             <array><string>public.data</string></array>
             <key>UTTypeTagSpecification</key>
@@ -64,7 +88,7 @@
         </dict>
         <dict>
             <key>UTTypeIdentifier</key>
-            <string>kr.rhwp.hwpx</string>
+            <string>org.rhwp.hwpx</string>
             <key>UTTypeConformsTo</key>
             <array><string>public.data</string></array>
             <key>UTTypeTagSpecification</key>

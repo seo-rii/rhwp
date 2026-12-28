@@ -9,6 +9,8 @@
 //! 독립 기준은 생성기의 PDF 연산자와 Poppler/MuPDF 출력이다. 제품 PNG를 기준으로 쓰지 않는다.
 //! 증거: mydocs/tech/investigations/issue-8403/validation/README.md 및 전쪽 TSV/PNG.
 //! 절대 페이지 px를 고정하지 않는다. 소유한 타일 내부의 원본 색상·선택 폭과 내용 보존을 검사한다.
+//! 구미시 공고의 독립 속성 검사 갱신 2026-12-28T17:05:43+09:00. 직전 변경 ae11e99b10, 2026-12-19T23:31:41+09:00.
+//! 이 10쪽의 획 폭과 공백 제외 5,618자는 PDF 연산자와 pdftotext -raw로 대조한다. 위 7쪽의 시각 점수와 별개다.
 #![cfg(feature = "pdf-import")]
 use rhwp::DocumentCore;
 const PDF: &[u8] = include_bytes!("../../pdf/issue8403/text-stroke.pdf");
@@ -165,6 +167,71 @@ fn pdf_text_stroke_remains_editable_paint_through_both_save_formats() {
         assert_painted_and_plain_text(&reopened, "Stroke한글");
     }
 }
+#[test]
+fn printer_strokes_straddling_millipoint_rounding_keep_text_in_both_layouts() {
+    use rhwp::parser::pdf::{PdfImportLayout, PdfImportOptions};
+    use std::io::{Cursor, Read};
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("pdf/hwpx/korean-public-institutions/gumi-public-work-notice-2026-hwpx-2020.pdf");
+    let bytes = std::fs::read(path).unwrap();
+    // 구미시 공고 한컴 인쇄본 1쪽의 Tr=2, w=2.34와 3.34, CTM 0.119935 × 0.119869.
+    // #10897은 두 축의 폭 차이가 0.001pt 이하면 X축의 폭을 저장한다.
+    // X축은 0.28064790pt와 0.40058290pt다. Y축이나 중간값을 쓰면 적어도 하나가 달라진다.
+    for layout in [PdfImportLayout::Fidelity, PdfImportLayout::Editable] {
+        let options = PdfImportOptions {
+            layout,
+            ..Default::default()
+        };
+        let core = DocumentCore::from_pdf_bytes(&bytes, &options).unwrap();
+        assert_eq!(core.page_count(), 10, "{layout:?}");
+        for width in [281, 401] {
+            assert!(
+                core.document().doc_info.char_shapes.iter().any(|shape| {
+                    shape
+                        .text_paint
+                        .is_some_and(|p| p.fill && p.stroke_color == 0 && p.width_mpt == width)
+                }),
+                "{layout:?}: {width} mpt"
+            );
+        }
+
+        // 독립 근거는 원본 PDF의 pdftotext -raw 출력이다. 편집 모드는 같은 용지의
+        // 연속 쪽을 한 구역에 모으므로 구역 수와 XML 순서를 쪽 수와 동일시하지 않는다.
+        let saved = core.export_hwpx_native().unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(saved)).unwrap();
+        let mut text = String::new();
+        for section in 0..core.document().sections.len() {
+            let mut xml = String::new();
+            archive
+                .by_name(&format!("Contents/section{section}.xml"))
+                .unwrap()
+                .read_to_string(&mut xml)
+                .unwrap();
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            for run in doc.descendants().filter(|n| n.has_tag_name("t")) {
+                text.push_str(run.text().unwrap_or_default());
+            }
+        }
+        text.retain(|c| !c.is_whitespace());
+        assert_eq!(text.chars().count(), 5618, "{layout:?}");
+        for marker in [
+            "구미시공고제2026-2077호",
+            "소득·자산기준초과자",
+            "신청서접수",
+            "취업취약계층의범주",
+            "최종합격자발표:2026.8.24.",
+            "금오산도립공원관리사무소",
+            "한국폴리텍대학",
+            "공공근로사업<청년>",
+            "천생산성산림욕장",
+            "찾아가는자전거수리센터",
+        ] {
+            assert_eq!(text.matches(marker).count(), 1, "{layout:?}: {marker}");
+        }
+    }
+}
+
 #[test]
 fn unsupported_text_paint_is_an_explicit_error_and_next_request_recovers() {
     for bytes in [

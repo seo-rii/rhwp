@@ -526,6 +526,8 @@ final class NativeOwnerTransport
       'workerSubmit',
       'workerOpen',
       'workerOpenRecovery',
+      'workerPasteHtml',
+      'workerPasteFragment',
       'workerInsertPicture',
       'workerCancel',
       'workerClose',

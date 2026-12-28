@@ -1,9 +1,15 @@
-//! 인쇄 드라이버 CTM의 X/Y 해상도 반올림 차이가 있는 PDF 문자 획 가져오기.
+//! 관계형·고정형. 인쇄 드라이버의 두 축 반올림 차이와 가져온 문서의 쪽수.
+//! 주석 갱신 2026-12-28T15:17:43+09:00. 직전 파일 변경 2026-12-28T11:15:16+09:00 8cb3d39e87e7ae9ef23e112523a598167c10d947.
+//! 2026-12-28 KST 한컴 Print 대조. 96 dpi, 반경 2px, 실루엣 raw. 측정 코드 a415433a884c7df7fcfb951966fbbf928c65a38e.
+//! issue2164 의견제출서 한컴 PDF를 Fidelity 및 Editable로 가져와 각각 HWPX로 저장하고 재개봉했다.
+//! 101-fidelity.hwpx와 101-editable.hwpx는 각각 1쪽. 각 1쪽 및 전쪽 최저는
+//! Native 98.30623%, fresh WASM 98.31492%. 합성 경곗값은 원본의 획 연산자와 별도로 검사한다.
+//! 전쪽 수치와 입력·인쇄본 및 빌드 식별자는 measurements.tsv, inputs.tsv, builds.tsv 참조.
+//! https://github.com/seo-rii/rhwp/tree/9cef117da4cffe64c9e9c0b91c00ab56416c556c/mydocs/pr/assets/issue_536/review-20261228-followup/print12
 //!
 //! 한컴 PDF 프린터는 `[0.119935 0 0 -0.119869]`처럼 두 축을 따로 반올림한 배율을 쓴다.
 //! 획 폭의 축 간 차이가 저장 단위(1/1000pt) 하나를 넘지 않으면 표현할 수 있다.
 //! 독립 기대값: 원본 PDF의 연산자(`w`, `cm`, `Tr`)로 계산한 획 폭과 PDF 판독기가 추출한 본문.
-//! 검사 유형: 관계형. 2026-12-27 KST에 정확히 한 저장 단위인 두 축과 바로 밖의 반례를 추가했다.
 
 #![cfg(feature = "pdf-import")]
 
@@ -129,6 +135,8 @@ fn stroke_axes_within_one_stored_unit_are_accepted_across_a_rounding_boundary() 
             [(x * width * 1000.0).round() as u32],
             "{x} {y} {width}"
         );
+        // 한 줄뿐인 본문이 구역 기준 줄에 밀려 다음 쪽으로 넘어가지 않는다(#8406).
+        assert_eq!(core.page_count(), 1, "{x} {y} {width}");
         assert!(page_text(&core, 0).contains("Stroke"));
     }
 }

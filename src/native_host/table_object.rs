@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::document_core::native_interaction::{NativeInteractionBounds, NativeTextPosition};
+use crate::document_core::native_interaction::{
+    legacy_cell_path, NativeInteractionBounds, NativeTextPosition,
+};
 use crate::model::{
     control::Control,
     shape::SizeCriterion,
@@ -12,7 +14,8 @@ use crate::{DocumentCore, HwpError};
 
 use super::commands::MAX_CREATE_TABLE_CELLS;
 use super::editor::{NativeEditOutcome, NativeEditor};
-use super::object_deletion::{can_delete_table, object_start, selection_after_delete};
+use super::object_deletion::{editable_selection_near_object, object_start};
+use super::picture_object::NativePicturePlacement;
 use super::{NativeDocumentSession, NativeHostError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -76,6 +79,10 @@ pub struct NativeTableObjectProperties {
     pub outer_bottom: i16,
     pub page_break: u8,
     pub repeat_header: bool,
+    #[serde(skip_deserializing)]
+    pub placement: Option<NativePicturePlacement>,
+    pub restrict_in_page: bool,
+    pub keep_with_anchor: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -103,6 +110,12 @@ pub struct NativeTableObjectPropertyChanges {
     pub page_break: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repeat_header: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<NativePicturePlacement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restrict_in_page: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_with_anchor: Option<bool>,
 }
 
 impl NativeTableObjectPropertyChanges {
@@ -135,6 +148,15 @@ impl NativeTableObjectPropertyChanges {
             repeat_header: self
                 .repeat_header
                 .filter(|value| *value != current.repeat_header),
+            placement: self
+                .placement
+                .filter(|value| Some(value) != current.placement.as_ref()),
+            restrict_in_page: self
+                .restrict_in_page
+                .filter(|value| *value != current.restrict_in_page),
+            keep_with_anchor: self
+                .keep_with_anchor
+                .filter(|value| *value != current.keep_with_anchor),
         }
     }
 
@@ -176,7 +198,6 @@ pub struct NativeTableObject {
     pub bounds: Option<NativeInteractionBounds>,
     pub properties: NativeTableObjectProperties,
     pub editable: bool,
-    pub can_delete: bool,
     pub can_resize: bool,
 }
 
@@ -212,7 +233,6 @@ impl NativeDocumentSession {
             bounds,
             properties: table_properties(core, address)?,
             editable,
-            can_delete: editable && can_delete_table(table),
             can_resize: editable && fixed_grid(table).is_some(),
         })
     }
@@ -240,31 +260,6 @@ impl NativeEditor {
         Ok(table)
     }
 
-    pub(super) fn delete_table_object(
-        &mut self,
-        revision: u64,
-        mut position: NativeTextPosition,
-    ) -> Result<NativeEditOutcome, NativeHostError> {
-        let core = self.session().document();
-        core.validate_native_text_position(&position)?;
-        let address = NativeTableObjectAddress::from_cell(&position)?;
-        let table = address.resolve(core)?;
-        if !can_delete_table(table) {
-            return Err(unsupported(
-                "locked tables and tables containing protected content cannot be deleted",
-            ));
-        }
-        position.cell_path.clear();
-        position.scalar_offset = 0;
-        let (section, paragraph, control) = address.indices();
-        let owner = core.native_editable_text_paragraph(&position)?;
-        let caret = object_start(owner, position, control)?;
-        self.edit_explicit_ranges_transaction(revision, |core| {
-            core.delete_table_control_native(section, paragraph, control)?;
-            selection_after_delete(core, caret)
-        })
-    }
-
     pub(super) fn set_table_object_properties(
         &mut self,
         revision: u64,
@@ -272,17 +267,61 @@ impl NativeEditor {
         properties: NativeTableObjectPropertyChanges,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.editable_table_object(address)?;
-        let properties = properties.changed(&table_properties(self.session().document(), address)?);
+        let current = table_properties(self.session().document(), address)?;
+        let mut properties = properties.changed(&current);
         properties.validate()?;
         if properties == NativeTableObjectPropertyChanges::default() {
             return Ok(self.outcome(false, false));
         }
-        let json = serde_json::to_string(&properties).map_err(table_json_error)?;
+        let placement = properties.placement.take();
+        let mut patch = serde_json::to_value(&properties).map_err(table_json_error)?;
+        if let Some(new) = placement {
+            if !new.valid() {
+                return Err(invalid("invalid table placement"));
+            }
+            let previous = serde_json::to_value(current.placement).map_err(table_json_error)?;
+            let next = serde_json::to_value(new).map_err(table_json_error)?;
+            for (key, value) in next.as_object().expect("placement is an object") {
+                if previous.get(key) != Some(value) {
+                    if key == "textWrap"
+                        && !matches!(
+                            value.as_str(),
+                            Some("Square" | "TopAndBottom" | "BehindText" | "InFrontOfText")
+                        )
+                    {
+                        return Err(invalid("unsupported table wrapping mode"));
+                    }
+                    patch[key] = value.clone();
+                }
+            }
+        }
+        let json = patch.to_string();
         let (section, paragraph, control) = address.indices();
         let selection = self.selection().clone();
         self.edit_explicit_ranges_transaction(revision, |core| {
             core.set_table_properties_native(section, paragraph, control, &json)?;
             Ok(selection)
+        })
+    }
+
+    pub(super) fn delete_table_object(
+        &mut self,
+        revision: u64,
+        position: NativeTextPosition,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        let (caret, control) = table_deletion_target(self.session().document(), position)?;
+        let section = caret.section as usize;
+        let paragraph = caret.paragraph as usize;
+        let path = legacy_cell_path(&caret.cell_path);
+
+        self.edit_explicit_ranges_transaction(revision, |core| {
+            if path.is_empty() {
+                core.delete_table_control_native(section, paragraph, control)?;
+            } else {
+                let path = DocumentCore::format_path_json(&path);
+                core.delete_cell_table_control_by_path_native(section, paragraph, &path, control)?;
+            }
+            editable_selection_near_object(core, caret)
         })
     }
 
@@ -375,7 +414,36 @@ fn table_properties(
 ) -> Result<NativeTableObjectProperties, NativeHostError> {
     let (section, paragraph, control) = address.indices();
     let json = core.get_table_properties_native(section, paragraph, control)?;
-    serde_json::from_str(&json).map_err(table_json_error)
+    let mut properties: NativeTableObjectProperties =
+        serde_json::from_str(&json).map_err(table_json_error)?;
+    properties.placement = Some(NativePicturePlacement::from_common(
+        &address.resolve(core)?.common,
+    ));
+    Ok(properties)
+}
+
+/// Resolve the exact object and check everything its removal would discard.
+pub(super) fn table_deletion_target(
+    core: &DocumentCore,
+    mut position: NativeTextPosition,
+) -> Result<(NativeTextPosition, usize), NativeHostError> {
+    core.validate_native_text_position(&position)?;
+    let cell = position
+        .cell_path
+        .pop()
+        .ok_or_else(|| invalid("deleting a table requires a position inside the table"))?;
+    let control = cell.control as usize;
+    position.scalar_offset = 0;
+    let owner = core.native_editable_text_paragraph(&position)?;
+    let Some(Control::Table(table)) = owner.controls.get(control) else {
+        return Err(invalid("table address is outside the document"));
+    };
+    if !super::object_deletion::can_delete_table(table) {
+        return Err(unsupported(
+            "locked tables and tables containing protected cells cannot be deleted",
+        ));
+    }
+    Ok((object_start(owner, position, control)?, control))
 }
 
 pub(super) fn can_edit_table(table: &Table) -> bool {

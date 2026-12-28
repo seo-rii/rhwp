@@ -128,6 +128,7 @@ public sealed partial class PageSetupDialog : UserControl
             return false;
         }
 
+        Validation.Visibility = Visibility.Collapsed;
         Result = new NativePageSettings(
             ReadUnits(landscape ? PaperHeight : PaperWidth, original.Width),
             ReadUnits(landscape ? PaperWidth : PaperHeight, original.Height),

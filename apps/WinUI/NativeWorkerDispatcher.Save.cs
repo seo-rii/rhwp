@@ -3,7 +3,8 @@ using System.Text.Json;
 namespace Rhwp.WinUI;
 
 internal enum DocumentFormat { Hwp, Hwpx }
-internal sealed record DocumentFileLocation(string Path, DocumentFileFingerprint Fingerprint, DocumentFormat? Format)
+internal sealed record DocumentFileLocation(string Path, DocumentFileFingerprint Fingerprint, DocumentFormat? Format,
+    PdfOpenLayout? PdfLayout = null)
 {
     private static ReadOnlySpan<byte> HwpContainerMagic => [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 
@@ -23,11 +24,15 @@ internal sealed record DocumentFileLocation(string Path, DocumentFileFingerprint
             DocumentFormat.Hwpx when contents.StartsWith("PK\x03\x04"u8) => DocumentFormat.Hwpx,
             _ => null,
         };
-        return new DocumentFileLocation(path, DocumentFileFingerprint.FromBytes(contents), format);
+        return new DocumentFileLocation(path, DocumentFileFingerprint.FromBytes(contents), format,
+            PdfOpenContract.IsPdf(contents) ? PdfOpenLayout.Fidelity : null);
     }
 }
 
-internal sealed record OpenedDocument(PageInfo Page, DocumentFileLocation Location);
+internal sealed record OpenedDocument(PageInfo Page, DocumentFileLocation Location)
+{
+    internal PdfOpenLayout? PdfLayout => Location.PdfLayout;
+}
 internal sealed record SaveLoss(string Code, string Subject, string Path, string Reason, uint? ResourceId);
 internal sealed record SaveLossReport(uint SchemaVersion, string OutputFormat, int Count, SaveLoss[] Losses);
 internal sealed record PreparedDocumentSave(DocumentTarget Target, ulong Token, byte[] Bytes, SaveLossReport Report);
@@ -36,19 +41,22 @@ internal sealed record DocumentSaveStatus(ulong Revision, ulong? SavedRevision, 
 internal sealed partial class NativeWorkerDispatcher
 {
     private enum HistoryAction { Edit, Undo, Redo }
-    private sealed record SaveCheckpoint(ulong Token, ulong Revision, ulong? Position);
 
-    private (DocumentTarget Target, byte[]? Bytes)? newDocumentBaseline;
-    private ulong historyPosition;
-    private ulong? savedPosition = 0;
-    private SaveCheckpoint? preparedCheckpoint;
-    private bool IsDirty => savedPosition != historyPosition;
+    // The native render revision advances on undo and on IME preview. Only committed
+    // history transitions move this position. A new edit drops the native redo branch.
+    private long historyPosition;
+    private long? savedPosition = 0;
+    private long? preparedPosition;
+    private bool unsettledSave;
+    private (ulong DocumentId, byte[]? Bytes)? newDocumentBaseline;
+    private bool IsDirty => historyPosition != savedPosition && (newDocumentBaseline is null || historyPosition != 0);
 
     private void ResetSaveHistory(bool initiallyDirty)
     {
         historyPosition = 0;
         savedPosition = initiallyDirty ? null : 0;
-        preparedCheckpoint = null;
+        preparedPosition = null;
+        unsettledSave = false;
         newDocumentBaseline = null;
     }
 
@@ -56,48 +64,38 @@ internal sealed partial class NativeWorkerDispatcher
     {
         if (action == HistoryAction.Edit)
         {
-            // An edit after undo discards redo states, even if an older
-            // prepared token for one of those states can still be acknowledged.
-            if (savedPosition > historyPosition)
-                savedPosition = null;
-            if (preparedCheckpoint is { } prepared && prepared.Position > historyPosition)
-                preparedCheckpoint = prepared with { Position = null };
+            // A delayed acknowledgement can still refer to a state on the discarded branch.
+            if (savedPosition > historyPosition) savedPosition = null;
+            if (preparedPosition > historyPosition) preparedPosition = null;
         }
-        historyPosition = action == HistoryAction.Undo ? historyPosition - 1 : historyPosition + 1;
+        historyPosition += action == HistoryAction.Undo ? -1 : 1;
     }
 
     public Task<bool> IsBlankNewDocumentAsync(DocumentTarget expected, CancellationToken cancellation) =>
-        Dispatch(token =>
-        {
-            if (target != expected || newDocumentBaseline is not { } baseline ||
-                baseline.Target.DocumentId != expected.DocumentId)
-                return false;
+        Dispatch(token => IsBlankNewDocument(expected, token), cancellation);
 
-            if (baseline.Target == expected)
-                return true;
+    private bool IsBlankNewDocument(DocumentTarget expected, CancellationToken token)
+    {
+        if (target != expected || newDocumentBaseline is not { } baseline || baseline.DocumentId != expected.DocumentId)
+            return false;
 
-            // Native retains only its latest prepare token. A blank probe
-            // must not replace a pending save that is being written to disk.
-            if (preparedCheckpoint is not null)
-                return false;
+        if (!IsDirty)
+            return true;
 
-            return baseline.Bytes is { } original && TryReadLosslessHwpx(expected, token) is { } current &&
-                original.AsSpan().SequenceEqual(current);
-        }, cancellation);
+        if (baseline.Bytes is not { } original || TryReadLosslessHwpx(expected, token) is not { } current ||
+            !original.AsSpan().SequenceEqual(current))
+            return false;
+
+        savedPosition = historyPosition;
+        return true;
+    }
 
     private byte[]? TryReadLosslessHwpx(DocumentTarget expected, CancellationToken cancellation)
     {
         try
         {
-            PreparedDocumentSave prepared = PrepareSave(expected, DocumentFormat.Hwpx, cancellation);
-            try
-            {
-                return prepared.Report.Count == 0 ? prepared.Bytes : null;
-            }
-            finally
-            {
-                CompleteSave(EnsureWorker(), "cancelSave", expected.DocumentId, prepared.Token);
-            }
+            var snapshot = ExportRecoverySnapshot(expected, DocumentFormat.Hwpx, cancellation);
+            return snapshot.Report.Count == 0 ? snapshot.Bytes : null;
         }
         catch (Exception error)
         {
@@ -118,18 +116,29 @@ internal sealed partial class NativeWorkerDispatcher
     public Task<DocumentSaveStatus> CancelSaveAsync(PreparedDocumentSave prepared) =>
         CompleteSaveAsync(prepared, "cancelSave");
 
+    private static string SaveFormatName(DocumentFormat format) => format switch
+    {
+        DocumentFormat.Hwp => "hwp",
+        DocumentFormat.Hwpx => "hwpx",
+        _ => throw new ArgumentOutOfRangeException(nameof(format)),
+    };
+
+    private void CheckSaveSlot()
+    {
+        if (pendingPdf is not null)
+            throw new InvalidOperationException("이전 PDF 출력을 완료해야 합니다.");
+        if (pendingSave is not null || (BackgroundSaveAvailable && unsettledSave))
+            throw new InvalidOperationException("이전 저장 요청을 완료해야 합니다.");
+    }
+
     private PreparedDocumentSave PrepareSave(DocumentTarget expected, DocumentFormat format,
         CancellationToken cancellation)
     {
         CheckClosing();
         cancellation.ThrowIfCancellationRequested();
         ulong handle = EnsureWorker();
-        string formatName = format switch
-        {
-            DocumentFormat.Hwp => "hwp",
-            DocumentFormat.Hwpx => "hwpx",
-            _ => throw new ArgumentOutOfRangeException(nameof(format)),
-        };
+        CheckSaveSlot();
+        string formatName = SaveFormatName(format);
         using var submitted = Send(new
         {
             op = "workerSubmit",
@@ -137,48 +146,59 @@ internal sealed partial class NativeWorkerDispatcher
             command = new { op = "prepareSave", target = expected, format = formatName },
         });
         JsonElement result = Poll(handle, submitted.RootElement.GetProperty("requestId").GetUInt64(), cancellation);
+        var prepared = ReadPreparedSave(handle, expected, formatName, result, MaxDocumentBytes, cancellation);
+        preparedPosition = historyPosition;
+        return prepared;
+    }
+
+    private PreparedDocumentSave ReadPreparedSave(ulong handle, DocumentTarget expected, string formatName,
+        JsonElement result, int maxBytes, CancellationToken cancellation)
+    {
         if (result.TryGetProperty("saveCleanup", out JsonElement cleanup))
         {
             // This prepare reached Native and replaced any earlier token.
-            preparedCheckpoint = null;
             RequireSuccess(cleanup);
             GetCompleted(Poll(handle, cleanup.GetProperty("requestId").GetUInt64(), CancellationToken.None));
         }
         GetCompleted(result);
-        preparedCheckpoint = null;
 
-        ulong buffer = result.GetProperty("buffer").GetUInt64();
-        ulong token = result.GetProperty("token").GetUInt64();
+        ulong? token = null;
         try
         {
             try
             {
+                token = result.GetProperty("token").GetUInt64();
+                ulong buffer = result.GetProperty("buffer").GetUInt64();
+                CheckClosing();
                 cancellation.ThrowIfCancellationRequested();
                 int length = result.GetProperty("byteLength").GetInt32();
-                if (result.GetProperty("documentId").GetUInt64() != expected.DocumentId ||
+                if (result.GetProperty("kind").GetString() != "preparedSave" ||
+                    result.GetProperty("documentId").GetUInt64() != expected.DocumentId ||
                     result.GetProperty("revision").GetUInt64() != expected.Revision ||
-                    length <= 0 || length > MaxDocumentBytes)
+                    length <= 0 || length > maxBytes)
                     throw new InvalidDataException("저장할 문서의 버전 또는 바이트 수가 올바르지 않습니다.");
 
                 SaveLossReport report = Read<SaveLossReport>(result.GetProperty("report"));
-                if (report.SchemaVersion != 1 || report.OutputFormat != formatName || report.Count != report.Losses.Length)
+                if (report.SchemaVersion != 1 || report.OutputFormat != formatName ||
+                    report.Losses is null || report.Count != report.Losses.Length)
                     throw new InvalidDataException("저장 중 손실 보고를 읽을 수 없습니다.");
 
                 byte[] bytes = CopyExactBuffer(buffer, length);
                 cancellation.ThrowIfCancellationRequested();
-                preparedCheckpoint = new SaveCheckpoint(token, expected.Revision, historyPosition);
-                return new PreparedDocumentSave(expected, token, bytes, report);
+                unsettledSave = true;
+                return new PreparedDocumentSave(expected, token.Value, bytes, report);
             }
             finally
             {
-                ReleaseBuffer(buffer);
+                if (result.TryGetProperty("buffer", out var owned))
+                    ReleaseBuffer(owned.GetUInt64());
             }
         }
-        catch (Exception error)
+        catch (Exception error) when (token.HasValue)
         {
             try
             {
-                CompleteSave(handle, "cancelSave", expected.DocumentId, token);
+                CompleteSave(handle, "cancelSave", expected.DocumentId, token.Value);
             }
             catch (Exception cleanupError)
             {
@@ -191,7 +211,7 @@ internal sealed partial class NativeWorkerDispatcher
 
     private Task<DocumentSaveStatus> CompleteSaveAsync(PreparedDocumentSave prepared, string command) =>
         Dispatch(_ => CompleteSave(EnsureWorker(), command, prepared.Target.DocumentId, prepared.Token),
-            CancellationToken.None);
+            CancellationToken.None, settleSave: true);
 
     private DocumentSaveStatus CompleteSave(ulong handle, string command, ulong documentId, ulong token)
     {
@@ -201,13 +221,14 @@ internal sealed partial class NativeWorkerDispatcher
 
         DocumentSaveStatus status = Read<DocumentSaveStatus>(result.GetProperty("status"));
         target = new DocumentTarget(documentId, status.Revision);
-        if (preparedCheckpoint is { } prepared && prepared.Token == token)
+        if (command == "acknowledgeSave")
         {
-            preparedCheckpoint = null;
-            if (command == "acknowledgeSave")
-                savedPosition = status.SavedRevision == prepared.Revision ? prepared.Position : null;
+            newDocumentBaseline = null;
+            savedPosition = preparedPosition;
         }
 
+        preparedPosition = null;
+        unsettledSave = false;
         return status with { Dirty = IsDirty };
     }
 }

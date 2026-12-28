@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'native_document.dart';
+import 'native_editing.dart';
 import 'native_ffi.dart';
 import 'native_ime.dart';
 import 'native_semantic_text.dart';
@@ -95,6 +97,30 @@ class NativeEditorController extends ChangeNotifier {
   List<Map<String, Object?>> rectangles = const [];
   Map<String, Object?>? semantics;
   double? preferredX;
+  /// The header, footer or note that holds the caret.
+  NativeEditingStory? story;
+
+  /// A block of table cells. The text selection stays on one place in its first cell.
+  NativeEditingCells? cells;
+
+  /// What this app copied last. Flutter's clipboard carries plain text only.
+  static ({String text, Uint8List fragment})? _copied;
+
+  /// Stands for a copied picture, which has no text. An empty clipboard would look
+  /// the same after another app copies a picture of its own.
+  static const _objectText = '[개체]';
+
+  static Future<void> _putOnClipboard(String plain, Uint8List fragment) async {
+    final text = plain.isEmpty ? _objectText : plain;
+    await Clipboard.setData(ClipboardData(text: text));
+    _copied = (text: text, fragment: fragment);
+  }
+
+  bool supports(String capability) {
+    final value = document.transport.capabilities[capability];
+    return value == true || value is num && value > 0;
+  }
+
   int get pending => _pending;
   bool get ready =>
       !_disposed && _ime != null && document.info?.documentId == documentId;
@@ -193,6 +219,26 @@ class NativeEditorController extends ChangeNotifier {
     return done.future;
   }
 
+  /// Runs several requests as one input. A refused request changes nothing, so
+  /// its error goes to the caller and later input stays valid.
+  Future<T> run<T>(Future<T> Function() action) async {
+    T? result;
+    (Object, StackTrace)? failed;
+    await _run(() async {
+      await _settleComposition();
+      try {
+        result = await action();
+      } catch (error, stack) {
+        failed = (error, stack);
+      }
+      await _synchronize();
+    });
+    if (failed case (final error, final stack)) {
+      Error.throwWithStackTrace(error, stack);
+    }
+    return result as T;
+  }
+
   Future<void> initialize({int? page}) => _run(() async {
     if (document.transport.capabilities['atomicImeEdits'] != true) {
       throw const NativeCallException(
@@ -216,9 +262,15 @@ class NativeEditorController extends ChangeNotifier {
         point = setup is Map ? setup['startPosition'] : null;
       }
       if (point != null) {
-        await document.request('beginEdit', {
-          'selection': {'anchor': point, 'focus': point},
-        });
+        try {
+          await document.request('beginEdit', {
+            'selection': {'anchor': point, 'focus': point},
+          });
+        } on NativeCallException catch (error) {
+          // The first paragraph may hold an inline object and so no caret.
+          // Editing then starts at the first point or form control chosen.
+          if (error.code != 'unsupported') rethrow;
+        }
       }
     }
     await _synchronize();
@@ -288,14 +340,22 @@ class NativeEditorController extends ChangeNotifier {
     _handles = null;
     caret = null;
     rectangles = const [];
-    if (selection != null) {
+    if (selection == null) {
+      story = null;
+      cells = null;
+    } else {
       try {
+        final focus = Map<String, Object?>.from(selection['focus']! as Map);
         final focusCaret =
             (identical(knownFocus?.source, info) ? knownFocus?.caret : null) ??
-            (await document.request('caretRect', {
-                  'position': selection['focus'],
-                }, info))['caret']
-                as Map?;
+            ((await _readCaret(focus, info))['caret'] as Map?);
+        if (!_ownsInfo(info)) return;
+        // Keep the selected page for a new header that is not yet drawn.
+        if (focusCaret != null) {
+          story = NativeEditingStory.of(focusCaret);
+        } else if (((focus['cellPath'] as List?) ?? const []).isEmpty) {
+          story = null;
+        }
         final collapsed = NativeSemanticText.samePosition(
           selection['anchor'] as Map,
           selection['focus'] as Map,
@@ -304,7 +364,8 @@ class NativeEditorController extends ChangeNotifier {
             ? null
             : await document.request('selectionRects', {
                 'selection': selection,
-              });
+                if (story != null) 'page': story!.page,
+              }, info);
         if (_ownsInfo(info)) {
           _geometrySource = info;
           caret = focusCaret == null
@@ -321,6 +382,8 @@ class NativeEditorController extends ChangeNotifier {
       } on NativeCallException {
         /* Native geometry may be unavailable for controls. */
       }
+      if (cells?.revision != info.revision || hasTextSelection) cells = null;
+      if (cells != null) rectangles = cells!.rectangles;
     }
     _accessibilityTimer?.cancel();
     _accessibilityTimer = null;
@@ -417,6 +480,38 @@ class NativeEditorController extends ChangeNotifier {
     }
     return false;
   }
+
+  bool get hasTextSelection => hasNativeSelection;
+
+  bool get isInCell {
+    final focus = document.info?.selection?['focus'] as Map?;
+    if (focus == null) return false;
+    final story = this.story;
+    return story == null
+        ? ((focus['cellPath'] as List?) ?? const []).isNotEmpty
+        : story.depth(focus) > 0;
+  }
+
+  /// A header is drawn on many pages. Keep the caret on the one being edited.
+  Future<Map<String, Object?>> _readCaret(
+    Map<String, Object?> focus,
+    NativeDocumentInfo info,
+  ) async {
+    final story = this.story;
+    if (story != null && story.depth(focus) >= 0) {
+      final last = info.pageCount - 1;
+      try {
+        return await document.request('caretRect', {
+          'position': focus,
+          'page': story.page.clamp(0, last < 0 ? 0 : last),
+        }, info);
+      } on NativeCallException {
+        /* The header left this page. */
+      }
+    }
+    return document.request('caretRect', {'position': focus}, info);
+  }
+
 
   Future<void> applyDeltas(
     List<TextEditingDelta> deltas, {
@@ -545,6 +640,7 @@ class NativeEditorController extends ChangeNotifier {
   Future<void> command(
     String command, {
     bool extend = false,
+    Map<String, Object?> arguments = const {},
     ValueChanged<NativeDocumentInfo>? onApplied,
   }) => _run(() async {
     if ((command == 'undo' || command == 'redo') &&
@@ -560,12 +656,16 @@ class NativeEditorController extends ChangeNotifier {
     if (command == 'undo' || command == 'redo') {
       await document.request(command);
     } else {
-      final args = <String, Object?>{'command': command};
+      final args = <String, Object?>{'command': command, ...arguments};
       if ([
         'moveLeft',
         'moveRight',
         'moveUp',
         'moveDown',
+        'moveWordLeft',
+        'moveWordRight',
+        'moveDocumentStart',
+        'moveDocumentEnd',
         'home',
         'end',
       ].contains(command)) {
@@ -577,8 +677,10 @@ class NativeEditorController extends ChangeNotifier {
       final result = await document.request('executeCommand', {
         'command': args,
       });
-      final outcome = result['outcome']! as Map;
-      preferredX = (outcome['preferredX'] as num?)?.toDouble();
+      final outcome = result['outcome'];
+      final x = result['preferredX'] ??
+          (outcome is Map ? outcome['preferredX'] : null);
+      preferredX = (x as num?)?.toDouble();
     }
     final info = document.info!;
     if (info.documentId == beforeCommand.documentId &&
@@ -587,6 +689,22 @@ class NativeEditorController extends ChangeNotifier {
     }
     await _synchronize();
   });
+
+  /// Changes a form control delivered by the page accessibility snapshot as one
+  /// undoable edit. The text selection stays where it is.
+  Future<void> setFormControl(Map anchor, Map<String, Object?> change) =>
+      _run(() async {
+        await _settleComposition();
+        final position = anchor['position']! as Map;
+        await document.request('executeCommand', {
+          'command': {
+            'command': 'setFormControl',
+            'form': {'position': position, 'control': anchor['control']},
+            'change': change,
+          },
+        });
+        await _synchronize();
+      });
 
   Future<void> _settleComposition({bool cancel = false}) async {
     final id = document.info?.compositionId;
@@ -626,6 +744,7 @@ class NativeEditorController extends ChangeNotifier {
     double x,
     double y, {
     bool extend = false,
+    String? unit,
     Object? wordDrag,
     Object? pointerDrag,
     VoidCallback? onTextHit,
@@ -634,6 +753,7 @@ class NativeEditorController extends ChangeNotifier {
     x,
     y,
     extend: extend,
+    unit: unit,
     wordDrag: wordDrag,
     pointerDrag: pointerDrag,
     onTextHit: onTextHit,
@@ -654,7 +774,7 @@ class NativeEditorController extends ChangeNotifier {
     page,
     x,
     y,
-    selectWord: true,
+    unit: 'word',
     wordDrag: wordDrag,
     pointerDrag: wordDrag,
     onTextHit: onTextHit,
@@ -662,12 +782,15 @@ class NativeEditorController extends ChangeNotifier {
     stillCurrent: stillCurrent,
   );
 
-  Future<Map?> _hitText(int page, double x, double y) async {
+  Future<Map?> _hitText(int page, double x, double y, {bool extend = false}) async {
+    final within = extend ? (document.info?.selection?['anchor']) : null;
     try {
       final hit = await document.request('hitTest', {
         'page': page,
         'x': x,
         'y': y,
+        if (story != null) 'headerFooter': story!.isHeaderFooter,
+        if (within is Map && story?.depth(within) == 0) 'within': within,
       }, document.info!);
       return hit['hit']! as Map;
     } on NativeCallException catch (failure) {
@@ -682,7 +805,7 @@ class NativeEditorController extends ChangeNotifier {
     double x,
     double y, {
     bool extend = false,
-    bool selectWord = false,
+    String? unit,
     Object? wordDrag,
     Object? pointerDrag,
     VoidCallback? onTextHit,
@@ -720,7 +843,7 @@ class NativeEditorController extends ChangeNotifier {
         if (!_ownsInfo(hitSource) || stillCurrent?.call() == false) return;
       }
     }
-    var position = await _hitText(page, x, y);
+    var position = await _hitText(page, x, y, extend: extend);
     if (stillCurrent?.call() == false) return;
     if (position == null) {
       if (_ownsInfo(hitSource)) onObjectHit?.call();
@@ -730,7 +853,7 @@ class NativeEditorController extends ChangeNotifier {
       await _settleComposition();
       // Committing the preedit may move the line under the pointer.
       hitSource = document.info!;
-      position = await _hitText(page, x, y);
+      position = await _hitText(page, x, y, extend: extend);
       if (position == null) {
         await _synchronize();
         return;
@@ -760,24 +883,33 @@ class NativeEditorController extends ChangeNotifier {
       onTextHit?.call();
       return;
     }
-    final nativeWord =
-        selectWord &&
-        document.transport.capabilities['textUnitSelection'] == true;
-    if (!info.editing || !nativeWord) {
+    if (extend &&
+        anchor is Map &&
+        supports('tableCellSelection') &&
+        NativeEditingCells.areInOneTable(anchor, focus)) {
+      await _selectCells(page, anchor, focus);
+      preferredX = null;
+      onTextHit?.call();
+      await _synchronize(deferAccessibility: dragging);
+      return;
+    }
+    cells = null;
+    final nativeUnit = unit != null && supports('textUnitSelection');
+    if (!info.editing || !nativeUnit) {
       await document.request(info.editing ? 'setSelection' : 'beginEdit', {
         'selection': selection,
       }, info);
     }
-    if (nativeWord) {
+    if (nativeUnit) {
       await document.request('executeCommand', {
         'command': {
           'command': 'selectTextUnit',
-          'unit': 'word',
+          'unit': unit,
           'position': focus,
         },
-      }, info);
+      }, document.info!);
     }
-    if (selectWord) {
+    if (unit == 'word') {
       final selected = document.info!.selection;
       _wordDrag = wordDrag == null || selected == null
           ? null
@@ -800,12 +932,38 @@ class NativeEditorController extends ChangeNotifier {
         updated.fontGeneration == hitSource.fontGeneration &&
         NativeSemanticText.samePosition(actualFocus, focus);
     await _synchronize(
-      deferAccessibility: dragging || selectWord || wordDrag != null,
+      deferAccessibility: dragging || unit != null || wordDrag != null,
       knownFocus: reuseHit
           ? (source: updated, caret: Map<String, Object?>.from(hitCaret))
           : null,
     );
   });
+
+  Future<void> _selectCells(int page, Map anchor, Map focus) async {
+    final info = document.info!;
+    final reply = await document.request('tableCellSelection', {
+      'page': page,
+      'fontGeneration': info.fontGeneration,
+      'anchor': anchor,
+      'focus': focus,
+    });
+    final block = reply['selection']! as Map;
+    final count = block['selectedCellCount']! as int;
+    if (count < 2) return;
+    // The text selection stays in the first cell, where typing goes.
+    await document.request('setSelection', {
+      'selection': {'anchor': anchor, 'focus': anchor},
+    });
+    cells = NativeEditingCells(
+      revision: document.info!.revision,
+      endpoints: {'anchor': block['anchor'], 'focus': block['focus']},
+      count: count,
+      rectangles: List.unmodifiable([
+        for (final bounds in block['bounds']! as List)
+          {'page': page, 'bounds': Map<String, Object?>.from(bounds as Map)},
+      ]),
+    );
+  }
 
   // The body paragraph or the leaf paragraph within the same nested cell
   // determines logical order. Native does not support cross-container ranges.
@@ -1102,6 +1260,21 @@ class NativeEditorController extends ChangeNotifier {
     await _settleComposition();
     final checkpoint = document.info!;
     final selection = checkpoint.selection;
+    if (writeClipboard == null &&
+        selection != null &&
+        supports('maxClipboardFragmentBytes')) {
+      final source = {'kind': 'text', 'selection': selection};
+      final result = await document.request('copyFragment', {
+        'source': source,
+      }, checkpoint);
+      final text = (result['payload']! as Map)['plainText']! as String;
+      await _putOnClipboard(text, result['data']! as Uint8List);
+      if (cut) {
+        await document.request('removeFragment', {'source': source}, checkpoint);
+      }
+      await _synchronize();
+      return;
+    }
     final result = await document.request('copySelection');
     final payload = result['payload']! as Map;
     final plain = payload['plainText']! as String;
@@ -1122,15 +1295,30 @@ class NativeEditorController extends ChangeNotifier {
     await _synchronize();
   });
 
-  Future<void> paste() => _run(() async {
+  /// Copies one picture or table with its look, for other documents of this app.
+  Future<void> copyObject(Map<String, Object?> source) => run(() async {
+    final result = await document.request('copyFragment', {'source': source});
+    final text = ((result['payload'] as Map?)?['plainText'] as String?) ?? '';
+    await _putOnClipboard(text, result['data']! as Uint8List);
+  });
+
+  Future<void> paste({bool textOnly = false}) => _run(() async {
     final read = readClipboard;
     final rich = read == null ? null : await read();
     final plain = read == null
         ? (await Clipboard.getData(Clipboard.kTextPlain))?.text
         : rich?.plain;
-    final html = rich?.html;
+    final html = textOnly ? null : rich?.html;
     if (plain == null && html == null) return;
+    final copied = read == null ? _copied : null;
+    final ours = copied != null && copied.text == plain;
+    if (textOnly && ours && plain == _objectText) return;
     await _settleComposition();
+    if (ours && !textOnly && supports('maxClipboardFragmentBytes')) {
+      await document.insertBytes('workerPasteFragment', copied.fragment);
+      await _synchronize();
+      return;
+    }
     final selection = document.info?.selection;
     final anchor = selection?['anchor'];
     final focus = selection?['focus'];
@@ -1163,6 +1351,29 @@ class NativeEditorController extends ChangeNotifier {
       await document.request('pasteText', {'text': plain});
     }
     await _synchronize();
+  });
+
+  /// Pastes HTML that the host read from its clipboard, with tables and `data:` pictures.
+  Future<void> pasteHtml(String html) => run(() async {
+    supports('htmlObjectPaste')
+        ? await document.insertBytes('workerPasteHtml', utf8.encode(html))
+        : await document.request('pasteHtml', {'html': html});
+  });
+
+  /// Puts a PNG or JPEG picture at the caret.
+  Future<void> insertPicture(Uint8List picture) =>
+      run(() => document.insertBytes('workerInsertPicture', picture));
+
+  /// The document in a format other programs read: `html`, `wordHtml` or `docx`.
+  Future<Uint8List> exportMarkup(String format) => run(() async {
+    final limit = document.transport.capabilities['maxDocumentMarkupBytes'];
+    final result = await document.request('exportDocumentMarkup', {
+      'format': format,
+      'maxOutputBytes': limit is int && limit < maxReferenceBytes
+          ? limit
+          : maxReferenceBytes,
+    });
+    return result['data']! as Uint8List;
   });
 
   @override

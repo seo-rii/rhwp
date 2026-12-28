@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=RHWP
-Comment=View HWP and HWPX documents
-Comment[ko]=HWP 및 HWPX 문서 보기
+Comment=View and edit HWP, HWPX and PDF documents
+Comment[ko]=HWP, HWPX 및 PDF 문서 보기와 편집
 Exec=rhwp-gtk %f
 TryExec=rhwp-gtk
 Icon=kr.rhwp.GtkViewer
 Terminal=false
 Categories=Office;Viewer;
-MimeType=application/x-hwp;application/hwp+zip;
+MimeType=application/x-hwp;application/hwp+zip;application/pdf;

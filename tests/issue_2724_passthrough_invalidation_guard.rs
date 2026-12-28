@@ -114,7 +114,8 @@ const INVALIDATION_LEDGER: &[(&str, usize)] = &[
     ("../model/bin_data.rs", 1),
     ("commands/object_ops/shape.rs", 7),
     ("commands/object_ops/table.rs", 7),
-    ("commands/table_ops.rs", 19),
+    // 행·열 및 셀 구조의 공통 마무리로 무효화를 모았다. 아래에서 각 진입 경로도 검사한다.
+    ("commands/table_ops.rs", 18),
     ("commands/text_editing.rs", 21),
     ("converters/hwpx_to_hwp.rs", 3),
     ("html_table_import.rs", 2),
@@ -741,6 +742,28 @@ fn measure_invalidation_sites() -> BTreeMap<String, usize> {
 
 #[test]
 fn invalidation_density_ledger_is_ratcheted() {
+    // 한 경로에서만 마무리 호출이 빠져도 나머지 경로의 직접 무효화 수는 그대로다.
+    let functions = collect_functions();
+    let table_edit = |name: &str| {
+        functions
+            .iter()
+            .find(|item| item.file == "commands/table_ops.rs" && item.name == name)
+            .unwrap_or_else(|| panic!("표 구조 편집 함수 누락: {name}"))
+    };
+    assert!(invalidates(&table_edit("finish_grid_edit").body));
+    for caller in [
+        "edit_table_structure_at",
+        "merge_table_cells_at",
+        "split_table_cell_at",
+        "split_table_cell_into_at",
+        "split_table_cells_in_range_at",
+    ] {
+        assert!(
+            called_names(&table_edit(caller).body).contains("finish_grid_edit"),
+            "{caller}가 소유 구역의 공통 무효화를 호출해야 한다"
+        );
+    }
+
     let current = measure_invalidation_sites();
     let baseline: BTreeMap<&str, usize> = INVALIDATION_LEDGER.iter().copied().collect();
 

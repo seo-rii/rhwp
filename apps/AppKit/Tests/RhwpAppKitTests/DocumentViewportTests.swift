@@ -111,6 +111,109 @@ final class DocumentViewportTests: XCTestCase {
         XCTAssertNil(node.nativeSelection(NSRange(location: 1, length: Int.max)))
     }
 
+    func testAccessibilityClipsASelectionToThePageFragment() {
+        let start = TextPosition(section: 0, paragraph: 0, scalarOffset: 10, cellPath: [])
+        let node = AccessibleParagraph(key: "body", role: "bodyParagraph", text: "둘😀쪽",
+                                       start: start, textComplete: true, pageBounds: nil, cellLayout: nil)
+        func range(_ anchor: UInt32, _ focus: UInt32) -> NSRange? {
+            var a = start, f = start
+            a.scalarOffset = anchor
+            f.scalarOffset = focus
+            return node.selectedRange(TextSelection(anchor: a, focus: f))
+        }
+        XCTAssertEqual(range(4, 12), NSRange(location: 0, length: 3))
+        XCTAssertEqual(range(20, 11), NSRange(location: 1, length: 3))
+        XCTAssertEqual(range(13, 13), NSRange(location: 4, length: 0))
+        XCTAssertNil(range(4, 10))
+        XCTAssertNil(range(4, 4))
+        XCTAssertNil(range(14, 14))
+    }
+
+    func testAccessibilityReadsRegionsBetweenParagraphs() throws {
+        let position = #"{"section":0,"paragraph":0,"scalarOffset":0,"cellPath":[]}"#
+        func node(_ key: String, _ text: String) -> String {
+            #"{"key":"\#(key)","role":"bodyParagraph","text":"\#(text)","start":\#(position),"textComplete":true}"#
+        }
+        let bounds = #"[{"x":1,"y":2,"width":3,"height":4}]"#
+        let json = #"{"revision":1,"fontGeneration":1,"scope":"bodyAndTableCellText","page":0,"complete":true,"#
+            + #""truncated":false,"nodes":[\#(node("a", "앞")),\#(node("b", "뒤"))],"regions":["#
+            + #"{"kind":"header","nodeIndex":0,"items":[{"kind":"paragraph","text":"머리글","pageBounds":\#(bounds)}],"pageBounds":[]},"#
+            + #"{"kind":"picture","nodeIndex":1,"label":"매출","items":[],"pageBounds":\#(bounds)},"#
+            + #"{"kind":"footer","nodeIndex":2,"items":[{"kind":"paragraph","text":"- 1 -","pageBounds":\#(bounds)}],"pageBounds":[]}]}"#
+        let snapshot = try JSONDecoder().decode(PageAccessibilitySnapshot.self, from: Data(json.utf8))
+        let read = snapshot.content.map { content -> String in
+            switch content {
+            case let .paragraph(paragraph): return paragraph.text
+            case let .region(entry): return "\(entry.name)\(entry.isImage ? "*" : ""):\(entry.text ?? "")"
+            case let .form(form): return form.name
+            }
+        }
+        XCTAssertEqual(read, ["머리말:머리글", "앞", "그림*:매출", "뒤", "꼬리말:- 1 -"])
+    }
+
+    func testAccessibilityOffersOnlyChangesAFormControlAccepts() throws {
+        func form(_ state: String, addressed: Bool = true) throws -> AccessibleForm {
+            let anchor = #""anchor":{"position":{"section":0,"paragraph":3,"scalarOffset":1,"cellPath":[]},"control":2,"inline":true},"#
+            let json = #"{"kind":"form","nodeIndex":0,"label":"동의","items":[],"pageBounds":[],\#(addressed ? anchor : "")"#
+                + #""form":{\#(state),"password":false,"multiLine":false}}"#
+            let region = try JSONDecoder().decode(AccessibleRegion.self, from: Data(json.utf8))
+            guard case let .form(form)? = region.content.first else { throw ViewerError.invalidReply }
+            return form
+        }
+        let usable = #""enabled":true,"readOnly":false"#
+        let check = try form(#""type":"checkBox","value":1,\#(usable)"#)
+        XCTAssertEqual(check.name, "동의")
+        XCTAssertEqual(check.address?.control, 2)
+        XCTAssertEqual(check.press, .value(0))
+        XCTAssertNil(check.entry("글"))
+        XCTAssertNil(try form(#""type":"checkBox","value":1,\#(usable)"#, addressed: false).press)
+        XCTAssertNil(try form(#""type":"checkBox","value":1,"enabled":false,"readOnly":false"#).press)
+        XCTAssertEqual(try form(#""type":"radioButton","value":1,\#(usable)"#).press, .value(1))
+        XCTAssertNil(try form(#""type":"pushButton","text":"확인",\#(usable)"#).press)
+        let combo = try form(#""type":"comboBox","text":"나","items":["가","나"],\#(usable)"#)
+        XCTAssertEqual(combo.step(-1), .text("가"))
+        XCTAssertNil(combo.step(1))
+        XCTAssertNil(combo.entry("다"))
+        XCTAssertEqual(try form(#""type":"edit","text":"",\#(usable)"#).entry("이름"), .text("이름"))
+        XCTAssertNil(try form(#""type":"edit","text":"","enabled":true,"readOnly":true"#).entry("이름"))
+    }
+
+    func testAccessibilityReadsAParagraphAcrossPagesInSeveralRequests() throws {
+        let viewer = NativeViewer()
+        defer { try? viewer.shutdown() }
+        _ = try viewer.newDocument()
+        let start = TextPosition(section: 0, paragraph: 0, scalarOffset: 0, cellPath: [])
+        _ = try viewer.select(TextSelection(anchor: start, focus: start))
+        let source = (0..<600).map { "가" + String(format: "%04d", $0) + "나다라 " }.joined()
+        let edited = try viewer.replaceText(source)
+        XCTAssertEqual(edited.document.pageCount, 3)
+        var joined = ""
+        for index in 0..<edited.document.pageCount {
+            let page = try viewer.page(index, document: edited.document)
+            let snapshot = try viewer.accessibilitySnapshot(for: page)
+            XCTAssertFalse(snapshot.truncated)
+            let part = snapshot.nodes.map(\.text).joined()
+            XCTAssertLessThan(part.count, source.count)
+            joined += part
+        }
+        XCTAssertEqual(joined, source)
+    }
+
+    func testAccessibilityContinuesPastTheNodeLimit() throws {
+        let viewer = NativeViewer()
+        defer { try? viewer.shutdown() }
+        let form = URL(fileURLWithPath: #filePath)
+            .appendingPathComponent("../../../../../samples/issue5599_oracle/3191107_leave_request_form.hwpx").standardized
+        let document = try viewer.open(form)
+        let page = try viewer.page(0, document: document)
+        let whole = try viewer.accessibilitySnapshot(for: page)
+        XCTAssertGreaterThan(whole.nodes.count, 20)
+        let parts = try viewer.accessibilitySnapshot(for: page, nodeLimit: whole.nodes.count / 5)
+        XCTAssertEqual(parts.nodes.map(\.key), whole.nodes.map(\.key))
+        XCTAssertEqual(parts.truncated, whole.truncated)
+        XCTAssertEqual(whole.nodes.filter { $0.text.filter { !$0.isWhitespace } == "생년월일" }.count, 2)
+    }
+
     func testKoreanWordAndSentenceSelectionCopyNativeText() throws {
         let viewer = NativeViewer()
         defer { try? viewer.shutdown() }

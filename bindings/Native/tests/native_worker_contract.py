@@ -30,6 +30,165 @@ def position(offset=0):
     return {"section": 0, "paragraph": 0, "scalarOffset": offset, "cellPath": []}
 
 
+def editor_view_marks_contract(library):
+    with NativeWorker(library) as worker:
+        assert worker.host.call("capabilities")["editorViewMarks"]
+        opened = worker.wait(worker.open_bytes(BASIC_TABLE.read_bytes()))["info"]
+        target = {key: opened[key] for key in ("documentId", "revision")}
+        viewport = dict(op="renderTiledRegion", target=target, fontGeneration=opened["fontGeneration"],
+                        page=0, scale=1, region=dict(x=0, y=0, width=768, height=768))
+        pdf = dict(op="exportPdf", target=target, fontGeneration=opened["fontGeneration"],
+                   firstPage=0, pageCount=1, maxOutputBytes=4 * 1024 * 1024)
+        save = dict(op="exportRecoverySnapshot", target=target, format="hwpx")
+
+        def buffer(command):
+            return worker.copy_buffer(accepted(worker, command))
+
+        def show_marks(show):
+            return accepted(worker, dict(op="setEditorViewMarks", target=target, paragraphMarks=show,
+                                         controlCodes=show, transparentBorders=show))["info"]
+
+        before = buffer(viewport)
+        printed = buffer(pdf)
+        saved = buffer(save)
+        assert show_marks(True) == opened, "view options changed the clean document's edit state"
+        assert buffer(viewport) != before, "the existing raster cache concealed the marks"
+        assert buffer(pdf) == printed, "editor marks appeared in print output"
+        assert buffer(save) == saved, "editor marks changed the saved document"
+
+        selection = dict(anchor=position(), focus=position())
+        editing = accepted(worker, dict(op="beginEdit", target=target, selection=selection))["info"]
+        assert show_marks(False) == editing, "view options changed the editor's selection or history"
+        assert buffer(viewport) == before, "old marked tiles outlived resetting the view"
+
+
+def cached_tile_preview_contract(library):
+    with NativeWorker(library) as worker:
+        assert worker.host.call("capabilities")["cachedTiledPreview"]
+        info = worker.wait(worker.open_bytes(BASIC_TABLE.read_bytes()))["info"]
+        target = {key: info[key] for key in ("documentId", "revision")}
+        wide = dict(x=-0.125, y=20.25, width=620.75, height=275.25)
+        small = dict(wide, width=64.25)
+        render = dict(op="renderTiledRegion", target=target, fontGeneration=info["fontGeneration"],
+                      page=0, scale=0.75, region=wide)
+        preview = dict(render, op="cachedTiledPreview", layoutGeneration=info["layoutGeneration"], scale=2)
+        stats = dict(op="rasterCacheStats", target=target)
+
+        def miss(command):
+            result = accepted(worker, command)
+            assert result["kind"] == "cachedTiledPreview" and result["hit"] is False, result
+            assert "buffer" not in result and "scale" not in result, result
+
+        miss(preview)
+        lower = accepted(worker, render)
+        low_bytes = worker.copy_buffer(lower)
+        miss(dict(preview, scale=render["scale"]))
+        # Only the first tile is available at 1.25. Never combine two grids.
+        higher = accepted(worker, dict(render, scale=1.25, region=small))
+        high_bytes = worker.copy_buffer(higher)
+        before = accepted(worker, stats)["stats"]
+        for region, scale, reference, pixels in ((wide, 0.75, lower, low_bytes),
+                                                  (small, 1.25, higher, high_bytes)):
+            result = accepted(worker, dict(preview, region=region))
+            assert result["kind"] == "cachedTiledPreview" and result["hit"] is True, result
+            assert result["scale"] == scale and result["requestedScale"] == 2 and result["page"] == 0
+            for key in ("documentId", "revision", "fontGeneration", "layoutGeneration", "pixelFormat",
+                        "colorSpace", "originX", "originY", "width", "height", "stride", "byteLength"):
+                assert result[key] == reference[key], (key, result, reference)
+            assert worker.copy_buffer(result) == pixels
+        after = accepted(worker, stats)["stats"]
+        for key in ("tileMisses", "tileReplays", "tileTreeReplays", "retainedBytes", "tileEntries"):
+            assert before[key] == after[key], (key, before, after)
+        assert after["tileHits"] > before["tileHits"]
+        for change in (dict(fontGeneration=info["fontGeneration"] + 1),
+                       dict(layoutGeneration=info["layoutGeneration"] + 1),
+                       dict(target=dict(target, revision=target["revision"] + 1))):
+            stale = worker.wait(worker.submit(dict(preview, **change)))
+            assert not stale["ok"] and "buffer" not in stale, stale
+
+        # A preview cannot supersede an exact render. A newer render retires a queued preview.
+        exact = dict(render, scale=2, region=small)
+        a, b = worker.submit(exact), worker.submit(preview)
+        frame = worker.wait(a)
+        assert frame["kind"] == "frame", frame
+        exact_bytes = worker.copy_buffer(frame)
+        later = worker.wait(b)
+        assert later["ok"] and later["kind"] == "cachedTiledPreview", later
+        if later.get("hit"):
+            worker.copy_buffer(later)
+        a, b = worker.submit(preview), worker.submit(exact)
+        skipped = worker.wait(a)
+        assert skipped["kind"] == "skipped" and "buffer" not in skipped, skipped
+        assert worker.copy_buffer(worker.wait(b)) == exact_bytes
+        request = worker.submit(preview)
+        outcome = worker.cancel(request)
+        completion = worker.wait(request)
+        if outcome == "cancelled":
+            assert completion["kind"] == "cancelled" and "buffer" not in completion, completion
+        else:
+            assert outcome == "tooLate" and completion["kind"] == "cachedTiledPreview", completion
+            if completion["hit"]:
+                worker.copy_buffer(completion)
+        accepted(worker, dict(op="clearCaches", target=target))
+        miss(preview)
+
+    # At scale 1 this is one pixel. The cached grid straddles the x=1 boundary.
+    with NativeWorker(library, {"maxPendingBytes": 4}) as worker:
+        info = accepted(worker, {"op": "new"})["info"]
+        target = {key: info[key] for key in ("documentId", "revision")}
+        render = dict(op="renderTiledRegion", target=target, fontGeneration=info["fontGeneration"],
+                      page=0, scale=0.75, region=dict(x=0, y=0, width=1, height=1))
+        assert len(worker.copy_buffer(accepted(worker, render))) == 4
+        command = dict(render, op="cachedTiledPreview", layoutGeneration=info["layoutGeneration"],
+                       scale=1, region=dict(render["region"], x=1))
+        denied = worker.wait(worker.submit(command))
+        assert not denied["ok"] and denied["code"] == "limitExceeded" and "buffer" not in denied, denied
+        hit = accepted(worker, dict(command, region=render["region"]))
+        assert hit["hit"] and len(worker.copy_buffer(hit)) == 4
+
+
+def guarded_tile_sampling_contract(library):
+    with NativeWorker(library) as worker:
+        assert worker.host.call("capabilities")["workerTileSampling"]
+        info = worker.wait(worker.open_bytes(BASIC_TABLE.read_bytes()))["info"]
+        target = {key: info[key] for key in ("documentId", "revision")}
+        for scale in (1.1, 1.375, 1.6):
+            accepted(worker, {"op": "setRasterCacheLimit", "target": target, "maxBytes": 0})
+            accepted(worker, {"op": "setRasterCacheLimit", "target": target, "maxBytes": 8 * 1024 * 1024})
+            request = dict(op="renderTiledRegion", target=target, fontGeneration=info["fontGeneration"],
+                           page=0, scale=scale, samplingBorder=2,
+                           region=dict(x=0.25 / scale, y=0.25 / scale,
+                                       width=513.5 / scale, height=513.5 / scale))
+            stats_request = dict(op="rasterCacheStats", target=target)
+            before = accepted(worker, stats_request)["stats"]
+            response = accepted(worker, request)
+            guarded = worker.copy_buffer(response)
+            cold = accepted(worker, stats_request)["stats"]
+            assert cold["tileReplays"] - before["tileReplays"] == 1, (before, cold)
+            assert worker.copy_buffer(accepted(worker, request)) == guarded
+            warm = accepted(worker, stats_request)["stats"]
+            assert warm["tileReplays"] == cold["tileReplays"] and warm["tileHits"] - cold["tileHits"] == 1
+            core = dict(request, samplingBorder=0,
+                        region=dict(x=0.25 / scale, y=0.25 / scale,
+                                    width=511.5 / scale, height=511.5 / scale))
+            expected = b"".join(guarded[row * response["stride"]:row * response["stride"] + 512 * 4]
+                                for row in range(512))
+            assert worker.copy_buffer(accepted(worker, core)) == expected, "the owned 512-pixel core changed"
+            del core["samplingBorder"]
+            assert worker.copy_buffer(accepted(worker, core)) == expected, "default tiled rendering changed"
+            for border in (1, 255, -1):
+                try:
+                    worker.submit(dict(request, samplingBorder=border))
+                except NativeCallError:
+                    pass
+                else:
+                    raise AssertionError("unsupported sampling border was accepted")
+            outside = dict(request, region=dict(x=128 / scale, y=0, width=512 / scale, height=512 / scale))
+            rejected = worker.wait(worker.submit(outside))
+            assert not rejected["ok"] and "buffer" not in rejected
+            assert worker.copy_buffer(accepted(worker, request)) == guarded
+
+
 def cell_edit_contract(library):
     with NativeWorker(library) as worker:
         opened = worker.wait(worker.open_bytes(BASIC_TABLE.read_bytes()))
@@ -753,6 +912,10 @@ def run(library):
         sizes = accepted(worker, query)
         assert sizes["kind"] == "pageSizes" and sizes["target"] == target, sizes
         assert sizes["firstPage"] == 0 and sizes["sizes"] == [size["size"]], sizes
+        assert size["size"]["section"] == 0 and size["size"]["sectionCount"] == 1
+        assert worker.supports_page_dimensions
+        legacy = accepted(worker, {"op": "pageDimensions", "target": target, "pageCount": 1})
+        assert legacy["pages"] == [{k: size["size"][k] for k in ("width", "height")}], legacy
         stale = worker.wait(worker.submit(dict(query, target=original)))
         assert not stale["ok"] and stale["code"] == "staleRevision", stale
         for invalid in (dict(query, pageCount=0), dict(query, pageCount=worker.max_page_sizes + 1),
@@ -819,6 +982,9 @@ def run(library):
         pixels = viewer.copy_buffer(frame)
         assert len(pixels) == frame["height"] * frame["stride"]
         viewer.wait_closed()
+    guarded_tile_sampling_contract(library)
+    cached_tile_preview_contract(library)
+    editor_view_marks_contract(library)
     buffer_quota_contract(library)
     viewport_budget_contract(library)
     worker_wait_contract(library)

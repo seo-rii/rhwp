@@ -1,21 +1,30 @@
 //! Table-cell formatting shares the native highlight rectangle and the core's HWP style edits.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::document_core::native_interaction::{legacy_cell_path, NativeTextSelection};
+use crate::document_core::native_interaction::{
+    legacy_cell_path, NativeTextPosition, NativeTextSelection,
+};
+use crate::model::table::TableZone;
 use crate::model::{
     control::Control,
     table::{Cell, Table},
 };
+use crate::native_host::paragraph_style::is_applicable_style;
 use crate::native_host::table_cell_selection::{
     cell_index, resolve_table, same_table, CellRange, SelectedCells,
 };
 use crate::native_host::NativeDocumentSession;
 
-use super::{shape_formatting, DocumentCore, NativeEditOutcome, NativeEditor, NativeHostError};
+use super::{
+    apply_character_runs, changes_character_runs, shape_formatting, validate_character_formatting,
+    Alignment, DocumentCore, NativeCharacterFormatting, NativeEditOutcome, NativeEditor,
+    NativeHostError, NativeParagraphAlignment,
+};
 
 type Properties = Map<String, Value>;
 const EDGES: [&str; 4] = ["borderLeft", "borderRight", "borderTop", "borderBottom"];
@@ -87,6 +96,14 @@ pub(super) struct CellBlock<'a> {
 }
 
 impl<'a> CellBlock<'a> {
+    pub(super) fn resolve(
+        core: &'a DocumentCore,
+        selection: &NativeTextSelection,
+        all: bool,
+    ) -> Result<Self, NativeHostError> {
+        Self::resolve_cells(core, selection, all, &[])
+    }
+
     pub(super) fn resolve_cells(
         core: &'a DocumentCore,
         selection: &NativeTextSelection,
@@ -112,8 +129,7 @@ impl<'a> CellBlock<'a> {
         let section = focus.section as usize;
         let paragraph = focus.paragraph as usize;
         let path = legacy_cell_path(&focus.cell_path);
-        let mut editable =
-            !table.common.locked && selected.cells(table).all(|(_, cell)| !cell.cell_protect());
+        let mut editable = !table.common.locked;
         let mut host = &core.document().sections[section].paragraphs[paragraph];
         for (depth, &(control, cell, _)) in path[..path.len() - 1].iter().enumerate() {
             match &host.controls[control] {
@@ -143,35 +159,6 @@ impl<'a> CellBlock<'a> {
         self.selected.cells(self.table)
     }
 
-    // A merged edge can touch several physical cells. Resolve the logical slots
-    // once for both sparse selections and shared-edge protection.
-    fn neighbor_indices(&self, cell: &Cell, side: usize) -> impl Iterator<Item = usize> + '_ {
-        let (start, span, neighbor, horizontal) = match side {
-            0 => (cell.row, cell.row_span, cell.col.checked_sub(1), false),
-            1 => (
-                cell.row,
-                cell.row_span,
-                cell.col.checked_add(cell.col_span),
-                false,
-            ),
-            2 => (cell.col, cell.col_span, cell.row.checked_sub(1), true),
-            _ => (
-                cell.col,
-                cell.col_span,
-                cell.row.checked_add(cell.row_span),
-                true,
-            ),
-        };
-        (start..start.saturating_add(span)).filter_map(move |slot| {
-            let at = neighbor?;
-            let (row, col) = if horizontal { (at, slot) } else { (slot, at) };
-            if row >= self.table.row_count || col >= self.table.col_count {
-                return None;
-            }
-            self.table.cell_index_at(row, col)
-        })
-    }
-
     fn border_mask(
         &self,
         cell: &Cell,
@@ -187,16 +174,44 @@ impl<'a> CellBlock<'a> {
         }
         let mut masks = [false; 4];
         for (side, mask) in masks.iter_mut().enumerate() {
-            let span = if side >= 2 {
-                cell.col_span
-            } else {
-                cell.row_span
-            } as usize;
-            let covered = self
-                .neighbor_indices(cell, side)
-                .filter(|&index| self.selected.contains(self.table, index))
-                .count();
-            if covered != 0 && covered != span {
+            let horizontal = side >= 2;
+            let from = if horizontal { cell.col } else { cell.row };
+            let to = from
+                + if horizontal {
+                    cell.col_span
+                } else {
+                    cell.row_span
+                };
+            let adjacent = match side {
+                0 => cell.col.checked_sub(1),
+                1 => cell
+                    .col
+                    .checked_add(cell.col_span)
+                    .filter(|&col| col < self.table.col_count),
+                2 => cell.row.checked_sub(1),
+                _ => cell
+                    .row
+                    .checked_add(cell.row_span)
+                    .filter(|&row| row < self.table.row_count),
+            };
+            let mut covered = 0u16;
+            if let Some(adjacent) = adjacent {
+                for slot in from..to {
+                    let (row, col) = if horizontal {
+                        (adjacent, slot)
+                    } else {
+                        (slot, adjacent)
+                    };
+                    if self
+                        .table
+                        .cell_index_at(row, col)
+                        .is_some_and(|index| self.selected.contains(self.table, index))
+                    {
+                        covered += 1;
+                    }
+                }
+            }
+            if covered != 0 && covered != to - from {
                 return Err(NativeHostError::Unsupported(
                     "a partially adjacent merged-cell edge requires per-cell borders".into(),
                 ));
@@ -210,6 +225,31 @@ impl<'a> CellBlock<'a> {
         Ok(masks)
     }
 
+    fn override_base(&self, cell: &Cell, visual: &Properties) -> Option<u16> {
+        if !visual
+            .keys()
+            .any(|key| key != "centerLine" && !EDGES.contains(&key.as_str()))
+        {
+            return None;
+        }
+        // Only an existing override for this very cell owns its four sides.
+        // A larger zone still paints its perimeter underneath.
+        let mut base = None;
+        for zone in &self.table.zones {
+            if zone.border_fill_id > 0 && zone_bounds(self.table, zone).intersects(cell) {
+                base = Some(0);
+                if zone.start_row == cell.row
+                    && zone.end_row == cell.row
+                    && zone.start_col == cell.col
+                    && zone.end_col == cell.col
+                {
+                    return Some(zone.border_fill_id);
+                }
+            }
+        }
+        base
+    }
+
     fn properties(&self, core: &DocumentCore, index: usize) -> Result<Properties, NativeHostError> {
         let raw = core.cell_properties_json(self.table, index, false)?;
         let mut values: Properties =
@@ -219,29 +259,11 @@ impl<'a> CellBlock<'a> {
         // line visible. Reading the complete zone style for every cell would hide
         // mixed interior widths/types whenever the user changes only the background.
         for zone in &self.table.zones {
-            let end = self
-                .table
-                .cell_index_at(zone.end_row, zone.end_col)
-                .and_then(|i| self.table.cells.get(i))
-                .filter(|c| c.row == zone.end_row && c.col == zone.end_col);
-            let bounds = CellRange {
-                top: zone.start_row,
-                left: zone.start_col,
-                bottom: end.map_or(zone.end_row.saturating_add(1), |c| {
-                    c.row.saturating_add(c.row_span.max(1))
-                }),
-                right: end.map_or(zone.end_col.saturating_add(1), |c| {
-                    c.col.saturating_add(c.col_span.max(1))
-                }),
-            };
+            let bounds = zone_bounds(self.table, zone);
             if zone.border_fill_id == 0 || !bounds.intersects(cell) {
                 continue;
             }
-            let rendered: Properties = serde_json::from_str(&format!(
-                "{{{}}}",
-                core.build_border_fill_json_by_id(zone.border_fill_id)
-            ))
-            .map_err(|_| invalid("invalid core cellzone properties"))?;
+            let rendered = zone_properties(core, zone.border_fill_id)?;
             for (key, on_edge) in
                 EDGES
                     .iter()
@@ -536,6 +558,168 @@ pub(in crate::native_host) fn with_batch(
     result
 }
 
+fn zone_properties(core: &DocumentCore, id: u16) -> Result<Properties, NativeHostError> {
+    serde_json::from_str(&format!("{{{}}}", core.build_border_fill_json_by_id(id)))
+        .map_err(|_| invalid("invalid core cellzone properties"))
+}
+
+// The saved end address can designate the origin of a merged cell. Use the
+// same exclusive grid boundary for querying, editing and painting the zone.
+fn zone_bounds(table: &Table, zone: &TableZone) -> CellRange {
+    let end = table
+        .cell_index_at(zone.end_row, zone.end_col)
+        .and_then(|i| table.cells.get(i))
+        .filter(|c| c.row == zone.end_row && c.col == zone.end_col);
+    CellRange {
+        top: zone.start_row,
+        left: zone.start_col,
+        bottom: zone
+            .end_row
+            .saturating_add(end.map_or(1, |c| c.row_span.max(1)))
+            .min(table.row_count),
+        right: zone
+            .end_col
+            .saturating_add(end.map_or(1, |c| c.col_span.max(1)))
+            .min(table.col_count),
+    }
+}
+
+// Opposite sides of adjacent cells cover the same grid line.
+type GridLine = (bool, u16);
+fn edge_span(bounds: CellRange, side: usize) -> (GridLine, Range<u16>) {
+    match side {
+        0 => ((false, bounds.left), bounds.top..bounds.bottom),
+        1 => ((false, bounds.right), bounds.top..bounds.bottom),
+        2 => ((true, bounds.top), bounds.left..bounds.right),
+        _ => ((true, bounds.bottom), bounds.left..bounds.right),
+    }
+}
+
+// A new BorderFill defaults to four solid lines. A sparse overlay must
+// explicitly leave every unspecified edge transparent.
+fn transparent_edges(patch: &mut Properties) {
+    for edge in EDGES {
+        patch
+            .entry(edge)
+            .or_insert_with(|| serde_json::json!({"type": 0}));
+    }
+}
+
+// Cuts may overlap when both cells share a selected edge. No overlap with
+// this zone yields None. Some(empty) removes the whole edge.
+fn remaining_runs(span: Range<u16>, cuts: &[Range<u16>]) -> Option<Vec<Range<u16>>> {
+    let mut from = span.start;
+    let mut kept = Vec::new();
+    for cut in cuts {
+        if cut.start >= span.end {
+            break;
+        }
+        if cut.end <= from {
+            continue;
+        }
+        if cut.start > from {
+            kept.push(from..cut.start);
+        }
+        from = cut.end;
+    }
+    if from == span.start {
+        return None;
+    }
+    if from < span.end {
+        kept.push(from..span.end);
+    }
+    Some(kept)
+}
+
+// A NONE edge cannot erase an earlier zone's line. Keep the fill, diagonals
+// and other sides in the original zone, and retain just the untouched runs
+// of the edited side in border-only strips at the same stacking position.
+fn trim_zone_edges(
+    core: &mut DocumentCore,
+    section: usize,
+    paragraph: usize,
+    path: &[(usize, usize, usize)],
+    mut edits: BTreeMap<GridLine, Vec<Range<u16>>>,
+) -> Result<(), NativeHostError> {
+    if edits.is_empty() {
+        return Ok(());
+    }
+    for spans in edits.values_mut() {
+        spans.sort_unstable_by_key(|span| span.start);
+    }
+    let table = core.resolve_table_mut_by_cell_path(section, paragraph, path)?;
+    let zones: Vec<_> = table
+        .zones
+        .iter()
+        .map(|z| (z.clone(), zone_bounds(table, z)))
+        .collect();
+    let mut result = Vec::with_capacity(zones.len());
+    for (mut zone, bounds) in zones {
+        let mut cleared = Properties::new();
+        for (side, edge) in EDGES.iter().enumerate() {
+            let (line, span) = edge_span(bounds, side);
+            let Some(cuts) = edits.get(&line) else {
+                continue;
+            };
+            let Some(kept) = remaining_runs(span, cuts) else {
+                continue;
+            };
+            let original = zone_properties(core, zone.border_fill_id)?;
+            if original[*edge]["type"] == 0 {
+                continue;
+            }
+            cleared.insert((*edge).into(), serde_json::json!({"type": 0}));
+            if kept.is_empty() {
+                continue;
+            }
+            let mut only_edge = Properties::new();
+            only_edge.insert((*edge).into(), original[*edge].clone());
+            transparent_edges(&mut only_edge);
+            let id = core.create_border_fill_from_json(&Value::Object(only_edge).to_string());
+            for run in kept {
+                let (horizontal, axis) = line;
+                let inside = if matches!(side, 0 | 2) {
+                    axis
+                } else {
+                    axis.saturating_sub(1)
+                };
+                let mut strip = TableZone {
+                    start_row: inside,
+                    end_row: inside,
+                    start_col: run.start,
+                    end_col: run.end - 1,
+                    border_fill_id: id,
+                };
+                if !horizontal {
+                    std::mem::swap(&mut strip.start_row, &mut strip.start_col);
+                    std::mem::swap(&mut strip.end_row, &mut strip.end_col);
+                }
+                let table = core.resolve_table_mut_by_cell_path(section, paragraph, path)?;
+                if edge_span(zone_bounds(table, &strip), side) != (line, run) {
+                    return Err(NativeHostError::Unsupported(
+                        "cannot split a border across a merged cell".into(),
+                    ));
+                }
+                result.push(strip);
+            }
+        }
+        if !cleared.is_empty() {
+            cleared.insert("borderFillId".into(), zone.border_fill_id.into());
+            zone.border_fill_id =
+                core.create_border_fill_from_json(&Value::Object(cleared).to_string());
+        }
+        result.push(zone);
+        if result.len() > usize::from(u16::MAX) {
+            return Err(NativeHostError::LimitExceeded(
+                "table cellzone limit exceeded".into(),
+            ));
+        }
+    }
+    core.resolve_table_mut_by_cell_path(section, paragraph, path)?
+        .zones = result;
+    Ok(())
+}
+
 struct PhysicalPatch {
     index: usize,
     geometry: Properties,
@@ -546,13 +730,83 @@ struct PhysicalPatch {
 }
 
 impl NativeEditor {
-    pub(super) fn format_table_cells(
+    /// 그 칸의 여백·정렬·선·채우기를 다른 칸에 그대로 입힐 수 있는 꼴로 읽는다. 칸 이름과
+    /// 보호처럼 모양이 아닌 속성은 뺀다. 표의 칸이 아니면 없다.
+    pub(in crate::native_host) fn copied_cell_shape(
+        &self,
+        position: &NativeTextPosition,
+    ) -> Result<Option<Properties>, NativeHostError> {
+        let core = self.session().document();
+        if position.cell_path.is_empty() || resolve_table(core, position).is_err() {
+            return Ok(None);
+        }
+        let selection = NativeTextSelection {
+            anchor: position.clone(),
+            focus: position.clone(),
+        };
+        let block = CellBlock::resolve(core, &selection, false)?;
+        let mut values = block.properties(core, cell_index(position)?)?;
+        super::text_shape::drop_invisible(&mut values);
+        if ["diagonalSlash", "diagonalBackSlash"]
+            .iter()
+            .all(|key| values.get(*key).and_then(Value::as_u64).unwrap_or(0) == 0)
+        {
+            for key in ["diagonalLine", "diagonalWidth", "diagonalColor"] {
+                values.remove(key);
+            }
+        }
+        values.retain(|key, value| {
+            let shape = match key.as_str() {
+                "applyInnerMargin" | "verticalAlign" | "textDirection" => true,
+                key => !is_geometry(key) || key.starts_with("padding"),
+            };
+            let mut one = Properties::from_iter([(key.clone(), value.clone())]);
+            shape && validate_patch(&mut one, NativeCellBorderScope::Each).is_ok()
+        });
+        Ok(Some(values))
+    }
+
+    pub(in crate::native_host) fn format_table_cells(
+        &mut self,
+        revision: u64,
+        selection: NativeTextSelection,
+        all: bool,
+        scope: NativeCellBorderScope,
+        changes: Properties,
+        cells: &[u32],
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.format_matching_table_cell_set(
+            revision,
+            selection,
+            all,
+            scope,
+            changes,
+            |_| true,
+            cells,
+        )
+    }
+
+    pub(super) fn format_matching_table_cells(
+        &mut self,
+        revision: u64,
+        selection: NativeTextSelection,
+        all: bool,
+        scope: NativeCellBorderScope,
+        changes: Properties,
+        include: impl Fn(&Cell) -> bool,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.format_matching_table_cell_set(revision, selection, all, scope, changes, include, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn format_matching_table_cell_set(
         &mut self,
         revision: u64,
         selection: NativeTextSelection,
         all: bool,
         scope: NativeCellBorderScope,
         mut changes: Properties,
+        include: impl Fn(&Cell) -> bool,
         cells: &[u32],
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.check_edit_ready(revision)?;
@@ -583,7 +837,7 @@ impl NativeEditor {
         let mut zone = None;
         let mut any_visual_difference = false;
         let mut zone_edges: [Option<Value>; 4] = Default::default();
-        for (index, cell) in block.cells() {
+        for (index, cell) in block.cells().filter(|(_, c)| include(c)) {
             let current = block.properties(core, index)?;
             let mask = block.border_mask(
                 cell,
@@ -594,35 +848,22 @@ impl NativeEditor {
                 },
             )?;
             let mut visual = cell_patch(&current, &appearance, mask);
-            for (side, key) in EDGES.iter().enumerate() {
-                if visual.contains_key(*key)
-                    && block
-                        .neighbor_indices(cell, side)
-                        .any(|index| block.table.cells.get(index).is_some_and(Cell::cell_protect))
-                {
-                    return Err(NativeHostError::Unsupported(
-                        "shared border belongs to a protected neighbor".into(),
-                    ));
-                }
-            }
             any_visual_difference |= !visual.is_empty();
             let cell_zone = if visual.is_empty() || scope == NativeCellBorderScope::AsOne {
                 None
             } else {
                 block
-                    .table
-                    .zones
-                    .iter()
-                    .rev()
-                    .find(|z| {
-                        z.border_fill_id > 0
-                            && z.start_row <= cell.row
-                            && z.end_row >= cell.row
-                            && z.start_col <= cell.col
-                            && z.end_col >= cell.col
-                    })
-                    .map(|z| (cell.row, cell.col, z.border_fill_id))
+                    .override_base(cell, &visual)
+                    .map(|id| (cell.row, cell.col, id))
             };
+            if cell_zone.is_some()
+                && visual.get("fillType").is_some_and(|v| v == "solid")
+                && current["fillType"] == "solid"
+            {
+                for key in ["fillColor", "patternColor", "patternType"] {
+                    visual.entry(key).or_insert_with(|| current[key].clone());
+                }
+            }
             if scope == NativeCellBorderScope::AsOne {
                 // One HWP zone can hold one style per side. If the selected side's
                 // existing widths/types differ, leave that zone edge transparent
@@ -666,9 +907,7 @@ impl NativeEditor {
             // A new zone is an independent layer. Missing border/fill definitions
             // remain transparent so the original physical cell styles keep painting.
             let id = existing.map_or(0, |z| z.border_fill_id);
-            let baseline: Properties =
-                serde_json::from_str(&format!("{{{}}}", core.build_border_fill_json_by_id(id)))
-                    .map_err(|_| invalid("invalid core cellzone style"))?;
+            let baseline = zone_properties(core, id)?;
             let mut patch = cell_patch(&baseline, &appearance, [false; 4]);
             for (edge, desired) in EDGES.iter().zip(zone_edges.into_iter()) {
                 if let Some(desired) = desired {
@@ -686,12 +925,35 @@ impl NativeEditor {
             let diagonal = appearance.contains_key("diagonalSlash")
                 || appearance.contains_key("diagonalBackSlash");
             if !patch.is_empty() && (existing.is_some() || any_visual_difference || diagonal) {
+                if id == 0 {
+                    transparent_edges(&mut patch);
+                }
                 patch.insert("borderFillId".into(), id.into());
                 zone = Some(patch);
             }
         }
         if patches.is_empty() && zone.is_none() {
             return Ok(self.outcome(false, false));
+        }
+        let mut edits = BTreeMap::<GridLine, Vec<Range<u16>>>::new();
+        if !block.table.zones.is_empty() {
+            for patch in &patches {
+                let cell = &block.table.cells[patch.index];
+                let bounds = CellRange {
+                    top: cell.row,
+                    left: cell.col,
+                    bottom: cell.row.saturating_add(cell.row_span),
+                    right: cell.col.saturating_add(cell.col_span),
+                };
+                for (side, edge) in EDGES.iter().enumerate() {
+                    if let Some(value) = patch.appearance.get(*edge) {
+                        if scope != NativeCellBorderScope::AsOne || value["type"] == 0 {
+                            let (line, span) = edge_span(bounds, side);
+                            edits.entry(line).or_default().push(span);
+                        }
+                    }
+                }
+            }
         }
         let CellBlock {
             section,
@@ -726,22 +988,24 @@ impl NativeEditor {
                         )?;
                         if let Some((row, col, base)) = patch.zone {
                             let mut visual = patch.appearance;
-                            visual.insert("borderFillId".into(), base.into());
-                            // Center lines belong to the physical cell. Record other
-                            // sparse changes in the covering layer as well.
-                            visual.remove("centerLine");
-                            if visual.len() > 1 {
-                                core.set_cell_zone_properties_at_path_native(
-                                    section,
-                                    paragraph,
-                                    &path,
-                                    row,
-                                    col,
-                                    row,
-                                    col,
-                                    &Value::Object(visual).to_string(),
-                                )?;
+                            // Edges are now owned by the edited physical cells.
+                            visual.retain(|key, _| {
+                                key != "centerLine" && !EDGES.contains(&key.as_str())
+                            });
+                            if base == 0 {
+                                transparent_edges(&mut visual);
                             }
+                            visual.insert("borderFillId".into(), base.into());
+                            core.set_cell_zone_properties_at_path_native(
+                                section,
+                                paragraph,
+                                &path,
+                                row,
+                                col,
+                                row,
+                                col,
+                                &Value::Object(visual).to_string(),
+                            )?;
                         }
                     }
                 }
@@ -757,6 +1021,7 @@ impl NativeEditor {
                         &Value::Object(patch).to_string(),
                     )?;
                 }
+                trim_zone_edges(core, section, paragraph, &path, edits)?;
                 if core.document().doc_info.border_fills.len() > u16::MAX as usize {
                     return Err(NativeHostError::LimitExceeded(
                         "cell border-fill ID limit exceeded".into(),
@@ -765,6 +1030,107 @@ impl NativeEditor {
                 Ok(())
             })?;
             Ok(caret)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn format_table_cell_text(
+        &mut self,
+        revision: u64,
+        selection: NativeTextSelection,
+        all: bool,
+        mut characters: Option<NativeCharacterFormatting>,
+        alignment: Option<NativeParagraphAlignment>,
+        style_id: Option<u8>,
+        cells: &[u32],
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.check_edit_ready(revision)?;
+        if characters.is_none() && alignment.is_none() && style_id.is_none() {
+            return Err(invalid(
+                "formatTableCellText requires character, paragraph or style properties",
+            ));
+        }
+        if let Some(formatting) = characters.as_mut() {
+            validate_character_formatting(formatting)?;
+        }
+        let core = self.session().document();
+        let block = CellBlock::resolve_cells(core, &selection, all, cells)?;
+        if !block.editable {
+            return Err(NativeHostError::Unsupported(
+                "the table or its container is locked".into(),
+            ));
+        }
+        let info = &core.document().doc_info;
+        if style_id.is_some_and(|id| {
+            !info
+                .styles
+                .get(id as usize)
+                .is_some_and(|s| is_applicable_style(info, s))
+        }) {
+            return Err(invalid("unknown or unavailable paragraph style"));
+        }
+        let mut targets = Vec::new();
+        for (index, cell) in block.cells() {
+            if cell.cell_protect() {
+                return Err(NativeHostError::Unsupported(
+                    "a selected cell is protected".into(),
+                ));
+            }
+            for (para_index, para) in cell.paragraphs.iter().enumerate() {
+                let apply_style = style_id.is_some_and(|id| id != para.style_id);
+                let current_alignment = info
+                    .para_shapes
+                    .get(para.para_shape_id as usize)
+                    .ok_or_else(|| invalid("unknown paragraph shape in selected cells"))?
+                    .alignment;
+                let apply_align = alignment.is_some_and(|value| {
+                    apply_style || Alignment::from(value) != current_alignment
+                });
+                let len = para.char_offsets.len();
+                let apply_char = if let Some(chars) = &characters {
+                    apply_style || changes_character_runs(para, info, &(0..len), chars)?
+                } else {
+                    false
+                };
+                if apply_style || apply_align || apply_char {
+                    let mut position = selection.focus.clone();
+                    let leaf = position.cell_path.last_mut().expect("validated table path");
+                    leaf.cell = index
+                        .try_into()
+                        .map_err(|_| invalid("cell index overflow"))?;
+                    leaf.paragraph = para_index
+                        .try_into()
+                        .map_err(|_| invalid("cell paragraph index overflow"))?;
+                    position.scalar_offset = 0;
+                    position.inline_affinity = 0;
+                    targets.push((position, len, apply_style, apply_align, apply_char));
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Ok(self.outcome(false, false));
+        }
+        let retained = self.selection().clone();
+        let align_json = alignment.map(|value| serde_json::json!({"alignment":value}).to_string());
+        self.edit_explicit_ranges_transaction(revision, move |core| {
+            with_batch(core, |core| {
+                for (position, len, apply_style, apply_align, apply_char) in targets {
+                    let path = legacy_cell_path(&position.cell_path);
+                    let section = position.section as usize;
+                    let para = position.paragraph as usize;
+                    if let Some(id) = style_id.filter(|_| apply_style) {
+                        core.apply_cell_style_by_path_native(section, para, &path, id.into())?;
+                    }
+                    if let Some(json) = align_json.as_ref().filter(|_| apply_align) {
+                        core.apply_para_format_in_cell_by_path(section, para, &path, json)?;
+                    }
+                    if let Some(format) = characters.as_ref().filter(|_| apply_char) {
+                        apply_character_runs(core, &position, 0..len, format)?;
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(retained)
         })
     }
 }

@@ -2244,24 +2244,12 @@ export class CanvasKitLayerRenderer {
   }
 
   private renderPageBackground(canvas: SkCanvas, op: LayerPageBackgroundOp): void {
-    // PageBackgroundNode::render와 같이 이미지가 gradient/solid보다 우선한다.
+    // Native Skia와 같이 도형 채우기 위에 배경 이미지와 테두리를 차례로 그린다.
+    this.drawStyledShape(canvas, op.bbox,
+      { fillColor: op.backgroundColor, pattern: op.pattern },
+      (paint) => canvas.drawRect(this.rect(op.bbox), paint), op.gradient);
     if (op.image) {
       this.renderImage(canvas, this.pageBackgroundImageOp(op));
-    } else if (op.backgroundColor && !op.gradient) {
-      const paint = this.makeFillPaint(op.backgroundColor);
-      canvas.drawRect(this.rect(op.bbox), paint);
-      paint.delete?.();
-    }
-    const gradientShader = op.image ? null : this.makeShapeGradientShader(op.gradient, op.bbox);
-    if (gradientShader) {
-      const paint = this.makeFillPaint('#000000');
-      try {
-        (paint as unknown as { setShader: (shader: unknown) => void }).setShader(gradientShader);
-        canvas.drawRect(this.rect(op.bbox), paint);
-      } finally {
-        (gradientShader as { delete?: () => void }).delete?.();
-        paint.delete?.();
-      }
     }
     if (op.borderColor && (op.borderWidth ?? 0) > 0) {
       const paint = this.makeStrokePaint(op.borderColor, op.borderWidth ?? 1);
@@ -3632,6 +3620,7 @@ export class CanvasKitLayerRenderer {
             candidateGlyphIds.push(signFont.getGlyphIDs(glyphReplayText, codePoints.length)
               .map((id, i) => isPrintableSign(codePoints[i]) ? id : 0));
           }
+          const sourcePoints = op.text.includes('\uf077') ? Array.from(op.text) : null;
           const selectedFontIndices = codePoints.map((codePoint, index) => {
             // 위치/전진은 공통 positions가 소유한다. TAB·공백은 font가 visible gid를 갖고 있어도 글리프 잉크가 아니다.
             if (/^\s$/u.test(codePoint)) return -3;

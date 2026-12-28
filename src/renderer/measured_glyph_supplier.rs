@@ -12,7 +12,7 @@ pub(crate) fn family(style: &TextStyle, text: &str) -> Option<&'static str> {
     family_for_char(style, ch)
 }
 
-fn family_for_char(style: &TextStyle, ch: char) -> Option<&'static str> {
+pub(super) fn family_for_char(style: &TextStyle, ch: char) -> Option<&'static str> {
     // 한컴 2024의 낫표·괄호는 원 글꼴에도 글리프가 있지만 전진과 잉크가 다르다.
     // 최종 측정에서 실제로 공급자를 선택한 경우에만 그리는 글꼴도 바꾼다.
     if !matches!(

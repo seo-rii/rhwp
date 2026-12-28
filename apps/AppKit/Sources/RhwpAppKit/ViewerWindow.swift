@@ -1063,6 +1063,7 @@ final class ViewerWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSM
 
     @objc private func accessibilityOptionsChanged(_ notification: Notification) {
         if NSWorkspace.shared.isVoiceOverEnabled { showTools(nil) }
+        pageView.redrawOverlay()
     }
 
     @objc private func showTools(_ sender: Any?) {

@@ -1,6 +1,7 @@
 //! Native worker가 소유하는 문서·명령 실행과 completion 수명 처리.
 
 use super::*;
+use crate::native_host::form_control::form_edit_selection;
 
 #[path = "background.rs"]
 mod background;
@@ -13,7 +14,41 @@ enum DocumentOwner {
 struct OwnedDocument {
     id: NativeRequestId,
     owner: DocumentOwner,
+    snapshot_origin: Option<NativeSnapshotOrigin>,
 }
+/// Turns the viewer into an editor. The document stays as it was on failure.
+fn begin_edit(
+    owner: &mut Option<OwnedDocument>,
+    selection: NativeTextSelection,
+) -> Result<(), NativeHostError> {
+    let doc = document(owner)?;
+    if matches!(&doc.owner, DocumentOwner::Editor(_)) {
+        return Err(invalid("editor already active"));
+    }
+    doc.finish_layout();
+    let OwnedDocument {
+        id,
+        owner: viewer,
+        snapshot_origin,
+    } = owner.take().expect("validated document");
+    let DocumentOwner::Viewer(session) = viewer else {
+        unreachable!("validated viewer");
+    };
+    let (next, result) = match NativeEditor::try_new(*session, selection) {
+        Ok(editor) => (DocumentOwner::Editor(Box::new(editor)), Ok(())),
+        Err(failed) => {
+            let (session, error) = *failed;
+            (DocumentOwner::Viewer(Box::new(session)), Err(error))
+        }
+    };
+    *owner = Some(OwnedDocument {
+        id,
+        owner: next,
+        snapshot_origin,
+    });
+    result
+}
+
 impl OwnedDocument {
     fn session(&self) -> &NativeDocumentSession {
         match &self.owner {
@@ -133,6 +168,7 @@ fn publish_open(
     let document = owner.insert(OwnedDocument {
         id,
         owner: DocumentOwner::Viewer(Box::new(session)),
+        snapshot_origin: None,
     });
     NativeRuntimeOutput::Info(document.info())
 }
@@ -175,10 +211,12 @@ fn execute(
     shared: &Shared,
     phase: &RequestPhase,
     reservation: &ByteReservation,
-    open_timings: &mut Option<Box<NativeOpenTimings>>,
+    pdf_progress: Option<&NativePdfProgressObserver>,
 ) -> Result<NativeRuntimeOutput, NativeHostError> {
     use NativeRuntimeCommand as C;
     use NativeRuntimeOutput as O;
+    let keep_opening =
+        || !phase.is_cancelled() && shared.lifecycle.load(Ordering::Acquire) == RUNNING;
     match command {
         C::New { replace } => {
             replacement(owner, replace)?;
@@ -186,6 +224,7 @@ fn execute(
             *owner = Some(OwnedDocument {
                 id,
                 owner: DocumentOwner::Viewer(Box::new(session)),
+                snapshot_origin: None,
             });
             Ok(O::Info(document(owner)?.info()))
         }
@@ -196,15 +235,42 @@ fn execute(
             pdf_layout,
         } => {
             replacement(owner, replace)?;
-            // The current document is replaced only after the import succeeds.
-            let (session, timings) = NativeOpenTimings::capture(|| match pdf_layout {
-                Some(layout) => {
-                    NativeDocumentSession::open_pdf_bytes(&bytes, password.as_deref(), layout)
-                }
-                None => NativeDocumentSession::open_bytes(&bytes, password.as_deref()),
-            })?;
-            *open_timings = Some(Box::new(timings));
+            let opened = match pdf_layout {
+                Some(layout) if keep_opening() => Some(NativeDocumentSession::open_pdf_bytes(
+                    &bytes,
+                    password.as_deref(),
+                    layout,
+                )?),
+                Some(_) => None,
+                None => NativeDocumentSession::open_bytes_while(
+                    &bytes,
+                    password.as_deref(),
+                    &keep_opening,
+                )?,
+            };
+            let Some(session) = opened else {
+                return Ok(O::Cancelled);
+            };
             Ok(publish_open(owner, id, session, phase))
+        }
+        C::OpenRecovery { replace, bytes } => {
+            replacement(owner, replace)?;
+            let Some(session) =
+                NativeDocumentSession::open_recovery_bytes_while(&bytes, &keep_opening)?
+            else {
+                return Ok(O::Cancelled);
+            };
+            Ok(publish_open(owner, id, session, phase))
+        }
+        C::OpenDocumentSnapshot { replace, snapshot } => {
+            replacement(owner, replace)?;
+            let session = snapshot.create_session()?;
+            *owner = Some(OwnedDocument {
+                id,
+                owner: DocumentOwner::Viewer(Box::new(session)),
+                snapshot_origin: Some(snapshot.origin()),
+            });
+            Ok(O::Info(document(owner)?.info()))
         }
         C::OpenViewport {
             replace,
@@ -212,29 +278,124 @@ fn execute(
             password,
         } => {
             replacement(owner, replace)?;
-            let (session, timings) = NativeOpenTimings::capture(|| {
+            let session =
                 NativeDocumentSession::open_viewport_bytes(&bytes, password.as_deref(), || {
-                    phase.is_cancelled() || shared.lifecycle.load(Ordering::Acquire) != RUNNING
-                })
-            })?;
+                    !keep_opening()
+                })?;
             let Some(session) = session else {
                 return Ok(O::Cancelled);
             };
-            *open_timings = Some(Box::new(timings));
             Ok(publish_open(owner, id, session, phase))
         }
-        C::OpenRecovery { replace, bytes } => {
-            replacement(owner, replace)?;
-            let session = NativeDocumentSession::open_recovery_bytes(&bytes)?;
-            Ok(publish_open(owner, id, session, phase))
+        C::ExportDocumentSnapshot { target } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.finish_layout();
+            if matches!(&doc.owner, DocumentOwner::Editor(editor) if editor.composition_id().is_some())
+            {
+                return Err(invalid(
+                    "finish composition before taking a document snapshot",
+                ));
+            }
+            let origin = doc.snapshot_origin.unwrap_or(NativeSnapshotOrigin {
+                document_id: doc.id.as_u64(),
+                revision: target.revision,
+                font_generation: doc.session().font_generation(),
+            });
+            let selected = match &doc.owner {
+                DocumentOwner::Editor(editor) => Some(editor.selection().clone()),
+                _ => None,
+            };
+            let snapshot = Arc::new(NativeDocumentSnapshot::capture(
+                doc.session(),
+                origin,
+                selected,
+                doc.snapshot_origin.is_some() && doc.session().revision() != 0,
+            )?);
+            Ok(O::DocumentSnapshot {
+                target,
+                font_generation: doc.session().font_generation(),
+                snapshot,
+            })
+        }
+        C::CommitDocumentSnapshot {
+            target,
+            snapshot,
+            selection,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            if snapshot.origin()
+                != (NativeSnapshotOrigin {
+                    document_id: doc.id.as_u64(),
+                    revision: target.revision,
+                    font_generation: doc.session().font_generation(),
+                })
+            {
+                return Err(invalid("the document snapshot belongs to a different document, revision or font environment"));
+            }
+            if let DocumentOwner::Editor(editor) = &mut doc.owner {
+                return editor
+                    .commit_document_snapshot(target.revision, &snapshot)
+                    .map(O::Edited);
+            }
+            let previous = owner.take().expect("validated document");
+            let DocumentOwner::Viewer(session) = previous.owner else {
+                unreachable!("validated viewer")
+            };
+            let mut editor = match NativeEditor::try_new(*session, selection) {
+                Ok(editor) => editor,
+                Err(failed) => {
+                    let (session, error) = *failed;
+                    *owner = Some(OwnedDocument {
+                        id: previous.id,
+                        owner: DocumentOwner::Viewer(Box::new(session)),
+                        snapshot_origin: previous.snapshot_origin,
+                    });
+                    return Err(error);
+                }
+            };
+            let result = editor.commit_document_snapshot(target.revision, &snapshot);
+            let restored = match result {
+                Ok(outcome) => {
+                    *owner = Some(OwnedDocument {
+                        id: previous.id,
+                        owner: DocumentOwner::Editor(Box::new(editor)),
+                        snapshot_origin: previous.snapshot_origin,
+                    });
+                    return Ok(O::Edited(outcome));
+                }
+                Err(error) => error,
+            };
+            let session = editor
+                .into_session()
+                .unwrap_or_else(|_| unreachable!("fork commit cannot begin composition"));
+            *owner = Some(OwnedDocument {
+                id: previous.id,
+                owner: DocumentOwner::Viewer(Box::new(session)),
+                snapshot_origin: previous.snapshot_origin,
+            });
+            Err(restored)
         }
         C::Info {} => Ok(O::Info(document(owner)?.info())),
         C::ExecuteCommand { target, command } => {
             let doc = document(owner)?;
             doc.check(target)?;
-            doc.editor()?
-                .execute_command(target.revision, command)
-                .map(O::CommandExecuted)
+            // A form control is changed without a caret, so it may be the first edit.
+            if let NativeEditCommand::SetFormControl { form, .. } = &command {
+                if matches!(&doc.owner, DocumentOwner::Viewer(_)) {
+                    doc.finish_layout();
+                    let selection = form_edit_selection(doc.session(), form)?;
+                    begin_edit(owner, selection)?;
+                }
+            }
+            let (result, moved) = document(owner)?
+                .editor()?
+                .execute_command_with_picture(target.revision, command)?;
+            Ok(match moved {
+                Some(address) => O::PictureMoved { result, address },
+                None => O::CommandExecuted(result),
+            })
         }
         C::InsertPicture { target, bytes } => {
             let doc = document(owner)?;
@@ -243,18 +404,23 @@ fn execute(
                 .insert_picture(target.revision, &bytes)
                 .map(O::Edited)
         }
-        C::EditableObjectAt { target, page, x, y } => {
+        C::InsertPictureAt {
+            target,
+            bytes,
+            options,
+        } => {
             let doc = document(owner)?;
             doc.check(target)?;
-            let session = doc.session();
-            let editor_active = matches!(doc.owner, DocumentOwner::Editor(_));
-            let hit = session.editable_object_at(target.revision, page, x, y, editor_active)?;
-            Ok(O::EditableObject {
+            doc.editor()?
+                .insert_picture_at(target.revision, &bytes, options)
+                .map(O::Edited)
+        }
+        C::ShapeObject { target, address } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            Ok(O::ShapeObject {
                 target,
-                font_generation: session.font_generation(),
-                page,
-                object: hit.object,
-                picture_address: hit.picture_address,
+                shape: doc.session().shape_object(target.revision, &address)?,
             })
         }
         C::ExportPictureOriginal {
@@ -272,15 +438,56 @@ fn execute(
             )?;
             Ok(O::PictureOriginal { target, original })
         }
-        C::PictureObjectAt { target, page, x, y } => {
+        C::PictureObjectAt {
+            target,
+            page,
+            x,
+            y,
+            include_shapes,
+            include_equations,
+        } => {
             let doc = document(owner)?;
             doc.check(target)?;
             let session = doc.session();
+            use crate::native_host::picture_object::DrawingObjectHit;
+            let (picture, shape, equation) = if include_shapes || include_equations {
+                match session.drawing_object_at(
+                    target.revision,
+                    page,
+                    x,
+                    y,
+                    include_shapes,
+                    include_equations,
+                )? {
+                    Some(DrawingObjectHit::Picture(picture)) => {
+                        (Some(picture.into_object()), None, None)
+                    }
+                    Some(DrawingObjectHit::Shape(shape)) => (None, Some(shape), None),
+                    Some(DrawingObjectHit::Equation(mut equation)) => {
+                        if equation.editable && matches!(&doc.owner, DocumentOwner::Viewer(_)) {
+                            equation.editable = session
+                                .page_setup(target.revision, None, Some(equation.address.section))?
+                                .start_position
+                                .is_some();
+                        }
+                        (None, None, Some(equation))
+                    }
+                    None => (None, None, None),
+                }
+            } else {
+                (
+                    session.picture_object_at(target.revision, page, x, y)?,
+                    None,
+                    None,
+                )
+            };
             Ok(O::PictureObject {
                 target,
                 font_generation: session.font_generation(),
                 page,
-                picture: session.picture_object_at(target.revision, page, x, y)?,
+                picture,
+                shape,
+                equation,
             })
         }
         C::PictureObject {
@@ -296,6 +503,8 @@ fn execute(
                 font_generation: session.font_generation(),
                 page,
                 picture: session.picture_object(target.revision, page, address)?,
+                shape: None,
+                equation: None,
             })
         }
         C::SelectionFormatting {
@@ -315,6 +524,27 @@ fn execute(
                 formatting,
             })
         }
+        C::DocumentHistory {
+            target,
+            section,
+            start,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            Ok(O::DocumentHistory {
+                target,
+                history: doc
+                    .session()
+                    .document_history(target.revision, section, start)?,
+            })
+        }
+        C::AgentInspect { target, query } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.finish_layout();
+            let report = doc.session().agent_inspect(target.revision, query)?;
+            Ok(O::AgentInspection { target, report })
+        }
         C::ParagraphStyles { target, selection } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -327,6 +557,43 @@ fn execute(
                 paragraph_styles,
             })
         }
+        C::DocumentQuery { target, query } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.finish_layout();
+            let data = doc.session().document_query(target.revision, query)?;
+            Ok(O::DocumentQuery { target, data })
+        }
+        C::HeaderFooter {
+            target,
+            page,
+            is_header,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let header_footer = doc
+                .session()
+                .header_footer(target.revision, page, is_header)?;
+            Ok(O::HeaderFooter {
+                target,
+                header_footer,
+            })
+        }
+        C::Watermark { target, page } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let watermark = doc.session().watermark(target.revision, page)?;
+            Ok(O::Watermark { target, watermark })
+        }
+        C::PageBorderFill { target, page } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let border_fill = doc.session().page_border_fill(target.revision, page)?;
+            Ok(O::PageBorderFill {
+                target,
+                border_fill,
+            })
+        }
         C::PageSetup {
             target,
             page,
@@ -336,6 +603,29 @@ fn execute(
             doc.check(target)?;
             let page_setup = doc.session().page_setup(target.revision, page, section)?;
             Ok(O::PageSetup { target, page_setup })
+        }
+        C::TableResizeEdge {
+            target,
+            font_generation,
+            page,
+            point,
+            tolerance,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let edge = doc.session().table_resize_edge(
+                target.revision,
+                font_generation,
+                page,
+                point,
+                tolerance,
+            )?;
+            Ok(O::TableResizeEdge {
+                target,
+                font_generation,
+                page,
+                edge,
+            })
         }
         C::TableObject {
             target,
@@ -350,6 +640,26 @@ fn execute(
                 font_generation: session.font_generation(),
                 page,
                 table: session.table_object(target.revision, &position, page)?,
+            })
+        }
+        C::TextShape {
+            target,
+            selection,
+            cell_block,
+            cells,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let (values, editable) = doc.editor()?.text_shape_for_cells(
+                target.revision,
+                &selection,
+                cell_block,
+                &cells,
+            )?;
+            Ok(O::TextShape {
+                target,
+                values,
+                editable,
             })
         }
         C::TableCellAppearance {
@@ -442,6 +752,33 @@ fn execute(
                 .apply_ime_edit(target.revision, &expected, edit)
                 .map(O::Edited)
         }
+        C::CopyFragment { target, source } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            if let DocumentOwner::Editor(editor) = &doc.owner {
+                editor.check_edit_ready(target.revision)?;
+            }
+            let (payload, bytes) = doc.session().copy_fragment(target.revision, &source)?;
+            Ok(O::ClipboardFragment {
+                target,
+                payload: compact_clipboard_payload(payload),
+                bytes: bytes.into_boxed_slice(),
+            })
+        }
+        C::RemoveFragment { target, source } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .remove_fragment(target.revision, source)
+                .map(O::Edited)
+        }
+        C::PasteFragment { target, bytes } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .paste_fragment(target.revision, &bytes)
+                .map(O::Edited)
+        }
         C::CopySelection { target } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -467,11 +804,29 @@ fn execute(
                 .paste_text(target.revision, &text)
                 .map(O::Edited)
         }
+        C::PasteTextRange {
+            target,
+            selection,
+            text,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .paste_text_range(target.revision, &selection, &text)
+                .map(O::Edited)
+        }
         C::PasteHtml { target, html } => {
             let doc = document(owner)?;
             doc.check(target)?;
             doc.editor()?
                 .paste_html(target.revision, &html)
+                .map(O::Edited)
+        }
+        C::PasteHtmlObjects { target, html } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .paste_html_objects(target.revision, &html)
                 .map(O::Edited)
         }
         C::PageSize { target, page } => {
@@ -480,6 +835,13 @@ fn execute(
             doc.session()
                 .page_size(page)
                 .map(|size| O::PageSize { target, page, size })
+        }
+        C::PageDimensions { target, page_count } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.finish_layout();
+            let pages = doc.session().page_dimensions(page_count)?;
+            Ok(O::PageDimensions { target, pages })
         }
         C::PageSizes {
             target,
@@ -494,24 +856,50 @@ fn execute(
                 sizes: doc.session().page_sizes(first_page, page_count)?,
             })
         }
-        C::CaretRect { target, position } => {
+        C::CaretRect {
+            target,
+            position,
+            page,
+        } => {
             let doc = document(owner)?;
             doc.check(target)?;
             doc.finish_layout();
             Ok(O::CaretRect {
                 target,
-                caret: Some(doc.session().document().native_caret_rect(&position)?),
+                caret: Some(
+                    doc.session()
+                        .document()
+                        .native_caret_rect_on(&position, page)?,
+                ),
             })
         }
-        C::HitTest { target, page, x, y } => {
+        C::HitTest {
+            target,
+            page,
+            x,
+            y,
+            header_footer,
+            within,
+        } => {
             let doc = document(owner)?;
             doc.check(target)?;
-            Ok(O::HitTest {
-                target,
-                hit: doc.session().document().native_hit_test(page, x, y)?,
-            })
+            let core = doc.session().document();
+            let story = match within {
+                Some(position) => core.native_story_hit_test(&position, page, x, y)?,
+                None if header_footer => core.native_header_footer_hit_test(page, x, y)?,
+                None => None,
+            };
+            let hit = match story {
+                Some(hit) => hit,
+                None => core.native_hit_test(page, x, y)?,
+            };
+            Ok(O::HitTest { target, hit })
         }
-        C::SelectionRects { target, selection } => {
+        C::SelectionRects {
+            target,
+            selection,
+            page,
+        } => {
             let doc = document(owner)?;
             doc.check(target)?;
             doc.finish_layout();
@@ -520,7 +908,7 @@ fn execute(
                 rects: doc
                     .session()
                     .document()
-                    .native_selection_rects(&selection)?,
+                    .native_selection_rects_on(&selection, page)?,
             })
         }
         C::CloseDocument { target } => {
@@ -583,11 +971,52 @@ fn execute(
                 snapshot: Arc::new(snapshot),
             })
         }
+        C::ExportDocumentMarkup {
+            target,
+            format,
+            max_output_bytes,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.finish_layout();
+            if matches!(&doc.owner, DocumentOwner::Editor(editor) if editor.composition_id().is_some())
+            {
+                return Err(NativeHostError::Unsupported(
+                    "complete the active composition before exporting document markup".into(),
+                ));
+            }
+            let is_active =
+                || !phase.is_cancelled() && shared.lifecycle.load(Ordering::Acquire) == RUNNING;
+            let document = doc.session().document();
+            let bytes = match format {
+                NativeMarkupFormat::Docx => document
+                    .export_docx(max_output_bytes, || !is_active())?
+                    .map(Vec::into_boxed_slice),
+                NativeMarkupFormat::Html | NativeMarkupFormat::WordHtml => document
+                    .export_document_markup(
+                        format == NativeMarkupFormat::WordHtml,
+                        max_output_bytes,
+                        is_active,
+                    )?,
+            };
+            Ok(match bytes {
+                Some(bytes) => O::ExportedDocumentMarkup {
+                    target,
+                    format,
+                    bytes,
+                },
+                None => O::Cancelled,
+            })
+        }
         C::ExportPdf {
             target,
             font_generation,
-            first_page,
-            page_count,
+            max_output_bytes,
+            ..
+        }
+        | C::ExportDocumentPdf {
+            target,
+            font_generation,
             max_output_bytes,
         } => {
             let doc = document(owner)?;
@@ -604,20 +1033,87 @@ fn execute(
                         "complete the active composition before exporting PDF".into(),
                     ));
                 }
-                let bytes = doc
-                    .session()
-                    .export_pdf(first_page, page_count, max_output_bytes)?;
-                Ok(O::ExportedPdf {
-                    target,
-                    font_generation,
+                let session = doc.session();
+                let (first_page, page_count, tagged) = if let C::ExportPdf {
                     first_page,
                     page_count,
-                    bytes,
+                    tagged,
+                    ..
+                } = command
+                {
+                    (first_page, page_count, tagged)
+                } else {
+                    (0, session.document().page_count(), false)
+                };
+                let bytes = session.export_pdf(
+                    first_page,
+                    page_count,
+                    tagged,
+                    max_output_bytes,
+                    || !phase.is_cancelled() && shared.lifecycle.load(Ordering::Acquire) == RUNNING,
+                    |completed, total| {
+                        if let Some(progress) = pdf_progress {
+                            progress.report(completed, total);
+                        }
+                    },
+                )?;
+                Ok(match bytes {
+                    Some(bytes) => O::ExportedPdf {
+                        target,
+                        font_generation,
+                        first_page,
+                        page_count,
+                        bytes,
+                    },
+                    None => O::Cancelled,
                 })
             }
             #[cfg(not(feature = "native-skia"))]
             {
-                let _ = (first_page, page_count, max_output_bytes);
+                let _ = (command, max_output_bytes, pdf_progress);
+                Err(NativeHostError::FeatureDisabled)
+            }
+        }
+        C::CachedTiledPreview {
+            target,
+            font_generation,
+            layout_generation,
+            page,
+            region,
+            scale,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let session = doc.session();
+            if session.font_generation() != font_generation
+                || session.layout_generation() != layout_generation
+            {
+                return Err(invalid("stale preview generation"));
+            }
+            #[cfg(feature = "native-skia")]
+            {
+                let preview = session.cached_tiled_preview_cancellable(
+                    page,
+                    region.into(),
+                    scale,
+                    |bytes| reservation.grow_to(bytes),
+                    || {
+                        !phase.is_cancelled()
+                            && shared.lifecycle.load(Ordering::Acquire) == RUNNING
+                            && !shared.superseded(id)
+                    },
+                )?;
+                Ok(O::CachedTiledPreview {
+                    document_id: doc.id,
+                    layout_generation,
+                    page,
+                    requested_scale: scale,
+                    preview,
+                })
+            }
+            #[cfg(not(feature = "native-skia"))]
+            {
+                let _ = (page, region, scale);
                 Err(NativeHostError::FeatureDisabled)
             }
         }
@@ -641,6 +1137,7 @@ fn execute(
             page,
             region,
             scale,
+            ..
         } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -663,12 +1160,16 @@ fn execute(
                     C::RenderPatch { .. } => {
                         session.render_patch_cancellable(page, region, scale, should_continue)
                     }
-                    _ => session.render_tiled_region_cancellable(
+                    C::RenderTiledRegion {
+                        sampling_border, ..
+                    } => session.render_display_tile_cancellable(
                         page,
                         region,
                         scale,
+                        sampling_border,
                         should_continue,
                     ),
+                    _ => unreachable!("render command"),
                 }
             }?;
             // Preserve the synchronous entry points' validation order when
@@ -725,34 +1226,25 @@ fn execute(
                 Err(NativeHostError::FeatureDisabled)
             }
         }
-        C::BeginEdit { target, selection } => {
+        C::SetEditorViewMarks {
+            target,
+            paragraph_marks,
+            control_codes,
+            transparent_borders,
+        } => {
             let doc = document(owner)?;
             doc.check(target)?;
-            if matches!(&doc.owner, DocumentOwner::Editor(_)) {
-                return Err(invalid("editor already active"));
-            }
-            doc.finish_layout();
-            let doc = owner.take().expect("validated document");
-            let DocumentOwner::Viewer(session) = doc.owner else {
-                unreachable!("validated viewer");
+            let session = match &mut doc.owner {
+                DocumentOwner::Viewer(session) => session.as_mut(),
+                DocumentOwner::Editor(editor) => editor.session_mut(),
             };
-            match NativeEditor::try_new(*session, selection) {
-                Ok(editor) => {
-                    *owner = Some(OwnedDocument {
-                        id: doc.id,
-                        owner: DocumentOwner::Editor(Box::new(editor)),
-                    });
-                    Ok(O::Info(document(owner)?.info()))
-                }
-                Err(failed) => {
-                    let (session, error) = *failed;
-                    *owner = Some(OwnedDocument {
-                        id: doc.id,
-                        owner: DocumentOwner::Viewer(Box::new(session)),
-                    });
-                    Err(error)
-                }
-            }
+            session.set_editor_view_marks(paragraph_marks, control_codes, transparent_borders);
+            Ok(O::Info(doc.info()))
+        }
+        C::BeginEdit { target, selection } => {
+            document(owner)?.check(target)?;
+            begin_edit(owner, selection)?;
+            Ok(O::Info(document(owner)?.info()))
         }
         C::SetSelection { target, selection } => {
             let doc = document(owner)?;
@@ -786,6 +1278,13 @@ fn execute(
             doc.check(target)?;
             doc.editor()?
                 .begin_composition(target.revision)
+                .map(O::Edited)
+        }
+        C::BeginOverwriteComposition { target } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .begin_overwrite_composition(target.revision)
                 .map(O::Edited)
         }
         C::UpdateComposition {
@@ -847,11 +1346,9 @@ fn execute(
             }
             // Use the stored document state. Even a prepare followed by cancel
             // would replace a pending user-save checkpoint.
-            let core = doc.session().document();
-            let serialized = match format {
-                NativeSaveFormat::Hwp => core.export_hwp_with_adapter_snapshot_with_report(),
-                NativeSaveFormat::Hwpx => core.export_hwpx_native_with_report(),
-            }?;
+            let serialized = doc
+                .session()
+                .export_recovery_snapshot(target.revision, format)?;
             if serialized.bytes().len() > MAX_DOCUMENT_BYTES {
                 return Err(NativeHostError::LimitExceeded(
                     "runtime recovery snapshot exceeds its reserved byte limit".into(),
@@ -1037,7 +1534,7 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
             break;
         }
         let (request, finished) = match event {
-            WorkerEvent::Command(request) => (request, None),
+            WorkerEvent::Command(request) => (*request, None),
             WorkerEvent::Finished(output) => {
                 let Some(request) = pending.take() else {
                     return false;
@@ -1055,8 +1552,17 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
         let grows_output_reservation = matches!(
             &request.command,
             NativeRuntimeCommand::ExportRenderSnapshot { .. }
+                | NativeRuntimeCommand::DocumentHistory { .. }
+                | NativeRuntimeCommand::AgentInspect { .. }
                 | NativeRuntimeCommand::ParagraphStyles { .. }
+                | NativeRuntimeCommand::TextShape { .. }
+                | NativeRuntimeCommand::PageBorderFill { .. }
+                | NativeRuntimeCommand::HeaderFooter { .. }
+                | NativeRuntimeCommand::Watermark { .. }
                 | NativeRuntimeCommand::TableCellAppearance { .. }
+                | NativeRuntimeCommand::ShapeObject { .. }
+                | NativeRuntimeCommand::PictureObject { .. }
+                | NativeRuntimeCommand::PictureObjectAt { .. }
         );
         let mut open_timings = None;
         let mut result = if let Some(output) = finished {
@@ -1077,15 +1583,29 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
                 NativeRuntimeSkipReason::SupersededRender,
             ))
         } else {
-            execute(
-                &mut owner,
-                request.id,
+            let timed = matches!(
                 request.command,
-                shared,
-                &request.phase,
-                &request.reservation,
-                &mut open_timings,
-            )
+                NativeRuntimeCommand::Open { .. } | NativeRuntimeCommand::OpenViewport { .. }
+            );
+            let execute_request = || {
+                execute(
+                    &mut owner,
+                    request.id,
+                    request.command,
+                    shared,
+                    &request.phase,
+                    &request.reservation,
+                    request.pdf_progress.as_ref(),
+                )
+            };
+            if timed {
+                NativeOpenTimings::capture(execute_request).map(|(output, timings)| {
+                    open_timings = Some(Box::new(timings));
+                    output
+                })
+            } else {
+                execute_request()
+            }
             .map_err(NativeRuntimeFailure::from)
         };
         shared.set_current(owner.as_ref().map(OwnedDocument::stamp));
@@ -1095,25 +1615,52 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
                 .text
                 .capacity()
                 .saturating_add(context.context.selected_text.capacity()),
-            Ok(NativeRuntimeOutput::Frame { frame, .. }) => frame.pixels.bytes.capacity(),
+            Ok(NativeRuntimeOutput::ShapeObject { shape, .. }) => shape.retained_bytes(),
+            Ok(NativeRuntimeOutput::PictureObject {
+                picture, equation, ..
+            }) => picture
+                .as_ref()
+                .map_or(0, |picture| picture.retained_bytes())
+                .saturating_add(
+                    equation
+                        .as_ref()
+                        .map_or(0, |equation| equation.retained_bytes()),
+                ),
+            Ok(NativeRuntimeOutput::ClipboardFragment { bytes, payload, .. }) => bytes
+                .len()
+                .saturating_add(payload.plain_text.capacity())
+                .saturating_add(payload.html.as_ref().map_or(0, String::capacity)),
+            Ok(
+                NativeRuntimeOutput::Frame { frame, .. }
+                | NativeRuntimeOutput::CachedTiledPreview {
+                    preview: Some((_, frame)),
+                    ..
+                },
+            ) => frame.pixels.bytes.capacity(),
             Ok(NativeRuntimeOutput::PageSizes { sizes, .. }) => {
                 std::mem::size_of_val(sizes.as_ref())
             }
             Ok(NativeRuntimeOutput::PictureOriginal { original, .. }) => original.bytes.len(),
             Ok(
                 NativeRuntimeOutput::ExportedPdf { bytes, .. }
+                | NativeRuntimeOutput::ExportedDocumentMarkup { bytes, .. }
                 | NativeRuntimeOutput::RecoverySnapshot { bytes, .. },
             ) => bytes.len(),
-            Ok(NativeRuntimeOutput::EditableObject { object, .. }) => {
-                object.as_ref().map_or(0, |o| o.retained_bytes())
-            }
             Ok(NativeRuntimeOutput::PreparedSave { prepared, .. }) => prepared.bytes.len(),
+            Ok(NativeRuntimeOutput::DocumentSnapshot { snapshot, .. }) => snapshot.retained_bytes(),
             Ok(NativeRuntimeOutput::SelectionRects { rects, .. }) => rects
                 .capacity()
                 .checked_mul(std::mem::size_of::<NativeSelectionRect>())
                 .unwrap_or(usize::MAX),
             Ok(NativeRuntimeOutput::Accessibility { snapshot, .. }) => {
                 accessibility_retained_bytes(snapshot)
+            }
+            Ok(NativeRuntimeOutput::AgentInspection { report, .. }) => report.capacity(),
+            Ok(NativeRuntimeOutput::DocumentHistory { history, .. }) => history.retained_bytes(),
+            Ok(NativeRuntimeOutput::SearchText { result, .. }) => result.retained_bytes(),
+            Ok(NativeRuntimeOutput::TextShape { values, .. }) => values.retained_bytes(),
+            Ok(NativeRuntimeOutput::PageBorderFill { border_fill, .. }) => {
+                border_fill.retained_bytes()
             }
             Ok(NativeRuntimeOutput::TableCellAppearance { appearance, .. }) => {
                 appearance.retained_bytes()
@@ -1138,7 +1685,10 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
                         )
                 })
             }
-            Ok(NativeRuntimeOutput::SearchText { result, .. }) => result.retained_bytes(),
+            Ok(NativeRuntimeOutput::HeaderFooter { header_footer, .. }) => {
+                header_footer.retained_bytes()
+            }
+            Ok(NativeRuntimeOutput::Watermark { watermark, .. }) => watermark.retained_bytes(),
             Ok(NativeRuntimeOutput::ParagraphStyles {
                 paragraph_styles, ..
             }) => paragraph_styles.retained_bytes(),
@@ -1195,4 +1745,98 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_open_observes_cancellation_after_parsing() {
+        let bytes = include_bytes!("../../../saved/blank2010.hwp");
+        let checkpoints = std::cell::Cell::new(0);
+        let candidate = NativeDocumentSession::open_bytes_while(bytes, None, &|| {
+            let seen = checkpoints.get() + 1;
+            checkpoints.set(seen);
+            // Continue through parsing and stop inside Core initialization.
+            seen < 5
+        })
+        .unwrap();
+        assert!(candidate.is_none());
+        assert_eq!(checkpoints.get(), 5);
+        let complete = NativeDocumentSession::open_bytes(bytes, None).unwrap();
+        assert_eq!(complete.document().page_count(), 1);
+    }
+
+    #[test]
+    fn claimed_open_and_recovery_cancel_only_before_owner_publication() {
+        let mut original = NativeDocumentSession::new_blank().unwrap();
+        let bytes = original
+            .prepare_save(NativeSaveFormat::Hwpx)
+            .unwrap()
+            .bytes()
+            .to_vec();
+        let mut owner = Some(OwnedDocument {
+            id: NativeRequestId::from_raw(0),
+            owner: DocumentOwner::Viewer(Box::new(original)),
+            snapshot_origin: None,
+        });
+        let mut runtime = NativeRuntime::spawn(NativeRuntimeConfig::default()).unwrap();
+        // Drive the real request while controlling exactly when the host
+        // cancels. The background worker remains idle on its own receiver.
+        let (sender, requests) = mpsc::sync_channel(1);
+        let _idle_sender = runtime.sender.replace(Arc::new(sender));
+        for recovery in [false, true] {
+            for cancel_before_publish in [true, false] {
+                let before = owner.as_ref().unwrap().info();
+                let replace = Some(before.target());
+                // A cancelled request must return before parsing even invalid input.
+                let bytes = if cancel_before_publish {
+                    vec![0]
+                } else {
+                    bytes.clone()
+                };
+                let command = if recovery {
+                    NativeRuntimeCommand::OpenRecovery { replace, bytes }
+                } else {
+                    NativeRuntimeCommand::Open {
+                        replace,
+                        bytes,
+                        password: None,
+                        pdf_layout: None,
+                    }
+                };
+                let id = runtime.try_submit(command).unwrap();
+                let WorkerEvent::Command(request) = requests.recv().unwrap() else {
+                    panic!("expected command")
+                };
+                assert!(request.phase.try_claim());
+                if cancel_before_publish {
+                    assert_eq!(runtime.cancel(id), NativeRuntimeCancelOutcome::Cancelled);
+                }
+                let output = execute(
+                    &mut owner,
+                    id,
+                    request.command,
+                    &runtime.shared,
+                    &request.phase,
+                    &request.reservation,
+                    None,
+                )
+                .unwrap();
+                let after = owner.as_ref().unwrap().info();
+                if cancel_before_publish {
+                    assert!(matches!(output, NativeRuntimeOutput::Cancelled));
+                    assert_eq!(after, before);
+                } else {
+                    assert!(request.phase.is_publishing());
+                    assert_eq!(runtime.cancel(id), NativeRuntimeCancelOutcome::TooLate);
+                    assert!(matches!(output, NativeRuntimeOutput::Info(info) if info == after));
+                    assert_eq!(after.document_id, id);
+                    assert_eq!(after.dirty, recovery);
+                }
+                runtime.in_flight.remove(&id);
+            }
+        }
+    }
 }

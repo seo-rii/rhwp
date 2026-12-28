@@ -2378,6 +2378,8 @@ dependencies = [
  "rhwp-codec-resource",
  "serde",
  "serde_json",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

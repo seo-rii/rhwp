@@ -21,7 +21,8 @@ let package = Package(
         ),
         .target(
             name: "Rhwp",
-            dependencies: ["CRhwpNative"]
+            dependencies: ["CRhwpNative"],
+            resources: [.embedInCode("Resources/editing-actions.json")]
         ),
         .testTarget(
             name: "RhwpTests",

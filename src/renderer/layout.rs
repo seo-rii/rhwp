@@ -1457,7 +1457,30 @@ pub(crate) fn stored_leading_topbottom_advance(
 /// 상한은 Task #1811 과 같은 계약이다 — 쪽-상대 증거인 `vpos ≤ spacing_before` 만 쓰고
 /// 누적축 인코딩(`vpos ≫ spacing_before`)은 쪽-상대 증거가 아니므로 종전대로 버린다.
 /// 합성 사다리(`TAG_IMPLEMENTATION_PROPERTY`)도 증거가 아니다.
-fn tac_column_top_stored_vpos_px(para: &Paragraph, spacing_before: f64, dpi: f64) -> Option<f64> {
+fn tac_column_top_before_px(
+    para: &Paragraph,
+    spacing_before: f64,
+    dpi: f64,
+    profile: crate::model::provenance::LayoutCompatibilityProfile,
+) -> Option<f64> {
+    // 구역 첫 문단이 저장 줄 없는 글자 취급 표 하나면 조판은 문단 앞 간격을
+    // 표와 함께 예약한다. 합성 줄의 vpos가 아닌 문단 모양에서 그 몫만 가져온다.
+    // 단순한 쪽 이월과 저장 vpos가 0인 원본은 이 경로에 포함하지 않는다.
+    if profile.hwpx_stored_layout()
+        && !profile.session_edited()
+        && spacing_before > 0.0
+        && para.line_segs.len() <= 1
+        && crate::renderer::para_has_no_stored_line_segs(para)
+        && !para.stored_text_partition_is_dirty()
+        && !para.cell_format_vpos_dirty
+        && !para_has_non_whitespace_text(para)
+        && matches!(para.controls.split_last(), Some((Control::Table(table), prefix))
+            if table.common.treat_as_char
+                && table.common.text_wrap == crate::model::shape::TextWrap::TopAndBottom
+                && crate::renderer::controls_mark_section_start(prefix))
+    {
+        return Some(spacing_before);
+    }
     let seg = para.line_segs.first()?;
     if seg.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0 {
         return None;
@@ -4356,6 +4379,7 @@ pub struct LayoutEngine {
     /// HWPX visibility SHOW_FIRST). (border, fill) 순. 기본 (false, false) =
     /// 제한 없음 — 전 쪽 적용(한글 실측: 156494214 테두리 3/3쪽).
     page_border_fill_first_page_only: std::cell::Cell<(bool, bool)>,
+    page_border_fill_hide_first: std::cell::Cell<(bool, bool)>,
     /// 파일 이름 (머리말/꼬리말 필드 치환용)
     file_name: std::cell::RefCell<String>,
     /// 문단 테두리/배경 범위 수집
@@ -4721,10 +4745,10 @@ pub(crate) use text_measurement::{
     is_hancom2024_hcr_supplied_glyph, is_hancom_print_glyph_zero, is_ideographic_variation_pair,
     is_ideographic_variation_selector, is_orphan_ideographic_variation_selector,
     kopub_declared_space_em, kopub_space_advance_em, line_break_text_width,
-    resolved_letter_spacing, resolved_to_text_style, split_into_clusters,
-    trace_char_width_decisions, try_resolved_to_text_style, verified_source_projection_face,
-    verified_source_projection_text, verified_source_projection_text_with_fallback,
-    CharWidthDecision,
+    printed_pictograph_fallback, resolved_letter_spacing, resolved_to_text_style,
+    split_into_clusters, trace_char_width_decisions, try_resolved_to_text_style,
+    verified_source_projection_face, verified_source_projection_text,
+    verified_source_projection_text_with_fallback, CharWidthDecision,
 };
 // [#6060] forces_halfwidth_cjk_quote 는 통합 테스트
 // (tests/cases/issue_6060_cjk_quote_paint_measure_parity.rs) 에서 측정-페인트 정합을
@@ -4796,6 +4820,7 @@ impl LayoutEngine {
             current_page_number: std::cell::Cell::new(0),
             current_page_is_section_first: std::cell::Cell::new(true),
             page_border_fill_first_page_only: std::cell::Cell::new((false, false)),
+            page_border_fill_hide_first: std::cell::Cell::new((false, false)),
             file_name: std::cell::RefCell::new(String::new()),
             para_border_ranges: std::cell::RefCell::new(Vec::new()),
             paragraph_spacing_consumed: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -5013,38 +5038,37 @@ impl LayoutEngine {
         table: &'a crate::model::table::Table,
         row: usize,
     ) -> impl Iterator<Item = &'a crate::model::table::Cell> {
-        let indices = self.table_row_index_cache.lookup(table).map_or_else(
-            || {
-                table
-                    .cells
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, cell)| usize::from(cell.row) == row)
-                    .map(|(index, _)| index)
-                    .collect::<Vec<_>>()
-            },
-            |rows| rows.starting(row).to_vec(),
-        );
-        indices.into_iter().map(move |index| &table.cells[index])
+        let rows = self.table_row_index_cache.lookup(table);
+        let count = rows
+            .as_ref()
+            .map_or(table.cells.len(), |index| index.starting(row).len());
+        (0..count).filter_map(move |slot| {
+            if let Some(index) = &rows {
+                Some(&table.cells[index.starting(row)[slot]])
+            } else {
+                let cell = &table.cells[slot];
+                (usize::from(cell.row) == row).then_some(cell)
+            }
+        })
     }
 
     pub(crate) fn spanning_cells<'a>(
         &self,
         table: &'a crate::model::table::Table,
     ) -> impl Iterator<Item = &'a crate::model::table::Cell> {
-        let indices = self.table_row_index_cache.lookup(table).map_or_else(
-            || {
-                table
-                    .cells
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, cell)| cell.row_span > 1)
-                    .map(|(index, _)| index)
-                    .collect::<Vec<_>>()
-            },
-            |rows| rows.spanning().to_vec(),
-        );
-        indices.into_iter().map(move |index| &table.cells[index])
+        // Keep the index guard alive without cloning the span list for each row.
+        let rows = self.table_row_index_cache.lookup(table);
+        let count = rows
+            .as_ref()
+            .map_or(table.cells.len(), |index| index.spanning().len());
+        (0..count).filter_map(move |slot| {
+            if let Some(index) = &rows {
+                Some(&table.cells[index.spanning()[slot]])
+            } else {
+                let cell = &table.cells[slot];
+                (cell.row_span > 1).then_some(cell)
+            }
+        })
     }
 
     fn indexed_row_cut_cell_order(
@@ -5168,6 +5192,31 @@ impl LayoutEngine {
         slot: crate::renderer::kerning::ExactFontSlot,
     ) -> Option<&crate::renderer::kerning::ExactFontSourceHandle> {
         self.exact_font_sources.handle_for_slot(slot)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn native_font_inputs(
+        &self,
+    ) -> (
+        crate::renderer::kerning::ExactFontSourceRegistry,
+        crate::renderer::shaping_context::HorizontalShapingInstanceRequestRegistry,
+        f64,
+    ) {
+        (
+            self.exact_font_sources.clone(),
+            self.horizontal_shaping_instance_requests.clone(),
+            self.dpi,
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn restore_native_font_inputs(
+        &mut self,
+        sources: crate::renderer::kerning::ExactFontSourceRegistry,
+        requests: crate::renderer::shaping_context::HorizontalShapingInstanceRequestRegistry,
+    ) {
+        self.exact_font_sources = sources;
+        self.horizontal_shaping_instance_requests = requests;
     }
 
     pub(crate) fn exact_font_source_session(
@@ -5925,6 +5974,18 @@ impl LayoutEngine {
     /// `current_page_is_section_first` 가 아닐 때 해당 쪽 테두리/배경을 그리지 않는다.
     pub fn set_page_border_fill_first_page_only(&self, border: bool, fill: bool) {
         self.page_border_fill_first_page_only.set((border, fill));
+    }
+
+    pub(crate) fn set_page_border_fill_hide_first(&self, border: bool, fill: bool) {
+        self.page_border_fill_hide_first.set((border, fill));
+    }
+
+    fn hidden_page_border_fill(&self) -> (bool, bool) {
+        if self.current_page_is_section_first.get() {
+            self.page_border_fill_hide_first.get()
+        } else {
+            self.page_border_fill_first_page_only.get()
+        }
     }
 
     /// 파일 이름을 설정한다 (머리말/꼬리말 필드 치환용).
@@ -6744,9 +6805,7 @@ impl LayoutEngine {
         // [#5717] 구역정의 bit9(첫 쪽에만 배경)가 켜진 구역에서는 첫 쪽이 아니면
         // 커스텀 채우기 전체를 hide_fill 과 동일하게 억제한다(흰 종이 바탕 유지).
         // 성북구 실측: 한글은 남색 배경을 1쪽에만 칠한다 — rhwp 는 172쪽 전부였다.
-        let hide_fill = hide_fill
-            || (self.page_border_fill_first_page_only.get().1
-                && !self.current_page_is_section_first.get());
+        let hide_fill = hide_fill || self.hidden_page_border_fill().1;
         let (page_bg_color, page_bg_gradient, page_bg_image) = if hide_fill {
             (Some(0x00FFFFFF), None, None)
         } else if let Some(pbf) = page_border_fill {
@@ -6791,6 +6850,15 @@ impl LayoutEngine {
                 .unwrap_or(0)
         };
         let bg_bbox = match fill_area {
+            2 if page_border_fill.is_some() => {
+                let bounds = page_border_rect(page_border_fill.unwrap(), layout, self.dpi);
+                BoundingBox::new(
+                    bounds.x,
+                    bounds.y,
+                    bounds.width.max(0.0),
+                    bounds.height.max(0.0),
+                )
+            }
             1 => BoundingBox::new(
                 layout.body_area.x,
                 layout.body_area.y,
@@ -6805,6 +6873,14 @@ impl LayoutEngine {
             bg_id,
             RenderNodeType::PageBackground(PageBackgroundNode {
                 background_color: page_bg_color,
+                pattern: if hide_fill {
+                    None
+                } else {
+                    page_border_fill
+                        .and_then(|fill| fill.border_fill_id.checked_sub(1))
+                        .and_then(|id| styles.border_styles.get(usize::from(id)))
+                        .and_then(|style| style.pattern)
+                },
                 border_color: None,
                 border_width: 0.0,
                 gradient: page_bg_gradient,
@@ -6916,9 +6992,7 @@ impl LayoutEngine {
         // [#5717] 구역정의 bit8(첫 쪽에만 테두리)가 켜진 구역에서는 첫 쪽이 아니면
         // 쪽 테두리를 그리지 않는다. 꺼진 문서(코퍼스 [X,1,1] 테두리 11건)는 한글도
         // 전 쪽에 그리므로 현행 유지.
-        if self.page_border_fill_first_page_only.get().0
-            && !self.current_page_is_section_first.get()
-        {
+        if self.hidden_page_border_fill().0 {
             return;
         }
         if let Some(pbf) = page_border_fill.filter(|p| p.border_fill_id > 0) {
@@ -7114,7 +7188,7 @@ impl LayoutEngine {
                             });
                             let target_node = temp_parent.as_mut().unwrap_or(&mut mp_node);
                             match ctrl {
-                                Control::Shape(_) | Control::Equation(_) => {
+                                Control::Shape(_) | Control::Equation(_) | Control::Form(_) => {
                                     // [바탕쪽 col_area] 바탕쪽에는 단(column)·문단 흐름이
                                     // 없다. `Para`/`Column` 기준 가로 위치는 물리 용지가
                                     // 아니라 본문 텍스트 영역을 기준으로 해석해야 한다
@@ -7269,9 +7343,14 @@ impl LayoutEngine {
                     }
                     // 글이 있는 문단과 빈 문단은 글 영역에 vpos 기준으로 놓는다. 개체만 든 문단은
                     // 글을 그리지 않고, 글자처럼 취급한 개체가 든 문단은 위 개체 배치가 맡는다.
+                    // 글자처럼 취급한 양식은 글줄만 그리므로 글 배치에 맡긴다.
                     let lays_text = if has_controls {
-                        !para.text.is_empty()
-                            && !para.controls.iter().any(Control::is_treat_as_char_object)
+                        let mut inline = (para.controls.iter())
+                            .filter(|control| control.is_treat_as_char_object())
+                            .peekable();
+                        let has_inline = inline.peek().is_some();
+                        let only_forms = inline.all(|control| matches!(control, Control::Form(_)));
+                        only_forms && (has_inline || !para.text.is_empty())
                     } else {
                         true
                     };
@@ -10633,10 +10712,10 @@ impl LayoutEngine {
             if hcursor.min_flow_floor > f64::MIN {
                 // 공통 저장 경계가 확정한 위 간격 뒤의 글줄 시작을 보호한다.
                 // 실제 표 바닥은 유지하며 논리 문단 상단만 간격 앞에 둘 수 있다.
-                let saved_empty_slot = y_before_vpos_adjust < hcursor.min_flow_floor
-                    && self.profile.get().hwp5_stored_pagination_layout()
+                let saved_advance = y_before_vpos_adjust < hcursor.min_flow_floor
                     && !self.profile.get().session_edited()
-                    && matches!(item, PageItem::FullParagraph { .. })
+                    && (self.profile.get().hwp5_stored_pagination_layout()
+                        || self.profile.get().hwpx_stored_layout())
                     && (|| {
                         let PageItem::Table {
                             para_index,
@@ -10654,7 +10733,36 @@ impl LayoutEngine {
                             .inline_placements
                             .get(&(*para_index, *control_index))?
                             .advance_end?;
+                        if para_index.checked_add(1) != Some(item_para)
+                            || !table.common.treat_as_char
+                            || (col_area.y + end - y_before_vpos_adjust).abs() > self.dpi / 7200.0
+                        {
+                            return None;
+                        }
                         let para = paragraphs.get(item_para)?;
+                        if let PageItem::Table {
+                            control_index: next,
+                            ..
+                        } = item
+                        {
+                            // 저장 글줄이 확인한 표 사이의 음수 전진을 그대로 소비한다.
+                            return super::height_cursor::stored_inline_table_boundary(
+                                paragraphs.get(*para_index)?,
+                                *control_index,
+                                para,
+                                *next,
+                                super::px_to_hwpunit(
+                                    hcursor.min_flow_floor - y_before_vpos_adjust,
+                                    self.dpi,
+                                ),
+                            )
+                            .then_some(());
+                        }
+                        if !self.profile.get().hwp5_stored_pagination_layout()
+                            || !matches!(item, PageItem::FullParagraph { .. })
+                        {
+                            return None;
+                        }
                         let [line] = para.line_segs.as_slice() else {
                             return None;
                         };
@@ -10671,10 +10779,7 @@ impl LayoutEngine {
                                     || border.gradient.is_some()
                                     || border.image_fill.is_some()
                             });
-                        (para_index.checked_add(1) == Some(item_para)
-                            && table.common.treat_as_char
-                            && !table.common.affect_line_spacing
-                            && (col_area.y + end - y_before_vpos_adjust).abs() <= self.dpi / 7200.0
+                        (!table.common.affect_line_spacing
                             && para.text.is_empty()
                             && para.controls.is_empty()
                             && !para.stored_text_partition_is_dirty()
@@ -10688,9 +10793,9 @@ impl LayoutEngine {
                             .then_some(())
                     })()
                     .is_some();
-                // 저장 TAC 전진에 붙은, 칠할 내용이 없는 0전진 줄은 상자 안에서 시작할 수 있다.
+                // 표 사이의 음수 전진과 빈 0전진 줄은 저장 원점을 쓴다.
                 // 실제 표의 하한은 다음 가시 문단에도 남긴다.
-                let guard = if saved_empty_slot {
+                let guard = if saved_advance {
                     y_before_vpos_adjust
                 } else {
                     y_before_vpos_adjust.max(hcursor.min_flow_floor)
@@ -13000,7 +13105,7 @@ impl LayoutEngine {
                 .get()
                 .hwp5_stored_pagination_layout()
                 || self.profile.get().hwpx_stored_layout())
-                && !self.profile.get().session_edited()
+                && !self.profile.get().uses_edited_body_rows()
                 && hcursor.vpos_page_base.is_some()
                 && matches!(item, PageItem::Table { para_index, control_index }
                 if matches!(
@@ -15502,9 +15607,22 @@ impl LayoutEngine {
             } else {
                 None
             };
+            // [#8040] 첫 편집 뒤 세로 점유를 다시 확인한 표도 단독 저장 줄이면
+            // 열 때와 같은 문단 정렬을 쓴다. 쪽 번호 위치 같은 설정은 줄 폭을 쓰지 않는다.
+            let keep_paragraph_alignment = inline_placement.is_some()
+                && self.profile.get().uses_edited_body_rows()
+                && t.caption.is_none()
+                && matches!(para.line_segs.as_slice(), [line]
+                    if line.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0)
+                && para
+                    .controls
+                    .iter()
+                    .enumerate()
+                    .all(|(i, control)| i == control_index || !control.is_logical_inline());
             let tbl_inline_x = inline_placement
                 .filter(|placement| {
-                    placement.resolved_x || placement.stored_horizontal_pen.is_some()
+                    placement.resolved_x
+                        || (placement.stored_horizontal_pen.is_some() && !keep_paragraph_alignment)
                 })
                 .map(|placement| {
                     col_area.x
@@ -16274,8 +16392,13 @@ impl LayoutEngine {
                     {
                         let spacing_before = para_style.map(|st| st.spacing_before).unwrap_or(0.0);
                         table_y_start
-                            + tac_column_top_stored_vpos_px(para, spacing_before, self.dpi)
-                                .unwrap_or(0.0)
+                            + tac_column_top_before_px(
+                                para,
+                                spacing_before,
+                                self.dpi,
+                                self.profile.get(),
+                            )
+                            .unwrap_or(0.0)
                     } else {
                         table_y_start
                     };

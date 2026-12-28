@@ -5,8 +5,9 @@
 완성한 파일은 같은 바인딩을 사용하는 데스크톱 편집기에서 확인할 수 있습니다.
 
 Flutter UI에서 기존 rhwp Native worker C ABI를 호출하는 범위가 제한된 참조 편집기다.
-HWP/HWPX 열기·편집·저장, IME·선택·caret·undo/redo, 다중 페이지 탐색과 CPU 표시를 연결한다.
-Android 터치 뷰는 사용 가능한 Skia GPU 렌더러를 자동 선택하고, 네이티브 Bitmap·이미지 출력으로 대체할 수 있다. 데스크톱은 선택적으로 Native GPU viewport를 사용한다. 브라우저·WASM·platform channel의 대형 픽셀 JSON을
+HWP/HWPX 열기·편집·저장, IME·선택·caret·undo/redo, [편집 메뉴](#편집-메뉴), 다중 페이지 탐색과
+CPU 표시를 연결하며
+선택적으로 Native GPU viewport를 사용한다. 브라우저·WASM·platform channel의 대형 픽셀 JSON을
 사용하지 않는다. 각 경로의 상한과 실행 절차는 아래 입력·다중 페이지·GPU 및 실행 번들 문서를 따른다.
 제품용 전체 UI와 실물 OS IME·접근성·GPU/hardware qualification은 별도 범위다.
 
@@ -57,12 +58,12 @@ flutter test --concurrency=1
 Linux의 dispatcher 파일은 `.so`, macOS는 `.dylib`, Windows는 `.dll`이다. Windows 빌드는 C11을 지원하는
 Visual Studio 개발 셸에서 실행한다. 실제 검증한 OS·SDK와 source SHA는 PR 검증 기록을 따른다.
 
-`example/lib/main.dart`는 HWP/HWPX 파일 열기·편집·저장과 bounded 다중 페이지 viewport를 연결한다.
+`example/lib/main.dart`는 HWP/HWPX 파일 열기·편집·저장, 편집 메뉴, 그림 넣기, HTML·Word 내보내기와
+bounded 다중 페이지 viewport를 연결한다.
 기본 CPU 경로와 선택적 GPU 경로의 실행·fallback 절차는 [실행 번들 가이드](RUNTIME_BUNDLE.md)를 따른다.
 페이지 metadata는 최대 256개, 한 번에 보이는 영역은 최대 4쪽이며 큰 요청은 명시적으로 거절한다.
-서식 도구 등 제품용 전체 데스크톱 UI는 별도 범위다.
-아래 명령은 개발용 runner를 직접 만들어 디버깅하는 경우에만 별도 작업 사본에서 사용한다.
-기본 실행 경로인 [참조 앱 빌드](RUNTIME_BUNDLE.md#기존-참조앱-빌드와-실행)는 원본 디렉터리에 runner를 생성하지 않는다.
+파일 고르기 창, 찾기 창 등 제품용 전체 데스크톱 UI는 별도 범위다.
+표준 Flutter desktop runner가 없는 checkout에서는 example에 필요한 runner를 먼저 생성한다.
 
 ```bash
 cd example
@@ -116,12 +117,14 @@ Flutter DeltaTextInputClient의 UTF-16 문맥은 Native `imeEditContext`/`applyI
 여러 줄 입력의 줄바꿈 action은 이미 전달된 줄바꿈을 중복 삽입하지 않는다. 새 입력에 섞인 다른 C0·C1 제어 문자는 건너뛰고 나머지 글자와 선택 위치를 유지한다.
 Escape는 현재 조합을 취소한다. 조합 중 Undo도 조합만 취소한다.
 
-같은 완료 info의 직전 IME 문맥을 재사용하고, delta마다 변경 후 문맥을 한 번 읽는다.
-Native는 각 편집 직전에 revision, 글꼴 세대, 선택과 조합을 포함한 전체 문맥을 다시 확인한다.
-선택 범위가 비어 있으면 caret 좌표만 조회한다. 입력과 그에 딸린 info는 요청을 제출한 직후
-완료를 확인한다. 본문 접근성 스냅샷은 caret이 갱신된 뒤 입력이 잠시 멈추면 한 번 갱신한다.
-
-키 이동·grapheme 삭제·문단 분리·undo/redo·plain-text clipboard는 Native 명령을 사용한다.
+키 이동·grapheme 삭제·문단 분리·undo/redo·clipboard는 Native 명령을 사용한다.
+Ctrl+화살표·Backspace·Delete는 낱말 단위로, Ctrl+Home/End는 문서 처음과 끝으로 움직인다.
+Tab은 셀 안에서 다음 셀로 가고 본문에서는 탭을 넣으며, Shift+Enter는 문단을 나누지 않고 줄을 바꾼다.
+두 번 누르면 낱말을, 세 번 누르면 문장을 고른다.
+표·그림·머리말·스타일처럼 화면이 따로 없는 편집은 `NativeDocument.request('executeCommand', …)`로 보내고,
+창에 채울 값은 `documentQuery`와 `textShape`로 읽는다. 명령과 조회의 목록은
+[바인딩 안내](../README.md)에 있다. 표와 그림이 든 글은 `copyFragment`와 `pasteFragment`로 옮기고, 다른 앱에서
+복사한 HTML은 `pasteHtmlObjects`로 넣는다. 시스템 클립보드에서 HTML을 읽는 일은 앱이 맡는다.
 AltGr를 Ctrl 단축키로 취급하지 않는다. 드래그 hit-test는 하나만 진행하고 다음 위치를 합친다.
 본문 편집 위치가 없는 개체·글상자를 누르면 원래 선택과 IME를 유지한다. 좌표는 그림 속성처럼
 개체를 처리하는 앱 기능에 전달한다. 텍스트를 누르거나 유효한 범위를 드래그하면 Native 선택을 갱신한다.
@@ -143,8 +146,11 @@ Unicode scalar 위치로 변환하며 역방향 선택도 유지한다.
 
 `NativePagedDocumentView`는 `editable` 값과 관계없이 화면에 보이는 쪽의 문단과 표 셀을 Semantics 트리에
 제공한다. `NativePageSemantics`가 `accessibilityPageTextRanges`를 지원하는 Native에서 쪽별로 128개 노드,
-64 KiB씩 최대 16번 이어 읽는다. 한도에 걸려 남은 글이 있거나 한 노드가 잘리면 일부만 제공됐음을 알린다. 보조 기술이 켜진 동안에만 조회하고 편집이 잠시 멈추면 갱신한다. 세로 스크롤
-동작으로 다음 화면에 갈 수 있으며, 편집 뷰에서 문단을 활성화하면 그 위치에 caret을 두고 입력을 연다.
+64 KiB씩 끝까지 이어 읽는다. 보조 기술이 켜진 동안에만 조회하고 편집이 잠시 멈추면 갱신한다. 세로 스크롤
+동작으로 다음 화면에 갈 수 있다. `accessibilitySemantics`를 지원하는 Native에서는 제목·번호, 머리말·각주·글상자·캡션·그림도
+읽는 순서에 넣고, 글줄 안의 수식과 각주 번호는 문장 속 제자리에서 읽는다. 편집 뷰에서 문단을 활성화하면 그 위치에 caret을 두고 입력을 연다.
+`formControls`를 지원하는 Native에서는 양식의 선택 상자·라디오·목록·입력란도 이름·상태와 함께 읽고, 편집 뷰에서는
+스크린리더의 동작으로 값을 바꾼다.
 실기기의 TalkBack·VoiceOver 발화는 별도로 확인해야 한다.
 
 본문이나 같은 표 셀의 여러 문단에 걸친 선택은 Native 접근성 조회(최대 64개 노드, 32 KiB)에서
@@ -154,7 +160,38 @@ Unicode scalar 위치로 변환하며 역방향 선택도 유지한다.
 
 `NativeEditorView`는 [다중 페이지 viewport](#다중-페이지-참조-viewport-p105p111)의 배치와 연결해
 페이지 탐색·scroll 및 선택/caret follow를 제공한다. 최대 256쪽 metadata·4쪽 visible 영역의
-bounded 참조 연결이며, 서식 도구 등 전체 제품 UI와 OS별 실물 IME/AT qualification은 별도 범위다.
+bounded 참조 연결이며, 전체 제품 UI와 OS별 실물 IME/AT qualification은 별도 범위다.
+
+## 편집 메뉴
+
+GTK·AppKit 앱과 같은 메뉴를 쓴다. 메뉴와 창의 내용은 `apps/Shared/editing-actions.json`에 있고,
+패키지는 그 파일을 `assets/editing-actions.json`에 그대로 복사해 둔다. 원본을 고치면 복사본도 바꾼다.
+`test/native_editing_actions_test.dart`가 두 파일이 같은지와 공용 사례의 결과가 같은지 검사한다.
+
+```dart
+final editing = NativeEditingHost(
+  await NativeEditingCatalog.load(),
+  visiblePage: () => pages.currentPage,
+);
+// 앱의 메뉴 자리
+NativeEditingMenuBar(host: editing);
+// 문서 화면. 단축키와 오른쪽 클릭 메뉴도 함께 붙는다.
+NativePagedDocumentView(document: document, controller: pages, editing: editing);
+```
+
+- 메뉴 막대에는 편집·입력·서식·쪽·표 메뉴가 있다. Native library가 지원하지 않는 동작은 넣지 않고,
+  지금 자리에서 할 수 없는 동작은 흐리게 보인다.
+- 그림·도형·수식·차트는 오른쪽 클릭해 크기와 배치, 순서, 묶기, 캡션, 차트 값을 바꾼다. 여러 개체를
+  묶을 때는 하나씩 "묶을 개체로 고르기"를 누른 뒤 마지막 개체에서 "고른 개체 묶기"를 누른다.
+- 머리말·꼬리말과 주석 번호를 두 번 누르면 그 안에서 바로 글을 쓰고, Esc를 누르면 본문으로 돌아온다.
+  `NativeEditingHost.place`가 지금 쓰는 곳을, `notice`가 마지막 결과나 거절 사유를 알려 준다.
+- 표에서 다른 셀까지 끌면 셀 구역을 고른다. 셀 합치기와 셀 모양은 그 구역 전체에 적용된다.
+- 창을 연 뒤 문서가 바뀌면 보내지 않고 다시 열라고 알린다. 거절된 값은 창을 닫지 않고 고칠 수 있다.
+
+Flutter의 `Clipboard`는 일반 글만 다룬다. 이 앱에서 복사한 글·표·그림은 다른 문서에도 모양 그대로
+붙지만, 다른 앱에는 글만 간다. 다른 앱의 HTML이나 그림을 받으려면 앱이 플랫폼 클립보드에서 읽어
+`NativeEditorController.pasteHtml`이나 `insertPicture`에 넘긴다. 덮어쓰기 상태는 없다. 플랫폼 입력기가
+글을 따로 들고 있어, 빠르게 칠 때 덮어쓴 글이 어긋나기 때문이다.
 
 ## 스냅샷 전송과 종료 경계
 

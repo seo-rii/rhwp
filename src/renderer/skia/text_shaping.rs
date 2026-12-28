@@ -11,6 +11,8 @@ pub(super) struct ShapedSpan {
     pub blob: TextBlob,
     /// SkShaper의 위쪽 원점을 공통 글줄의 기준선으로 되돌리는 실제 run ascent.
     pub baseline_offset: f32,
+    /// 결합열이 아닌 낱글자를 한 glyph로 그릴 때 실제 표시 프로그램의 전진.
+    pub single_glyph_advance: Option<f32>,
 }
 
 fn shaping_profile(text: &str) -> (bool, bool) {
@@ -230,15 +232,31 @@ fn shape_window(
         }
         // SkTextBlobBuilderRunHandler는 commitRunInfo에서 -max(ascent)를 더한다.
         // 잉크 bounds가 아니라 blob에 실제 사용된 face의 줄 메트릭으로 상쇄한다.
+        let mut single_glyph_advance = None;
         let baseline_offset = skia_safe::TextBlobIter::new(&blob)
-            .filter_map(|run| run.typeface().as_ref().cloned())
-            .map(|face| Font::new(face, font.size()).metrics().1.ascent)
+            .filter_map(|run| {
+                let face = run.typeface().as_ref()?.clone();
+                // blob의 bounds는 잉크 경계다. 단일 글리프의 실제 전진은
+                // 선택한 face와 shaping 결과의 glyph 번호로 구한다.
+                if glyph_count == 1
+                    && index == start + 1
+                    && matches!(run.glyph_indices, [glyph] if *glyph != 0)
+                {
+                    let mut supplied = font.clone();
+                    supplied.set_typeface(face.clone());
+                    let mut width = [0.0];
+                    supplied.get_widths(run.glyph_indices, &mut width);
+                    single_glyph_advance = Some(width[0]);
+                }
+                Some(Font::new(face, font.size()).metrics().1.ascent)
+            })
             .fold(0.0_f32, f32::min);
         spans.push(ShapedSpan {
             start,
             end: index,
             blob,
             baseline_offset,
+            single_glyph_advance,
         });
     }
     spans

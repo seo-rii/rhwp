@@ -19,6 +19,7 @@ fn pdf(target: NativeRuntimeTarget, pages: u32, max_output_bytes: usize) -> Cmd 
         first_page: 0,
         page_count: pages,
         max_output_bytes,
+        tagged: false,
     }
 }
 #[test]
@@ -80,6 +81,7 @@ fn export_over_32_pages_with_a_separate_tile_completion() {
     assert!(progress.is_pdf());
     let tile = runtime
         .try_submit(Cmd::RenderTiledRegion {
+            sampling_border: 0,
             target,
             font_generation: 0,
             page: 0,

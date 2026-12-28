@@ -198,6 +198,7 @@ fn envelopes_stay_at_the_fallback_paint_order_slot() {
             bbox,
             background: Box::new(PageBackgroundNode {
                 background_color: Some(0xffffff),
+                pattern: None,
                 border_color: None,
                 border_width: 0.0,
                 gradient: None,

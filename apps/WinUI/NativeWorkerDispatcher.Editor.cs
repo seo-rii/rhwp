@@ -3,16 +3,20 @@ using System.Text.Json;
 namespace Rhwp.WinUI;
 
 internal sealed record CellPathEntry(uint Control, uint Cell, uint Paragraph);
-internal sealed record TextPosition(uint Section, uint Paragraph, uint ScalarOffset, CellPathEntry[] CellPath);
+internal sealed record TextPosition(uint Section, uint Paragraph, uint ScalarOffset, CellPathEntry[] CellPath,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    uint InlineAffinity = 0);
 internal sealed record TextSelection(TextPosition Anchor, TextPosition Focus);
 internal sealed record CaretBounds(double X, double Y, double Width, double Height);
 internal sealed record PageCaret(uint Page, double X, double Y, double Height, CaretBounds? CellBounds,
-    bool CellOverflowed);
+    bool CellOverflowed, NativeStory? Story = null);
 internal sealed record TextHit(TextPosition Position, PageCaret? Caret);
 internal sealed record NativeDocumentInfo(ulong DocumentId, ulong Revision, ulong FontGeneration,
     uint PageCount, bool IsDirty, bool Editing, TextSelection? Selection, ulong? CompositionId,
     bool CanUndo, bool CanRedo)
 {
+    public bool PageCountComplete { get; init; } = true;
+    public ulong? LayoutGeneration { get; init; }
     public DocumentTarget Target => new(DocumentId, Revision);
 }
 
@@ -25,7 +29,7 @@ internal sealed record Utf16Selection(uint Anchor, uint Focus);
 internal sealed record ImeReplacement(Utf16Range Range, string Text);
 internal sealed record ImeSurroundingText(string Text, uint CursorScalar, uint? AnchorScalar,
     string SelectedText, uint AbsoluteStartScalar, TextPosition Position, bool TextTruncated,
-    bool SelectionTruncated);
+    bool SelectionTruncated, uint StartInlineAffinity = 0);
 internal sealed record ImeEditContext(ulong Revision, ulong FontGeneration, ImeSurroundingText Context,
     TextSelection Selection, ulong? CompositionId, Utf16Range? Preedit);
 
@@ -61,31 +65,53 @@ internal sealed partial class NativeWorkerDispatcher
             CheckDirty(discardChanges);
             ulong handle = EnsureWorker();
             PageInfo firstPage = InitialPage(handle, Submit(handle, new { op = "new", replace = target }, token), token);
-            newDocumentBaseline = (firstPage.Target, TryReadLosslessHwpx(firstPage.Target, token));
+            // Native considers a document without a saved revision dirty from its creation.
+            newDocumentBaseline = (firstPage.Target.DocumentId, TryReadLosslessHwpx(firstPage.Target, token));
             return firstPage;
         }, cancellation);
 
-    public Task<TextHit?> HitTestAsync(PageInfo page, double x, double y, CancellationToken cancellation) =>
+    /// <param name="headerFooter">머리말·꼬리말 자리를 누르면 본문보다 그 글을 먼저 고른다.</param>
+    /// <param name="within">끌기를 시작한 머리말·꼬리말이나 주석 글 밖으로 나가지 않게 한다.</param>
+    public Task<TextHit?> HitTestAsync(PageInfo page, double x, double y, CancellationToken cancellation,
+        bool headerFooter = false, TextPosition? within = null) =>
         Dispatch<TextHit?>(token =>
         {
             try
             {
-                return Submit(EnsureWorker(), new { op = "hitTest", target = page.Target, page.Page, x, y },
-                    token, interactive: true).GetProperty("hit").Deserialize<TextHit>(WireJson);
+                object command = headerFooter || within is not null
+                    ? new { op = "hitTest", target = page.Target, page.Page, x, y, headerFooter, within }
+                    : new { op = "hitTest", target = page.Target, page.Page, x, y };
+                return Submit(EnsureWorker(), command, token, interactive: true).GetProperty("hit").Deserialize<TextHit>(WireJson);
             }
-            catch (NativeRequestException error) when (error.Code == "unsupported")
+            catch (NativeRequestException error) when (error.Code == "unsupported" || error.IsUnmappedTextPosition)
             {
-                // Text hit testing has no caret for object controls or text boxes.
+                // Pointer routing can separately query object and cell geometry when
+                // a rendered item has no addressable text caret.
                 return null;
             }
         }, cancellation);
 
-    public Task<PageCaret?> CaretAsync(DocumentTarget expected, TextPosition position, CancellationToken cancellation) =>
-        Query<PageCaret>(new { op = "caretRect", target = expected, position }, "caret", cancellation);
+    /// <param name="page">여러 쪽에 그려지는 머리말·꼬리말과 긴 주석에서 편집 중인 쪽.</param>
+    public Task<PageCaret?> CaretAsync(DocumentTarget expected, TextPosition position, CancellationToken cancellation,
+        uint? page = null) =>
+        Query<PageCaret>(page is null ? new { op = "caretRect", target = expected, position } :
+            new { op = "caretRect", target = expected, position, page }, "caret", cancellation);
 
     public Task<NativeDocumentInfo> GetDocumentInfoAsync(DocumentTarget expected, CancellationToken cancellation) =>
         Dispatch(token => AdoptInfo(Submit(EnsureWorker(), new { op = "info" }, token, interactive: true), expected),
             cancellation);
+
+    public Task<(NativeDocumentInfo Info, PageInfo? Page)> ReadEditedPageAsync(PageInfo previous,
+        DocumentTarget edited, CancellationToken cancellation) => Dispatch(token =>
+    {
+        ulong handle = EnsureWorker();
+        NativeDocumentInfo info = AdoptInfo(Submit(handle, new { op = "info" }, token, interactive: true), edited);
+        PageInfo? updated = info.PageCount > 0 && previous.Target != edited
+            ? ReadPage(handle, info.Target, info.FontGeneration, Math.Min(previous.Page, info.PageCount - 1),
+                info.PageCount, token, info.PageCountComplete, info.LayoutGeneration)
+            : null;
+        return (info, updated);
+    }, cancellation);
 
     public Task<NativeDocumentInfo> BeginEditAsync(DocumentTarget expected, TextSelection selection,
         CancellationToken cancellation) =>
@@ -149,8 +175,7 @@ internal sealed partial class NativeWorkerDispatcher
             return AdoptEditOutcome(expected, reply, action);
         }, cancellation);
 
-    private EditResult AdoptEditOutcome(DocumentTarget expected, JsonElement reply,
-        HistoryAction action = HistoryAction.Edit)
+    private EditResult AdoptEditOutcome(DocumentTarget expected, JsonElement reply, HistoryAction action = HistoryAction.Edit)
     {
         EditOutcome outcome = Read<EditOutcome>(reply.GetProperty("outcome"));
         if (outcome.Revision < expected.Revision)

@@ -31,11 +31,11 @@ fn editor() -> (NativeRuntime, NativeRuntimeTarget) {
         panic!()
     };
     let p = NativeTextPosition {
+        inline_affinity: 0,
         section: 0,
         paragraph: 0,
         scalar_offset: 0,
         cell_path: vec![],
-        inline_affinity: 0,
     };
     let target = blank.target();
     run(

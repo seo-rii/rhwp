@@ -263,3 +263,39 @@ fn cutting_inline_table_alone_or_with_text_cannot_lose_it() {
         assert!(para.controls.iter().any(|c| matches!(c, Control::Table(_))));
     }
 }
+
+#[test]
+fn hwp_save_preserves_all_three_caret_positions_around_adjacent_inline_tables() {
+    use rhwp::model::control::CTRL_CHAR_CODE_UNITS;
+
+    let mut editor = fixture(false, true);
+    let paragraph = editor.selection().focus.paragraph;
+    let host = &editor.session().document().document().sections[0].paragraphs[paragraph as usize];
+    assert!(host.text.is_empty());
+    assert!(host.char_offsets.is_empty());
+    // The blank document can have section controls before the two inline tables.
+    let first_table = host
+        .controls
+        .iter()
+        .position(|control| matches!(control, Control::Table(_)))
+        .unwrap() as u32;
+
+    for affinity in 0..=2 {
+        if affinity > 0 {
+            right(&mut editor);
+        }
+        assert_eq!(editor.selection().focus.scalar_offset, 0);
+        assert_eq!(editor.selection().focus.inline_affinity, affinity);
+        let save = editor.prepare_save(NativeSaveFormat::Hwp).unwrap();
+        assert!(save.caret_saved());
+        let reopened = DocumentCore::from_bytes(save.bytes()).unwrap();
+        let properties = &reopened.document().doc_properties;
+        assert_eq!(properties.caret_para_id, paragraph);
+        assert_eq!(
+            properties.caret_char_pos,
+            (first_table + affinity) * CTRL_CHAR_CODE_UNITS,
+            "inline affinity {affinity}"
+        );
+        editor.cancel_save(save.token()).unwrap();
+    }
+}

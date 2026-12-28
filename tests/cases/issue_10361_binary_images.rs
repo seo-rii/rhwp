@@ -31,6 +31,7 @@ fn tree(
         PaintOp::page_background(
             bounds,
             PageBackgroundNode {
+                pattern: None,
                 background_color: None,
                 border_color: None,
                 border_width: 0.0,

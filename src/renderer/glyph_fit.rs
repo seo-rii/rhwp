@@ -210,6 +210,36 @@ pub(crate) fn standalone_enclosing_square_ink_offset(
         .then(|| em * SOURCE_INK_CENTER_EM - (left + width / 2.0))
 }
 
+/// 한컴 Print의 확인된 대체 전진이 실제로 이 칸을 소유한 경우만 맞춘다.
+/// 결합열이나 명시한 replay 경계가 낱글자의 인쇄 폭과 다르면 원점을 보존한다.
+pub(crate) fn printed_pictograph_offset(
+    style: &TextStyle,
+    cluster: &str,
+    layout_advance: f64,
+    visual_width: f64,
+) -> Option<f64> {
+    if !style.source_font_is_ttf || style.fixed_glyph_advances || style.letter_spacing < 0.0 {
+        return None;
+    }
+    let mut chars = cluster.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() || !layout::printed_pictograph_fallback(style, &[ch], 0) {
+        return None;
+    }
+    // 대체 윤곽은 늘리지 않고 배분 간격을 뺀 칸과 실제 전진의 중심만 맞춘다.
+    let advance = style.glyph_fit_advance(layout_advance)? * style.script_advance_scale();
+    if !visual_width.is_finite() || visual_width <= 0.0 || visual_width >= advance {
+        return None;
+    }
+    let intrinsic = intrinsic_style(style);
+    let decision = layout::char_width_decision(&[ch], &[1], 0, &intrinsic, true);
+    let measured = intrinsic.glyph_fit_advance(decision.final_width_px)?;
+    (decision.width_source == "declaredGlyphFallbackMetric"
+        && decision.metric?.metric.name == "Segoe UI Emoji"
+        && super::px_to_hwpunit(measured - advance, super::DEFAULT_DPI) == 0)
+        .then_some((advance - visual_width) / 2.0)
+}
+
 /// Canvas 폰트의 glyph를 레이아웃 advance 칸에 놓을 `(가로 배율, x 이동)`을 계산한다.
 ///
 /// 양수 문자 간격은 다음 cluster의 시작 위치를 바꾸는 값이므로 glyph 폭 맞춤과
@@ -333,6 +363,11 @@ pub(crate) fn canvas_cluster_fit(
                 return Some((1.0, (advance - visual_width) / 2.0));
             }
         }
+    }
+    if let Some(dx) =
+        printed_pictograph_offset(style, cluster, layout_cluster_advance, visual_width)
+    {
+        return Some((1.0, dx));
     }
     // 호출자가 선택한 프로그램은 전진과 잉크 폭을 구분한다. 원본 HFT 선언이나
     // 폭 표의 신뢰만으로 일반 대체 face의 기존 맞춤까지 차단하지 않는다.

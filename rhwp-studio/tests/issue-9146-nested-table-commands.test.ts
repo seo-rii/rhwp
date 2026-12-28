@@ -65,6 +65,8 @@ function makeMockServices(options: {
     deleteTableRowByPath: record('deleteTableRowByPath', { ok: true, rowCount: 1, colCount: 2 }),
     deleteTableColumn: record('deleteTableColumn', { ok: true, rowCount: 2, colCount: 1 }),
     deleteTableColumnByPath: record('deleteTableColumnByPath', { ok: true, rowCount: 2, colCount: 1 }),
+    splitTableCellIntoByPath: record('splitTableCellIntoByPath', { ok: true, cellCount: 5 }),
+    splitTableCellsInRangeByPath: record('splitTableCellsInRangeByPath', { ok: true, cellCount: 6 }),
     mergeTableCells: record('mergeTableCells', { ok: true, cellCount: 3 }),
     mergeTableCellsByPath: record('mergeTableCellsByPath', { ok: true, cellCount: 3 }),
     deleteTableControl: record('deleteTableControl', { ok: true }),
@@ -86,7 +88,8 @@ function makeMockServices(options: {
     getCursorPosition: () => pos,
     getSelectedCellRange: () => options.selectedRange ?? null,
     getResolvedCellSelection: () => options.selectedRange
-      ? { range: options.selectedRange, cellIndices: [0, 1] }
+      ? { range: options.selectedRange, cellIndices: [0, 1],
+          cells: [0, 1].map(col => ({ row: 0, col, rowSpan: 1, colSpan: 1 })) }
       : null,
     isInCellSelectionMode: () => Boolean(options.selectedRange),
     hasExcludedCellSelection: () => Boolean(options.excludedCell),
@@ -198,6 +201,39 @@ await test('#9146 중첩 표 Studio 표 명령과 Undo 커맨드 경로판 라�
         assert.ok(!methods.includes('getCellInfo'), `${cmdId}: 평면 getCellInfo 금지`);
         assert.ok(methods.includes(expectedByPath), `${cmdId}: ${expectedByPath} 호출 필요`);
         assert.ok(!methods.includes(forbiddenFlat), `${cmdId}: 평면 ${forbiddenFlat} 호출 금지`);
+      }
+    });
+
+    await t.test('셀 나누기는 선택한 안쪽 표에만 적용하고 문서나 대상 셀이 바뀌면 취소한다', async () => {
+      const { CellSplitDialog } = await vite.ssrLoadModule('/src/ui/cell-split-dialog.ts');
+      const original = CellSplitDialog.prototype.show;
+      let apply: () => void;
+      CellSplitDialog.prototype.show = function () {
+        apply = () => this.onApply(2, 1, true, false);
+      };
+      try {
+        const pos = nestedPos();
+        const { services, calls } = makeMockServices({ pos });
+        const split = findCmd('table:cell-split');
+        split.execute(services);
+        apply!();
+        assert.deepEqual(calls.find(call => call.method === 'splitTableCellIntoByPath')?.args,
+          [0, 4, NESTED_PATH, 1, 1, 2, 1, true, false]);
+        split.execute(services);
+        pos.cellPath![1].cellIndex = 1;
+        apply!();
+        split.execute(services);
+        Object.defineProperty(services.wasm, 'documentGeneration', { value: 1 });
+        apply!();
+        assert.equal(calls.filter(call => call.method === 'splitTableCellIntoByPath').length, 1);
+
+        const block = makeMockServices({ selectedRange: { startRow: 0, startCol: 0, endRow: 0, endCol: 1 } });
+        split.execute(block.services);
+        apply!();
+        assert.deepEqual(block.calls.find(call => call.method === 'splitTableCellsInRangeByPath')?.args,
+          [0, 4, NESTED_PATH, 0, 0, 0, 1, 2, 1, true]);
+      } finally {
+        CellSplitDialog.prototype.show = original;
       }
     });
 

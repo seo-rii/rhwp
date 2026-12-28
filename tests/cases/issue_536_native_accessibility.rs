@@ -621,3 +621,39 @@ fn issue_536_native_accessibility_selection_output_and_scalar_budgets_are_explic
         "geometry limits do not discard semantic text"
     );
 }
+
+#[test]
+fn editable_snapshot_requires_an_unprotected_cell_even_with_complete_geometry() {
+    let mut core = core("");
+    core.paste_html_native(
+        0,
+        0,
+        0,
+        "<table><tr><td><p>safe</p></td><td><p>locked</p></td></tr></table>",
+    )
+    .unwrap();
+    let cell_table = core.document_mut().sections[0]
+        .paragraphs
+        .iter_mut()
+        .flat_map(|p| &mut p.controls)
+        .find_map(|c| match c {
+            rhwp::model::control::Control::Table(t) => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    cell_table.cells[1].set_cell_protect(true);
+    let session = NativeDocumentSession::from_core(core);
+    let snapshot = session
+        .accessibility_snapshot(
+            &NativeAccessibilityRequest {
+                geometry: true,
+                ..NativeAccessibilityRequest::default()
+            },
+            None,
+        )
+        .unwrap();
+    let row = |text| snapshot.nodes.iter().find(|n| n.text == text).unwrap();
+    assert!(row("safe").editable);
+    assert!(row("locked").geometry.is_some());
+    assert!(!row("locked").editable);
+}

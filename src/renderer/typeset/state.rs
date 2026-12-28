@@ -1843,12 +1843,14 @@ mod mixed_host_line;
 mod notes;
 mod paragraph_fragment;
 mod picture_line_after_float;
+mod reflow;
 mod stored_tac;
 mod transition;
 mod whole_float_successor;
 
 pub(super) struct TypesetState {
     data: Revised<data::StateView>,
+    reflow: Option<super::reflow::Trace>,
 }
 
 impl std::ops::Deref for TypesetState {
@@ -1873,6 +1875,7 @@ impl TypesetState {
         self.data.pages = all;
         Self {
             data: Revised::new(snapshot),
+            reflow: None,
         }
     }
 
@@ -1884,6 +1887,7 @@ impl TypesetState {
         snapshot.pages = pages;
         Self {
             data: Revised::new(snapshot),
+            reflow: None,
         }
     }
 

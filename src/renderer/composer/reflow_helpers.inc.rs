@@ -770,7 +770,6 @@ fn stored_footnote_row_overflows<S: crate::storage::Storage>(
                 || seg.column_start != para.line_segs[0].column_start
                 || seg.segment_width != para.line_segs[0].segment_width
         })
-
     {
         return Ok(false);
     }
@@ -970,7 +969,14 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
             }
         }
         if !frame.line_wrap_squeeze
-            && stored_footnote_row_overflows(composed, para, styles, inner_width_px, frame, storage)?
+            && stored_footnote_row_overflows(
+                composed,
+                para,
+                styles,
+                inner_width_px,
+                frame,
+                storage,
+            )?
         {
             return Ok(true);
         }

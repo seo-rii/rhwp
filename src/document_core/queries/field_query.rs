@@ -2576,6 +2576,83 @@ pub(crate) fn find_click_here(para: &Paragraph, field_id: u32) -> Option<&Field>
     })
 }
 
+/// 누름틀 고치기 창이 다루는 속성.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClickHereProperties {
+    pub name: String,
+    pub guide: String,
+    pub memo: String,
+    /// 양식 모드에서도 고칠 수 있다.
+    pub editable: bool,
+}
+
+impl ClickHereProperties {
+    pub fn of(field: &Field) -> Self {
+        // 필드 이름: ctrl_data_name → command Name: 키 순서
+        let name = field
+            .ctrl_data_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .or_else(|| field.extract_wstring_value("Name:"));
+        Self {
+            name: name.unwrap_or("").to_string(),
+            guide: field.guide_text().unwrap_or("").to_string(),
+            memo: field.memo_text().unwrap_or("").to_string(),
+            editable: field.is_editable_in_form(),
+        }
+    }
+}
+
+impl DocumentCore {
+    pub fn click_here_properties(&self, field_id: u32) -> Option<ClickHereProperties> {
+        self.document
+            .sections
+            .iter()
+            .flat_map(|section| &section.paragraphs)
+            .find_map(|para| find_click_here(para, field_id))
+            .map(ClickHereProperties::of)
+    }
+
+    /// 누름틀의 속성을 바꾼다. 그 번호의 누름틀이 없으면 false다.
+    pub fn update_click_here_properties(
+        &mut self,
+        field_id: u32,
+        properties: &ClickHereProperties,
+    ) -> bool {
+        let ClickHereProperties {
+            name,
+            guide,
+            memo,
+            editable,
+        } = properties;
+        for section in &mut self.document.sections {
+            let Some((para, control_idx)) = section
+                .paragraphs
+                .iter_mut()
+                .find_map(|para| find_click_here_mut(para, field_id))
+            else {
+                continue;
+            };
+            if let Some(Control::Field(field)) = para.controls.get_mut(control_idx) {
+                // guide/memo가 원본과 같으면 command 문자열을 보존한다. 원본 command에는
+                // trailing space 등이 있을 수 있어 다시 만들지 않아야 한컴 호환성이 유지된다.
+                if guide != field.guide_text().unwrap_or("")
+                    || memo != field.memo_text().unwrap_or("")
+                {
+                    field.command = Field::build_clickhere_command(guide, memo);
+                }
+                field.properties = (field.properties & !1) | u32::from(*editable);
+                field.ctrl_data_name = (!name.is_empty()).then(|| name.clone());
+            }
+            write_ctrl_data_name(&mut para.ctrl_data_records, control_idx, name);
+            section.raw_stream = None;
+            self.invalidate_page_tree_cache();
+            return true;
+        }
+        false
+    }
+}
+
 /// [`find_click_here`] 와 같은 순서로 찾아 누름틀을 가진 문단과 컨트롤 번호를 돌려준다.
 pub(crate) fn find_click_here_mut(
     para: &mut Paragraph,
@@ -3269,7 +3346,6 @@ pub(crate) fn raw_slot_gaps(para: &Paragraph) -> Result<Vec<(u32, u32)>, HwpErro
                 control,
                 Control::Hyperlink(_)
                     | Control::AutoNumber(_)
-                    | Control::NewNumber(_)
                     | Control::Ruby(_)
                     | Control::CharOverlap(_)
                     | Control::Unknown(_)
@@ -3295,7 +3371,18 @@ pub(crate) fn raw_slot_gaps(para: &Paragraph) -> Result<Vec<(u32, u32)>, HwpErro
     let tail = (para.controls.len() + ranges.len())
         .checked_sub(inner)
         .ok_or_else(invalid_raw_slots)?;
-    gaps.push((end, end + 8 * tail as u32));
+    let paragraph_end = end + 8 * tail as u32;
+    // 새 번호는 일반적으로 8유닛 갭을 쓴다. 옛 0x0012 형식의 공백 표시는 문자 자체가
+    // 슬롯이므로, 마지막 글자에서도 문단 길이가 순수 갭 배치와 맞는지 확인한다.
+    if para.char_count != paragraph_end + 1
+        && para
+            .controls
+            .iter()
+            .any(|control| matches!(control, Control::NewNumber(_)))
+    {
+        return Err(invalid_raw_slots());
+    }
+    gaps.push((end, paragraph_end));
     let mut slots = 0;
     let mut placed = 0;
     for (gap, &(start, end)) in gaps.iter().enumerate() {
@@ -3415,6 +3502,54 @@ mod tests {
         // 되짚기도 같은 자를 써야 한다.
         assert_eq!(char_idx_at_stream_pos(&para, 10), 3);
         assert_eq!(char_idx_at_stream_pos(&para, 12), 5);
+    }
+
+    #[test]
+    fn insert_and_remove_field_after_page_number_in_same_paragraph() {
+        let mut core = core_with(vec![Paragraph {
+            text: "본문 😀".into(),
+            char_count: 6,
+            char_offsets: vec![0, 1, 2, 3],
+            ..Default::default()
+        }]);
+        core.insert_new_number_native(0, 0, 1, u16::MAX).unwrap();
+        let numbered = core.document.sections[0].paragraphs[0].clone();
+        assert_eq!(numbered.control_text_positions(), vec![1]);
+
+        core.insert_click_here_field_at(0, 0, 2, "입력하세요", "", "성명", true)
+            .unwrap();
+        let with_field = &core.document.sections[0].paragraphs[0];
+        assert_eq!(with_field.control_text_positions(), vec![1, 2]);
+        assert_eq!(with_field.char_offsets, vec![0, 9, 26, 27]);
+        assert_eq!(field_names(&core), vec!["성명"]);
+
+        core.remove_field_at(0, 0, 2).unwrap();
+        let restored = &core.document.sections[0].paragraphs[0];
+        assert_eq!(restored.text, numbered.text);
+        assert_eq!(restored.char_offsets, numbered.char_offsets);
+        assert_eq!(restored.char_count, numbered.char_count);
+        assert_eq!(restored.control_text_positions(), vec![1]);
+        assert!(matches!(
+            &*restored.controls,
+            [Control::NewNumber(number)] if number.number == u16::MAX
+        ));
+    }
+
+    #[test]
+    fn field_insertion_rejects_legacy_new_number_placeholder() {
+        let mut para = Paragraph {
+            // 공백은 일반 글자가 아니라 0x0012 새 번호 제어문자를 나타낸다.
+            text: "A ".into(),
+            char_count: 10,
+            char_offsets: vec![0, 1],
+            controls: vec![Control::NewNumber(Default::default())],
+            ..Default::default()
+        };
+        assert!(
+            insert_click_here_field_in_para(&mut para, 1, 10, "안내", "", "이름", true).is_err()
+        );
+        assert_eq!(para.controls.len(), 1);
+        assert!(para.field_ranges.is_empty());
     }
 
     #[test]

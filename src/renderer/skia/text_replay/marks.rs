@@ -162,6 +162,7 @@ fn paragraph_mark_font(replay: &SkiaTextReplay<'_>, style: &TextStyle, mut font:
         normal,
         replay.custom_typefaces,
         replay.bundled_typefaces,
+        None,
     )
     .map(|candidate| candidate.typeface.clone())
     .or_else(|| {

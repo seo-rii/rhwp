@@ -10,6 +10,13 @@ The package exposes:
 - `Rhwp.exportPDFDirect(inputFile:outputFile:page:)` (native-skia opt-in)
 - `RhwpDocumentTextView(inputFile:page:)` for SwiftUI text display
 
+`NativeDocumentSession` opens a document for editing. On macOS the same package
+holds the AppKit editor, `RhwpAppKitApplication`, that `apps/AppKit` starts. Its
+menus and dialogs come from `apps/Shared/editing-actions.json`, which is linked
+as `Sources/Rhwp/Resources/editing-actions.json` and compiled into the library.
+`swift test` fills in every entry of that list, and it edits a document through
+them when the native library was built with `native-skia`.
+
 The export methods return `RhwpExportResult`; direct reads return
 `RhwpDocumentText`. All methods throw `RhwpError` when the native call fails.
 
@@ -63,6 +70,10 @@ AppKit과 WinUI는 같은 Rust `DocumentCore`와
    앱에서 담당하며, 복구 열기는 `recoveryOpen`을 확인하고 `workerOpenRecovery`를 사용합니다.
 5. `accessibilityPageSnapshots`와 `accessibilityCellLayout`을 확인하고
    `accessibility`의 쪽·중첩 표·셀·문단을 `NSAccessibility` 요소로 노출합니다.
+   `accessibilitySemantics`를 제공하면 `includeSemantics: true`로 제목 수준과 머리말·각주·글상자·
+   캡션·그림·수식(`regions`)도 받아 `nodeIndex` 순서로 끼워 넣습니다.
+   `formControls`를 제공하면 `form` 영역을 선택 상자·라디오·목록·입력란으로 노출하고
+   `setFormControl`로 값을 바꿉니다.
    확대·스크롤·편집이 바뀌면 화면 좌표와 트리를 함께 갱신합니다.
 
 Swift 바인딩의 `session*`과 `hostRequest`는 현재 JSON 및 바이트 전달을 지원합니다.

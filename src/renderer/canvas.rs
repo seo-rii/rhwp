@@ -6,7 +6,9 @@
 use crate::paint::{LayerNode, LayerNodeKind, PageLayerTree, PaintOp};
 
 use super::layer_renderer::{LayerRenderResult, LayerRenderer};
-use super::render_tree::{BoundingBox, PageRenderTree, RenderNode, RenderNodeType, ShapeTransform};
+use super::render_tree::{
+    BoundingBox, PageBackgroundNode, PageRenderTree, RenderNode, RenderNodeType, ShapeTransform,
+};
 use super::{LineStyle, PathCommand, Renderer, ShapeStyle, TextStyle};
 
 /// Canvas 2D 렌더러
@@ -94,6 +96,28 @@ impl CanvasRenderer {
     }
 
     /// 개별 노드를 렌더링한다.
+    fn draw_page_background(&mut self, bbox: &BoundingBox, bg: &PageBackgroundNode) {
+        if let Some(pattern) = &bg.pattern {
+            self.commands.push(CanvasCommand::FillPatternRect(
+                bbox.x,
+                bbox.y,
+                bbox.width,
+                bbox.height,
+                pattern.pattern_type,
+                color_to_css(pattern.pattern_color),
+                color_to_css(pattern.background_color),
+            ));
+        } else if let Some(color) = bg.background_color {
+            self.commands.push(CanvasCommand::FillRect(
+                bbox.x,
+                bbox.y,
+                bbox.width,
+                bbox.height,
+                color_to_css(color),
+            ));
+        }
+    }
+
     fn render_node(&mut self, node: &RenderNode) {
         if !node.visible {
             return;
@@ -103,18 +127,7 @@ impl CanvasRenderer {
             RenderNodeType::Page(page) => {
                 self.begin_page(page.width, page.height);
             }
-            RenderNodeType::PageBackground(bg) => {
-                if let Some(color) = bg.background_color {
-                    let color_str = color_to_css(color);
-                    self.commands.push(CanvasCommand::FillRect(
-                        node.bbox.x,
-                        node.bbox.y,
-                        node.bbox.width,
-                        node.bbox.height,
-                        color_str,
-                    ));
-                }
-            }
+            RenderNodeType::PageBackground(bg) => self.draw_page_background(&node.bbox, bg),
             RenderNodeType::TextRun(run) => {
                 self.draw_text_positioned(
                     run.display_or_text(),
@@ -202,15 +215,7 @@ impl CanvasRenderer {
                 for op in ops {
                     match op {
                         PaintOp::PageBackground { bbox, background } => {
-                            if let Some(color) = background.background_color {
-                                self.commands.push(CanvasCommand::FillRect(
-                                    bbox.x,
-                                    bbox.y,
-                                    bbox.width,
-                                    bbox.height,
-                                    color_to_css(color),
-                                ));
-                            }
+                            self.draw_page_background(bbox, background)
                         }
                         PaintOp::TextRun { bbox, run, .. } => {
                             self.draw_text_positioned(
@@ -545,6 +550,7 @@ mod tests {
             bg_id,
             RenderNodeType::PageBackground(PageBackgroundNode {
                 background_color: Some(0x00FFFFFF),
+                pattern: None,
                 border_color: None,
                 border_width: 0.0,
                 gradient: None,
@@ -566,6 +572,7 @@ mod tests {
             1,
             RenderNodeType::PageBackground(PageBackgroundNode {
                 background_color: Some(0x00FFFFFF),
+                pattern: None,
                 border_color: None,
                 border_width: 0.0,
                 gradient: None,
@@ -637,6 +644,7 @@ mod tests {
             1,
             RenderNodeType::PageBackground(PageBackgroundNode {
                 background_color: Some(0x00FFFFFF),
+                pattern: None,
                 border_color: None,
                 border_width: 0.0,
                 gradient: None,

@@ -257,19 +257,47 @@ impl DocumentCore {
     }
 
     fn from_bytes_inner(data: &[u8], password: Option<&[u8]>) -> Result<DocumentCore, HwpError> {
+        Ok(Self::from_bytes_while(data, password, &|| true)?.expect("open is never cancelled"))
+    }
+
+    /// Build a private candidate that the caller can discard at any checkpoint.
+    pub(crate) fn from_bytes_while(
+        data: &[u8],
+        password: Option<&[u8]>,
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<Option<DocumentCore>, HwpError> {
+        if !keep_opening() {
+            return Ok(None);
+        }
         let source_format = crate::parser::detect_format(data);
         #[cfg(feature = "pdf-import")]
         if source_format == crate::parser::FileFormat::Pdf {
             let options = crate::parser::pdf::PdfImportOptions::with_password(password)
                 .map_err(|e| HwpError::InvalidFile(format!("PDF 오류: {e}")))?;
-            return Self::from_pdf_bytes(data, &options);
+            let result = Self::from_pdf_bytes(data, &options);
+            return if keep_opening() {
+                result.map(Some)
+            } else {
+                Ok(None)
+            };
         }
         let parsed = NativeOpenTimings::measure(
             |t| &mut t.parse,
-            || crate::parser::parse_document_for_core(data, password, false),
+            || crate::parser::parse_document_for_core_while(data, password, keep_opening),
+        );
+        if !keep_opening() {
+            return Ok(None);
+        }
+        let Some(parsed) = parsed.map_err(|e| HwpError::InvalidFile(e.to_string()))? else {
+            return Ok(None);
+        };
+        Self::from_parsed_document_with_storage_while(
+            parsed,
+            source_format,
+            false,
+            &crate::storage::Unbounded,
+            keep_opening,
         )
-        .map_err(|e| HwpError::InvalidFile(e.to_string()))?;
-        Self::from_parsed_document(parsed, source_format)
     }
 
     /// Open an editable HWP/HWPX without eagerly composing and paginating every
@@ -278,6 +306,17 @@ impl DocumentCore {
         data: &[u8],
         password: Option<&[u8]>,
     ) -> Result<DocumentCore, HwpError> {
+        Ok(
+            Self::from_bytes_for_viewport_while(data, password, &|| true)?
+                .expect("open is never cancelled"),
+        )
+    }
+
+    pub(crate) fn from_bytes_for_viewport_while(
+        data: &[u8],
+        password: Option<&[u8]>,
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<Option<DocumentCore>, HwpError> {
         use crate::parser::{FileFormat, ParseError};
         const STANDARD: &str = "VIEWPORT_STANDARD_EDITOR_REQUIRED: ";
         let format = crate::parser::detect_format(data);
@@ -289,7 +328,7 @@ impl DocumentCore {
         }
         let parsed = NativeOpenTimings::measure(
             |t| &mut t.parse,
-            || crate::parser::parse_document_for_core(data, password, false),
+            || crate::parser::parse_document_for_core_while(data, password, keep_opening),
         )
         .map_err(|error| match error {
             ParseError::EncryptedDocument | ParseError::CryptoError(_) => {
@@ -301,13 +340,22 @@ impl DocumentCore {
             } => HwpError::InvalidFile(format!("{STANDARD}distribution")),
             other => HwpError::InvalidFile(other.to_string()),
         })?;
+        let Some(parsed) = parsed else {
+            return Ok(None);
+        };
         if parsed.document.header.distribution {
             return Err(HwpError::InvalidFile(format!("{STANDARD}distribution")));
         }
         if parsed.document.header.encrypted {
             return Err(HwpError::InvalidFile(format!("{STANDARD}password")));
         }
-        Self::initialize_parsed_document(parsed, format, true, &crate::storage::Unbounded)
+        Self::from_parsed_document_with_storage_while(
+            parsed,
+            format,
+            true,
+            &crate::storage::Unbounded,
+            keep_opening,
+        )
     }
 
     fn from_parsed_document(
@@ -331,15 +379,23 @@ impl DocumentCore {
     where
         S::Error: std::fmt::Display,
     {
-        Self::initialize_parsed_document(parsed, source_format, false, storage)
+        Ok(Self::from_parsed_document_with_storage_while(
+            parsed,
+            source_format,
+            false,
+            storage,
+            &|| true,
+        )?
+        .expect("open is never cancelled"))
     }
 
-    fn initialize_parsed_document<S: crate::storage::Storage>(
+    fn from_parsed_document_with_storage_while<S: crate::storage::Storage>(
         parsed: crate::parser::ParsedDocument,
         source_format: crate::parser::FileFormat,
         viewport: bool,
         storage: &S,
-    ) -> Result<DocumentCore, HwpError>
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<Option<DocumentCore>, HwpError>
     where
         S::Error: std::fmt::Display,
     {
@@ -414,6 +470,7 @@ impl DocumentCore {
                     &document,
                     DEFAULT_DPI,
                     None,
+                    document.layout_profile(),
                     storage,
                 )
             },
@@ -470,7 +527,13 @@ impl DocumentCore {
             && !hwp5_origin_hwpx
             && !hwpx_with_hwp_line_rules
             && !document.layout_profile().hwp3_native_layout();
+        if !keep_opening() {
+            return Ok(None);
+        }
         let validation_report = Self::validate_linesegs(&document, check_textrun_reflow);
+        if !keep_opening() {
+            return Ok(None);
+        }
 
         // lineSegArray가 없는 문단에 대해 합성 LineSeg 생성.
         // XML 파서는 linesegarray 부재 문단의 line_segs 를 빈 채 보존하므로(#1380)
@@ -538,6 +601,9 @@ impl DocumentCore {
             native_pua_fonts: Default::default(),
             document,
             pagination: Vec::new(),
+            paginated_hwp3_tolerance: false,
+            paginated_session_edited: false,
+            reflow_cache: Vec::new(),
             styles,
             canvas_metrics: None,
             last_canvas_metric_ticket: 0,
@@ -581,6 +647,7 @@ impl DocumentCore {
             deferred_pagination_descriptor: None,
             pending_pagination_job: None,
             viewport_layout: None,
+            inline_object: None,
             page_generations: Default::default(),
             page_tree_cache: RefCell::new(PageCache::new(PAGE_TREE_BUDGET)),
             print_page_tree_cache: RefCell::new(None),
@@ -618,6 +685,9 @@ impl DocumentCore {
             validation_report,
         };
 
+        if !keep_opening() {
+            return Ok(None);
+        }
         tac_cache_repair::repair(&mut doc.document, &doc.styles, DEFAULT_DPI);
         doc.refresh_stale_table_heights();
         doc.refresh_tac_heights_from_host_line();
@@ -627,18 +697,22 @@ impl DocumentCore {
             doc.viewport_layout = Some(crate::document_core::ViewportLayout::default());
             doc.composed.resize_with(sec_count, Vec::new);
         } else {
-            NativeOpenTimings::measure(
+            if !NativeOpenTimings::measure(
                 |t| &mut t.recompose,
-                || doc.try_recompose_all_with_horizontal_shaping(storage),
+                || doc.try_recompose_all_with_horizontal_shaping(storage, keep_opening),
             )
-            .map_err(|error| {
-                HwpError::InvalidFile(format!("PDF 오류: PDF composition: {error}"))
-            })?;
-            NativeOpenTimings::measure(
+            .map_err(|error| HwpError::InvalidFile(format!("PDF 오류: PDF composition: {error}")))?
+            {
+                return Ok(None);
+            }
+            if !NativeOpenTimings::measure(
                 |t| &mut t.pagination,
-                || doc.paginate_with_storage(storage),
+                || doc.paginate_with_storage(storage, keep_opening),
             )
-            .map_err(|error| HwpError::InvalidFile(format!("PDF 오류: PDF pagination: {error}")))?;
+            .map_err(|error| HwpError::InvalidFile(format!("PDF 오류: PDF pagination: {error}")))?
+            {
+                return Ok(None);
+            }
         }
 
         // [#4488/#4495] 로드 픽스업(손상 lineseg 제거·빈 문단 reflow·안내문 제거)과
@@ -649,10 +723,13 @@ impl DocumentCore {
         // 변경(봉인이 잡아야 할 대상)뿐이다.
         grown_table_heights::mark_loaded_cell_lines(&mut doc.document);
         doc.document.seal_body_raw_provenance();
+        if !keep_opening() {
+            return Ok(None);
+        }
         doc.capture_loaded_source_frames_with_storage(storage)
             .map_err(storage_error)?;
         storage.bytes(0).map_err(storage_error)?;
-        Ok(doc)
+        Ok(keep_opening().then_some(doc))
     }
 
     /// 비표준 lineseg 감지 (#177).
@@ -3369,6 +3446,7 @@ impl DocumentCore {
         self.dirty_sections = vec![true; sec_count];
         self.measured_tables = Vec::new();
         self.measured_sections = Vec::new();
+        self.reflow_cache.clear();
         self.dirty_paragraphs = Vec::new();
         self.para_column_map = Vec::new();
         self.invalidate_page_tree_cache();
@@ -4569,6 +4647,8 @@ impl DocumentCore {
     /// [Task #741 후속] 문서의 IR mutable 참조를 반환한다.
     /// WASM 영역 영역 외부 image inject 영역 의 영역 영역 영역.
     pub fn document_mut(&mut self) -> &mut Document {
+        // Mutating the IR directly can bypass all paragraph dirty bits.
+        self.reflow_cache.clear();
         self.flush_cell_format_vpos();
         self.embedded_font_cache = Default::default();
         &mut self.document
@@ -5482,7 +5562,8 @@ mod validate_linesegs_tests {
     fn eager_reflow_uses_table_frame_owner_width_and_padding() {
         let mut document = short_table_frame_document();
         let owner_width = short_table_frame_target_width(&document);
-        let styles = resolve_styles_for_document(&document, DEFAULT_DPI, None);
+        let styles =
+            resolve_styles_for_document(&document, DEFAULT_DPI, None, document.layout_profile());
 
         DocumentCore::reflow_zero_height_paragraphs(
             &mut document,

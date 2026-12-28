@@ -1182,6 +1182,11 @@ impl WebCanvasRenderer {
             self.ctx.set_fill_style_str(&color_to_css(color));
             self.ctx.fill_rect(bbox.x, bbox.y, bbox.width, bbox.height);
         }
+        if let Some(pattern) = &bg.pattern {
+            if self.apply_pattern_fill(pattern) {
+                self.ctx.fill_rect(bbox.x, bbox.y, bbox.width, bbox.height);
+            }
+        }
         if let Some(grad) = &bg.gradient {
             if self.apply_gradient_fill(grad, bbox.x, bbox.y, bbox.width, bbox.height) {
                 self.ctx.fill_rect(bbox.x, bbox.y, bbox.width, bbox.height);
@@ -3179,9 +3184,10 @@ impl Renderer for WebCanvasRenderer {
 
                     let ch = cluster_str.chars().next().unwrap_or(' ');
 
-                    if cluster_str == "․"
-                        && middle_dot::paint_onepoint(&self.ctx, style, font_size, char_x, y, false)
+                    if let Some(ink) =
+                        super::render_tree::fallback_point_ink(cluster_str, style, font_size)
                     {
+                        middle_dot::paint_point(&self.ctx, ink, char_x, y, false);
                         continue;
                     }
                     if cluster_str == "\u{00B7}" {
@@ -4253,9 +4259,8 @@ impl WebCanvasRenderer {
                     continue;
                 }
 
-                if cs == "․"
-                    && middle_dot::paint_onepoint(ctx, style, font_size, char_x, char_y, stroke)
-                {
+                if let Some(ink) = super::render_tree::fallback_point_ink(cs, style, font_size) {
+                    middle_dot::paint_point(ctx, ink, char_x, char_y, stroke);
                     continue;
                 }
                 if cs == "\u{00B7}" {

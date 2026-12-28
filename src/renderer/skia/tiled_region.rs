@@ -26,6 +26,8 @@ use crate::renderer::raster_pixels::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SkiaTilePlan {
     region: SkiaRegionPlan,
+    // The UI can request a single tile including its existing sampling guard.
+    display_origin: Option<(i32, i32)>,
 }
 
 /// Expanded bounds are fixed by the page grid, never by a viewport window.
@@ -75,6 +77,37 @@ pub(crate) struct PreparedSkiaTile {
 }
 
 impl PreparedSkiaTile {
+    fn copy_region(
+        &self,
+        area: (i32, i32, i32, i32),
+        plan: SkiaRegionPlan,
+        bytes: &mut [u8],
+    ) -> LayerRenderResult<()> {
+        let (left, top, right, bottom) = area;
+        let info = ImageInfo::new(
+            (right - left, bottom - top),
+            skia_safe::ColorType::RGBA8888,
+            skia_safe::AlphaType::Premul,
+            None,
+        );
+        let x = (i64::from(left) - i64::from(plan.origin_x())) as usize;
+        let y = (i64::from(top) - i64::from(plan.origin_y())) as usize;
+        let destination = y
+            .checked_mul(plan.stride())
+            .and_then(|row| x.checked_mul(4).and_then(|col| row.checked_add(col)))
+            .ok_or_else(|| HwpError::ResourceLimit("tile copy offset overflow".into()))?;
+        if !self.image.read_pixels(
+            &info,
+            &mut bytes[destination..],
+            plan.stride(),
+            (left - self.bounds.left, top - self.bounds.top),
+            skia_safe::image::CachingHint::Disallow,
+        ) {
+            return Err(HwpError::RenderError("Skia tile RGBA read failed".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn retained_bytes(&self) -> usize {
         self.image.image_info().compute_min_byte_size()
     }
@@ -93,6 +126,7 @@ impl SkiaTilePlan {
     ) -> LayerRenderResult<Self> {
         Ok(Self {
             region: SkiaRegionPlan::for_tiles(page_width, page_height, region, options)?,
+            display_origin: None,
         })
     }
 
@@ -133,8 +167,42 @@ impl SkiaTilePlan {
         }
     }
 
+    /// A display request can cross tile boundaries by the guard width. Choose
+    /// its owner from the clipped midpoint and validate before reserving cache
+    /// space, so an invalid margin cannot evict an unrelated tile.
+    pub(crate) fn with_sampling_margin(mut self) -> LayerRenderResult<Self> {
+        if let Some((left, top, right, bottom)) = self.region.intersection() {
+            let x = (left + (right - left) / 2) / Self::TILE_SIZE * Self::TILE_SIZE;
+            let y = (top + (bottom - top) / 2) / Self::TILE_SIZE * Self::TILE_SIZE;
+            let bounds = self.bounds((x, y));
+            if left < bounds.left
+                || top < bounds.top
+                || right > bounds.right
+                || bottom > bounds.bottom
+            {
+                return Err(HwpError::RenderError(
+                    "display tile exceeds its fixed-grid sampling margin".into(),
+                ));
+            }
+            self.display_origin = Some((x, y));
+        }
+        Ok(self)
+    }
+
+    fn first_tile(self) -> Option<(i32, i32)> {
+        let (left, top, _, _) = self.region.intersection()?;
+        Some(self.display_origin.unwrap_or((
+            left / Self::TILE_SIZE * Self::TILE_SIZE,
+            top / Self::TILE_SIZE * Self::TILE_SIZE,
+        )))
+    }
+
     /// Follow exactly the same row-major order as the output copy loop.
     pub(crate) fn following_tile(self, (x, y): (i32, i32)) -> Option<SkiaTileBounds> {
+        if self.display_origin.is_some() {
+            // Do not speculatively rasterize a neighbor for the sampling guard.
+            return None;
+        }
         let (left, _, right, bottom) = self.region.intersection()?;
         if x + Self::TILE_SIZE < right {
             Some(self.bounds((x + Self::TILE_SIZE, y)))
@@ -150,6 +218,9 @@ impl SkiaTilePlan {
 
     /// Number of complete tile replays required by this request.
     pub fn tile_count(self) -> u64 {
+        if self.display_origin.is_some() {
+            return 1;
+        }
         self.region
             .intersection()
             .map_or(0, |(left, top, right, bottom)| {
@@ -175,9 +246,10 @@ impl SkiaLayerRenderer {
         region: RasterRegion,
         options: RasterRenderOptions,
     ) -> LayerRenderResult<RasterRegionPixels> {
+        let plan = SkiaTilePlan::new(tree.page_width, tree.page_height, region, options)?;
         self.render_tiled_region_with_provider_cancellable(
             tree,
-            region,
+            plan,
             options,
             |bounds, replay| replay.rasterize(bounds),
             || true,
@@ -230,7 +302,7 @@ impl SkiaLayerRenderer {
     pub(crate) fn render_tiled_region_with_provider_cancellable(
         &self,
         tree: &PageLayerTree,
-        region: RasterRegion,
+        tile_plan: SkiaTilePlan,
         options: RasterRenderOptions,
         mut tile_provider: impl FnMut(
             SkiaTileBounds,
@@ -238,7 +310,6 @@ impl SkiaLayerRenderer {
         ) -> LayerRenderResult<PreparedSkiaTile>,
         should_continue: impl FnMut() -> bool,
     ) -> LayerRenderResult<Option<RasterRegionPixels>> {
-        let tile_plan = SkiaTilePlan::new(tree.page_width, tree.page_height, region, options)?;
         let replay = SkiaTileReplay {
             renderer: self,
             tree,
@@ -255,13 +326,9 @@ impl SkiaLayerRenderer {
 
 impl SkiaTilePlan {
     pub(crate) fn covered_by(self, mut has: impl FnMut((i32, i32)) -> bool) -> bool {
-        let Some((left, top, _, _)) = self.region.intersection() else {
+        let Some(mut origin) = self.first_tile() else {
             return false;
         };
-        let mut origin = (
-            left / Self::TILE_SIZE * Self::TILE_SIZE,
-            top / Self::TILE_SIZE * Self::TILE_SIZE,
-        );
         while has(origin) {
             let Some(next) = self.following_tile(origin) else {
                 return true;
@@ -292,52 +359,30 @@ impl SkiaTilePlan {
                 pixel.copy_from_slice(&[clear.r(), clear.g(), clear.b(), clear.a()]);
             }
         }
-        if let Some((left, top, right, bottom)) = intersection {
-            for tile_y in top / SkiaTilePlan::TILE_SIZE..=(bottom - 1) / SkiaTilePlan::TILE_SIZE {
-                for tile_x in left / SkiaTilePlan::TILE_SIZE..=(right - 1) / SkiaTilePlan::TILE_SIZE
-                {
-                    if !should_continue() {
-                        return Ok(None);
-                    }
-                    let x = tile_x * SkiaTilePlan::TILE_SIZE;
-                    let y = tile_y * SkiaTilePlan::TILE_SIZE;
-                    let tile_right = (x + SkiaTilePlan::TILE_SIZE).min(plan.page_width());
-                    let tile_bottom = (y + SkiaTilePlan::TILE_SIZE).min(plan.page_height());
-                    let tile = tile_provider(self.bounds((x, y)))?;
-
-                    let copy_left = left.max(x);
-                    let copy_top = top.max(y);
-                    let copy_right = right.min(tile_right);
-                    let copy_bottom = bottom.min(tile_bottom);
-                    let info = ImageInfo::new(
-                        (copy_right - copy_left, copy_bottom - copy_top),
-                        skia_safe::ColorType::RGBA8888,
-                        skia_safe::AlphaType::Premul,
-                        None,
-                    );
-                    let destination_x =
-                        (i64::from(copy_left) - i64::from(plan.origin_x())) as usize;
-                    let destination_y = (i64::from(copy_top) - i64::from(plan.origin_y())) as usize;
-                    let destination = destination_y
-                        .checked_mul(plan.stride())
-                        .and_then(|row| {
-                            destination_x
-                                .checked_mul(4)
-                                .and_then(|col| row.checked_add(col))
-                        })
-                        .ok_or_else(|| {
-                            HwpError::ResourceLimit("tile copy offset overflow".into())
-                        })?;
-                    if !tile.image.read_pixels(
-                        &info,
-                        &mut bytes[destination..],
-                        plan.stride(),
-                        (copy_left - tile.bounds.left, copy_top - tile.bounds.top),
-                        skia_safe::image::CachingHint::Disallow,
-                    ) {
-                        return Err(HwpError::RenderError("Skia tile RGBA read failed".into()));
-                    }
+        if let (Some(mut origin), Some((left, top, right, bottom))) =
+            (self.first_tile(), intersection)
+        {
+            loop {
+                if !should_continue() {
+                    return Ok(None);
                 }
+                let tile = tile_provider(self.bounds(origin))?;
+                let (x, y) = origin;
+                let area = if self.display_origin.is_some() {
+                    (left, top, right, bottom)
+                } else {
+                    (
+                        left.max(x),
+                        top.max(y),
+                        right.min(x + Self::TILE_SIZE),
+                        bottom.min(y + Self::TILE_SIZE),
+                    )
+                };
+                tile.copy_region(area, plan, &mut bytes)?;
+                let Some(next) = self.following_tile(origin) else {
+                    break;
+                };
+                origin = next.origin;
             }
         }
         if !should_continue() {

@@ -97,11 +97,11 @@ fn consecutive_paragraph_edits_need_no_document_snapshots() {
 
 fn consecutive_edits(session: NativeDocumentSession) -> [WorkCounters; 3] {
     let point = NativeTextPosition {
+        inline_affinity: 0,
         section: 0,
         paragraph: 0,
         scalar_offset: 0,
         cell_path: Vec::new(),
-        inline_affinity: 0,
     };
     let selection = NativeTextSelection {
         anchor: point.clone(),

@@ -1,3 +1,6 @@
+// 관계형. 쪽 배경 무늬는 같은 사각형의 도형 채우기와 픽셀을 대조한다.
+// 주석 갱신 2026-12-28 11:00 KST. 직전 변경 92f99522539d, 2026-12-04 09:47:59 +0900.
+// 합성 paint 명령의 CanvasKit 재생 계약이다. 실제 문서의 쪽 좌표를 고정하지 않아 한컴 PDF와의 대조는 비해당이다.
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -24,6 +27,77 @@ function renderer() {
     unsupportedOps: new Set(), currentReplayFeatureCounts: { dashedStrokes: 0 },
   });
 }
+
+for (const profile of ['screen', 'print']) {
+  test(`${profile} page hatching matches the same shape within its border`, () => {
+    const bbox = { x: 6, y: 4, width: 32, height: 32 };
+    const pattern = { patternType: 2, tileSize: 8, patternColor: '#017329', backgroundColor: '#ddeeff' };
+    const op = { type: 'pageBackground', bbox, backgroundColor: pattern.backgroundColor, pattern,
+      borderColor: '#c40044', borderWidth: 2 };
+    const draw = (page: boolean) => {
+      const value = renderer();
+      value.currentProfile = profile;
+      value.resetPatternDiagnostics();
+      const surface = kit.MakeSurface(48, 44)!;
+      try {
+        const canvas = surface.getCanvas();
+        canvas.clear(kit.TRANSPARENT);
+        if (page) {
+          value.renderPageBackground(canvas, op);
+        } else {
+          value.drawStyledShape(canvas, bbox, { pattern, strokeColor: op.borderColor, strokeWidth: op.borderWidth },
+            (paint: any) => canvas.drawRect(value.rect(bbox), paint));
+        }
+        assert.equal(value.getPatternDiagnostics().replayedOps, 1);
+        surface.flush();
+        const image = surface.makeImageSnapshot();
+        try {
+          return Array.from(image.readPixels(0, 0, { width: surface.width(), height: surface.height(),
+            colorType: kit.ColorType.RGBA_8888, alphaType: kit.AlphaType.Unpremul, colorSpace: kit.ColorSpace.SRGB })!);
+        } finally {
+          image.delete();
+        }
+      } finally {
+        surface.delete();
+      }
+    };
+    const pixels = draw(true);
+    assert.deepEqual(pixels, draw(false));
+    // Only the hatch ink has more green than blue, even after linear filtering.
+    assert.ok(pixels.some((g, i) => i % 4 === 1 && g > pixels[i + 1]), 'green hatch ink');
+  });
+}
+
+test('a background image overlays the fill and stays below the page border', () => {
+  const value = renderer();
+  const draws: string[] = [];
+  const bbox = { x: 4, y: 5, width: 32, height: 48 };
+  const canvas = { drawRect: () => draws.push('rect') };
+  value.renderImage = () => draws.push('image');
+  value.resetPatternDiagnostics();
+  const op = { type: 'pageBackground', bbox, image: { resourceId: 1 }, pattern: { patternType: 0 },
+    borderColor: '#c40044', borderWidth: 2 };
+  value.renderPageBackground(canvas, op);
+  assert.equal(value.getPatternDiagnostics().replayedOps, 1);
+  assert.deepEqual(draws, ['rect', 'image', 'rect']);
+  draws.length = 0;
+  value.resetPatternDiagnostics();
+  value.renderPageBackground(canvas, { ...op, gradient: { colors: ['#ffffff', '#000000'] } });
+  assert.equal(value.getPatternDiagnostics().replayedOps, 0);
+  assert.deepEqual(draws, ['rect', 'image', 'rect']);
+});
+
+test('a patterned page needs the background canvas even with a solid fallback color', async () => {
+  const { PageRenderer } = await vite.ssrLoadModule('/src/view/page-renderer.ts');
+  const op = { type: 'pageBackground', backgroundColor: '#ddeeff' };
+  const summary = (pattern?: object) => {
+    const value = Object.create(PageRenderer.prototype);
+    value.wasm = { getPageLayerTree: () => JSON.stringify({ root: { ops: [{ ...op, pattern }] } }) };
+    return value.getLayerPlaneSummaryFromTree(0);
+  };
+  assert.equal(summary().pageBackgroundComplex, false);
+  assert.equal(summary({ patternType: 0 }).pageBackgroundComplex, true);
+});
 
 test('Print clip은 전달된 세대 정책에 따라 원본 또는 장치 경계를 선택한다', () => {
   const value = renderer();

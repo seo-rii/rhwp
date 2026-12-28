@@ -10,11 +10,13 @@ use std::collections::VecDeque;
 mod history;
 use history::{Checkpoint, DEFAULT_HISTORY_BYTES};
 
-use crate::document_core::native_interaction::{legacy_cell_path, NativeTextSelection};
+use crate::document_core::native_interaction::{
+    legacy_cell_path, NativeTextPosition, NativeTextSelection,
+};
 use crate::model::control::Control;
 use crate::DocumentCore;
 
-use super::commands::NativeCharacterFormatting;
+use super::commands::{format_inserted_text, NativeTypingFormat};
 use super::save::{NativeSaveFormat, PreparedSave, SaveSnapshot, SerializedSave};
 use super::{NativeDocumentSession, NativeHostError};
 
@@ -65,10 +67,13 @@ struct Composition {
     /// The replaced span can differ from the user's undo/cancel selection when
     /// an atomic IME event supplies an explicit surrounding-text range.
     replacement_range: NativeTextSelection,
+    /// The span came from overwrite typing, not from the user's selection.
+    overwrites: bool,
     original_text: String,
     original_contains_inline: bool,
     preview_text: Option<String>,
     changed: bool,
+    typing_format: NativeTypingFormat,
 }
 
 /// A single owner of document edits, selection, composition and bounded history.
@@ -79,8 +84,11 @@ struct Composition {
 pub struct NativeEditor {
     session: NativeDocumentSession,
     selection: NativeTextSelection,
-    /// Validated changes reserved for typing at one body caret, including its IME preview.
-    pub(super) pending_character: Option<NativeCharacterFormatting>,
+    pub(super) typing_format: NativeTypingFormat,
+    /// 모양 복사가 기억해 둔 모양. 문서가 아니라 편집기의 상태라서 되돌리지 않는다.
+    pub(super) copied_format: Option<super::style_edit::CopiedFormat>,
+    /// 머리말·꼬리말로 들어오기 전의 본문 선택. 본문으로 나올 때 돌아간다.
+    pub(super) story_return: Option<NativeTextSelection>,
     undo: VecDeque<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     history_capacity: usize,
@@ -153,7 +161,9 @@ impl NativeEditor {
             history_byte_budget: DEFAULT_HISTORY_BYTES,
             session,
             selection,
-            pending_character: None,
+            typing_format: NativeTypingFormat::default(),
+            copied_format: None,
+            story_return: None,
             undo: VecDeque::new(),
             redo: Vec::new(),
             history_capacity,
@@ -164,6 +174,10 @@ impl NativeEditor {
 
     pub fn session(&self) -> &NativeDocumentSession {
         &self.session
+    }
+
+    pub(super) fn session_mut(&mut self) -> &mut NativeDocumentSession {
+        &mut self.session
     }
 
     /// Keep history and selection while replacing fonts; finish IME first.
@@ -273,13 +287,33 @@ impl NativeEditor {
         self.session.check_revision(expected_revision)?;
         self.require_no_composition()?;
         Self::validate_selection(&self.session.core, &selection)?;
-        self.adopt_selection(selection);
+        self.adopt_non_typing_selection(self.after_note_number(selection));
+        if self.story_return.is_some()
+            && (self.session.core)
+                .native_story(&self.selection.focus)
+                .is_none()
+        {
+            self.story_return = None;
+        }
         Ok(self.outcome(false, false))
     }
 
-    fn adopt_selection(&mut self, selection: NativeTextSelection) {
-        if selection != self.selection {
-            self.pending_character = None;
+    /// A note paragraph starts with its automatic number and placeholder. The
+    /// caret stays behind them, so typing and deletion cannot break the number.
+    fn after_note_number(&self, mut selection: NativeTextSelection) -> NativeTextSelection {
+        for position in [&mut selection.anchor, &mut selection.focus] {
+            let start = self.session.core.native_story_text_start(position);
+            if position.scalar_offset < start {
+                position.scalar_offset = start;
+                position.inline_affinity = 0;
+            }
+        }
+        selection
+    }
+
+    fn adopt_non_typing_selection(&mut self, selection: NativeTextSelection) {
+        if self.selection != selection {
+            self.typing_format = NativeTypingFormat::default();
         }
         self.selection = selection;
     }
@@ -304,52 +338,62 @@ impl NativeEditor {
         selection: &NativeTextSelection,
         text: &str,
     ) -> Result<NativeEditOutcome, NativeHostError> {
-        self.check_edit_ready(expected_revision)?;
         Self::validate_text(text)?;
+        self.replace_range_with_controls(expected_revision, selection, text)
+    }
+
+    /// Tabs and forced line breaks stay inside their paragraph. Callers accept
+    /// them only from a key or a clipboard line that names them on purpose.
+    pub(super) fn replace_range_with_controls(
+        &mut self,
+        expected_revision: u64,
+        selection: &NativeTextSelection,
+        text: &str,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.check_edit_ready(expected_revision)?;
         Self::validate_selection(&self.session.core, selection)?;
         let selection_after = Self::replacement_end(selection, text)?;
-        let moved = selection_after != self.selection;
         let (start, end) = selection.ordered();
         let joins_cell_paragraphs =
             !start.cell_path.is_empty() && start.leaf_paragraph() != end.leaf_paragraph();
-        let has_inline = Self::selection_has_inline_objects(&self.session.core, selection)?;
+        let has_inline = Self::selection_has_objects(&self.session.core, selection)?;
         if !joins_cell_paragraphs && self.selected_text(selection) == text && !has_inline {
-            self.selection = selection_after;
-            if moved {
-                self.pending_character = None;
-            }
+            self.adopt_non_typing_selection(selection_after);
             return Ok(self.outcome(false, false));
         }
-        // A committed mutation clears all search data. Only the single-leaf
-        // text operation can prove that other structural addresses survived.
-        let cached = self.session.take_search_for_replacement(start, end);
-        let typing = self
-            .pending_character
-            .clone()
-            .filter(|_| selection == &self.selection);
-        let outcome = if let Some(patch) = typing {
-            let outcome = self.edit_transaction(expected_revision, |core| {
-                Self::apply_typed_replacement(core, selection, text, Some(&patch))?;
-                Ok(selection_after)
-            })?;
-            self.pending_character = Some(patch);
-            Ok(outcome)
-        } else if joins_cell_paragraphs {
+        let formatting = if selection == &self.selection {
+            self.typing_format.clone()
+        } else {
+            NativeTypingFormat::default()
+        };
+        // Formatting changes the shared style table. Keep the whole model as
+        // the undo baseline in that case, even for a single paragraph.
+        // Formulas in the same table change other cells, so they need it too.
+        let formulas = Self::formula_table(&self.session.core, start).is_some();
+        let range = (formatting.is_empty() && !has_inline && !formulas).then_some(selection);
+        let cached = if formulas {
+            None
+        } else {
+            self.session.take_search_for_replacement(start, end)
+        };
+        let outcome = if joins_cell_paragraphs {
             self.edit_explicit_ranges_transaction(expected_revision, |core| {
-                Self::apply_replacement(core, selection, text)?;
+                Self::apply_replacement_with_format(core, selection, text, &formatting)?;
+                Self::recalculate_formulas(core, &selection_after.focus)?;
                 Ok(selection_after)
             })
         } else {
             Self::check_editable_text_span(&self.session.core, &self.selection)?;
-            // Removing an object changes the control list, which text history does not keep.
-            self.commit_edit_transaction((!has_inline).then_some(selection), |core| {
-                let page = Self::apply_replacement(core, selection, text)?;
-                Ok((selection_after, page))
+            self.commit_edit_transaction(range, |core| {
+                let page = Self::apply_replacement_with_format(core, selection, text, &formatting)?;
+                let changed = Self::recalculate_formulas(core, &selection_after.focus)?;
+                Ok((selection_after, page.filter(|_| !changed)))
             })
         }?;
         if let Some(index) = cached {
             self.session.refresh_search_paragraph(index, start);
         }
+        self.typing_format = formatting;
         Ok(outcome)
     }
 
@@ -424,7 +468,7 @@ impl NativeEditor {
             self.release_checkpoint(&after);
             return Err(self.rollback_and_release(before, error));
         }
-        self.adopt_selection(selection_after.clone());
+        self.adopt_non_typing_selection(selection_after.clone());
         self.record(HistoryEntry {
             before,
             after,
@@ -439,6 +483,23 @@ impl NativeEditor {
     pub fn begin_composition(
         &mut self,
         expected_revision: u64,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.start_composition(expected_revision, false)
+    }
+
+    /// Compose over the character after the caret, as overwrite typing does.
+    /// Cancelling, or committing no text, leaves that character in place.
+    pub fn begin_overwrite_composition(
+        &mut self,
+        expected_revision: u64,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.start_composition(expected_revision, true)
+    }
+
+    fn start_composition(
+        &mut self,
+        expected_revision: u64,
+        overwrite: bool,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.session.check_revision(expected_revision)?;
         self.require_no_composition()?;
@@ -455,21 +516,30 @@ impl NativeEditor {
         let next_id = self.next_composition_id.checked_add(1).ok_or_else(|| {
             NativeHostError::LimitExceeded("composition identifiers exhausted".into())
         })?;
-        let original_text = self.selected_text(&self.selection);
-        let original_contains_inline =
-            Self::selection_has_inline_objects(&self.session.core, &self.selection)?;
+        let range = if overwrite {
+            self.overwritten_range(1)?
+        } else {
+            self.selection.clone()
+        };
+        let overwrites = range != self.selection;
+        let original_text = self.selected_text(&range);
+        let original_contains_inline = Self::selection_has_objects(&self.session.core, &range)?;
         ime_edit::check_text_bound(&original_text)?;
-        let range = self.selection.clone();
-        let before = self.checkpoint((!original_contains_inline).then_some(&range));
+        let plain = self.typing_format.is_empty()
+            && !original_contains_inline
+            && Self::formula_table(&self.session.core, range.ordered().0).is_none();
+        let before = self.checkpoint(plain.then_some(&range));
         self.composition = Some(Composition {
             id: self.next_composition_id,
             before,
             selection_before: self.selection.clone(),
-            replacement_range: self.selection.clone(),
+            replacement_range: range,
+            overwrites,
             original_text,
             original_contains_inline,
             preview_text: None,
             changed: false,
+            typing_format: self.typing_format.clone(),
         });
         self.next_composition_id = next_id;
         Ok(self.outcome(false, false))
@@ -484,9 +554,17 @@ impl NativeEditor {
         text: &str,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.session.check_revision(expected_revision)?;
-        let composition = self.require_composition(composition_id)?;
-        ime_edit::check_text_bound(text)?;
+        self.require_composition(composition_id)?;
         Self::validate_text(text)?;
+        self.update_preedit_text(text)
+    }
+
+    pub(super) fn update_preedit_text(
+        &mut self,
+        text: &str,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        ime_edit::check_text_bound(text)?;
+        let composition = self.composition.as_ref().expect("validated active preedit");
         if composition.preview_text.as_deref() == Some(text) {
             return Ok(self.outcome(false, false));
         }
@@ -500,7 +578,19 @@ impl NativeEditor {
                 .preview_text
                 .clone()
                 .filter(|_| composition.changed);
-            self.replace_preview(&before, &selection_before, current, changed.then_some(text))?;
+            let formatting = composition.typing_format.clone();
+            self.replace_preview(
+                &before,
+                &selection_before,
+                current,
+                changed.then_some(text),
+                &formatting,
+            )?;
+            if changed
+                && Self::recalculate_formulas(&mut self.session.core, &selection_after.focus)?
+            {
+                self.session.did_mutate()?;
+            }
         }
         self.selection = selection_after;
         let composition = self.composition.as_mut().expect("validated composition");
@@ -518,10 +608,13 @@ impl NativeEditor {
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.session.check_revision(expected_revision)?;
         let composition = self.require_composition(composition_id)?;
+        if composition.overwrites && composition.preview_text.as_deref() == Some("") {
+            return self.cancel_composition(expected_revision, composition_id);
+        }
         let changed = composition.changed;
         // A host can finish an atomic preview (also on focus loss) with a
         // range or an interior caret. Only its trailing caret keeps typing.
-        let moved = self.pending_character.is_some()
+        let moved = !self.typing_format.is_empty()
             && self.selection
                 != Self::replacement_end(
                     &composition.replacement_range,
@@ -540,10 +633,17 @@ impl NativeEditor {
                 before,
                 after,
                 after_revision: self.session.revision(),
-                text_section: if composition.original_contains_inline {
-                    None
-                } else {
+                text_section: if composition.typing_format.is_empty()
+                    && !composition.original_contains_inline
+                    && Self::formula_table(
+                        &self.session.core,
+                        composition.replacement_range.ordered().0,
+                    )
+                    .is_none()
+                {
                     Self::body_text_section(&composition.replacement_range)
+                } else {
+                    None
                 },
                 selection_before: composition.selection_before,
                 selection_after: self.selection.clone(),
@@ -552,7 +652,7 @@ impl NativeEditor {
             self.release_checkpoint(&before);
         }
         if moved {
-            self.pending_character = None;
+            self.typing_format = NativeTypingFormat::default();
         }
         Ok(self.outcome(false, changed))
     }
@@ -606,8 +706,8 @@ impl NativeEditor {
             .restore(&mut self.session.core, entry.text_section)?;
         self.session.did_mutate()?;
         let entry = self.undo.pop_back().expect("checked history entry");
-        self.pending_character = None;
         self.selection = entry.selection_before.clone();
+        self.typing_format = NativeTypingFormat::default();
         self.redo.push(entry);
         Ok(self.outcome(true, true))
     }
@@ -624,8 +724,8 @@ impl NativeEditor {
             .restore(&mut self.session.core, entry.text_section)?;
         self.session.did_mutate()?;
         let entry = self.redo.pop().expect("checked history entry");
-        self.pending_character = None;
         self.selection = entry.selection_after.clone();
+        self.typing_format = NativeTypingFormat::default();
         self.undo.push_back(entry);
         Ok(self.outcome(true, true))
     }
@@ -732,30 +832,96 @@ impl NativeEditor {
         // Resolve through the editable path to check every ancestor cell's
         // protection before any mutation, including a join through the range.
         core.native_editable_text_paragraph(start)?;
+        if start.scalar_offset < core.native_story_text_start(start) {
+            return Err(NativeHostError::Unsupported(
+                "the automatic note number cannot be edited as text".into(),
+            ));
+        }
         if first == last {
-            return Self::check_inline_deletion_protection(core, selection);
+            Self::check_inline_deletion_protection(core, selection)
         } else {
-            let paragraphs = core.native_text_container(start)?;
-            if paragraphs[first..=last].iter().any(|paragraph| {
-                !paragraph.controls.is_empty()
-                    || !paragraph.field_ranges.is_empty()
-                    || !paragraph.orphan_field_ends.is_empty()
-            }) {
+            Self::check_spanning_deletion(core, start, end)
+        }
+    }
+
+    /// A span across paragraphs also removes the objects inside it. Locked
+    /// objects and fields cut by either edge keep the whole span in place.
+    /// Keep this separate from selection validation: read-only navigation and
+    /// identical-text no-ops do not need to modify an object's paragraph.
+    pub(super) fn check_body_text_span(
+        core: &DocumentCore,
+        selection: &NativeTextSelection,
+    ) -> Result<(), NativeHostError> {
+        let (start, end) = selection.ordered();
+        if start.paragraph == end.paragraph {
+            Self::check_inline_deletion_protection(core, selection)
+        } else {
+            Self::check_spanning_deletion(core, start, end)
+        }
+    }
+
+    pub(super) fn check_spanning_deletion(
+        core: &DocumentCore,
+        start: &NativeTextPosition,
+        end: &NativeTextPosition,
+    ) -> Result<(), NativeHostError> {
+        let first = start.leaf_paragraph() as usize;
+        let last = end.leaf_paragraph() as usize;
+        let from = core.native_layout_offset(start)?;
+        let to = core.native_layout_offset(end)?;
+        let (from_text, to_text) = (start.scalar_offset as usize, end.scalar_offset as usize);
+        let paragraphs = core.native_text_container(start)?;
+        for (index, paragraph) in paragraphs.iter().enumerate().take(last + 1).skip(first) {
+            let (opens, closes) = (index == first, index == last);
+            let whole_fields = paragraph.orphan_field_ends.is_empty()
+                && paragraph.field_ranges.iter().all(|field| {
+                    let before = opens && field.end_char_idx <= from_text;
+                    let after = closes && field.start_char_idx >= to_text;
+                    let removed = (!opens || field.start_char_idx >= from_text)
+                        && (!closes || field.end_char_idx <= to_text);
+                    before || after || removed
+                })
+                && paragraph
+                    .controls
+                    .iter()
+                    .enumerate()
+                    .all(|(slot, control)| {
+                        !matches!(control, Control::Field(_))
+                            || paragraph
+                                .field_ranges
+                                .iter()
+                                .any(|field| field.control_idx == slot)
+                    });
+            if !whole_fields {
                 return Err(NativeHostError::Unsupported(
-                    "cell paragraph joins cannot include semantic controls or field boundaries"
-                        .into(),
+                    "a selection cannot remove only one side of a field".into(),
+                ));
+            }
+            // Floating objects at the end of the last paragraph go with it.
+            let to_end =
+                closes && to == crate::document_core::helpers::logical_paragraph_length(paragraph);
+            let locked = paragraph
+                .controls
+                .iter()
+                .zip(paragraph.logical_control_positions())
+                .any(|(control, slot)| {
+                    let removed = (!opens || slot >= from) && (!closes || slot < to || to_end);
+                    let structural =
+                        matches!(control, Control::SectionDef(_) | Control::ColumnDef(_));
+                    removed && !structural && !super::object_deletion::can_delete_control(control)
+                });
+            if locked {
+                return Err(NativeHostError::Unsupported(
+                    "locked objects cannot be removed with the selected text".into(),
                 ));
             }
         }
         Ok(())
     }
 
-    /// The scalar body-edit surface cannot preserve/export semantic controls
-    /// when removing a paragraph. Inspect the entire validated span, including
-    /// middle paragraphs and floating objects the interaction query can traverse.
-    /// Keep this separate from selection validation: read-only navigation and
-    /// identical-text no-ops do not need to modify an object's paragraph.
-    pub(super) fn check_body_text_span(
+    /// The text-only clipboard and exporter omit objects. Hosts copy those
+    /// spans as fragments.
+    pub(super) fn check_exportable_text_span(
         core: &DocumentCore,
         selection: &NativeTextSelection,
     ) -> Result<(), NativeHostError> {
@@ -767,27 +933,27 @@ impl NativeEditor {
             [start.paragraph as usize..=end.paragraph as usize]
         {
             if paragraph.controls.iter().any(|control| {
-                // Blank documents carry these section/column definitions; core
-                // text editing preserves them. Other controls (including fields,
-                // bookmarks, headers and unknown controls) are not plain text.
+                // Blank documents carry these section/column definitions. Other
+                // controls (including fields, bookmarks, headers and unknown
+                // controls) are not plain text.
                 !matches!(control, Control::SectionDef(_) | Control::ColumnDef(_))
             }) {
                 return Err(NativeHostError::Unsupported(
-                    "body text edits and clipboard export cannot include semantic-control paragraphs"
-                        .into(),
+                    "text clipboard export cannot include semantic-control paragraphs".into(),
                 ));
             }
         }
         Ok(())
     }
 
-    pub(super) fn selection_has_inline_objects(
+    /// Whether removing the selection removes more than text.
+    pub(super) fn selection_has_objects(
         core: &DocumentCore,
         selection: &NativeTextSelection,
     ) -> Result<bool, NativeHostError> {
         let (start, end) = selection.ordered();
         if start.leaf_paragraph() != end.leaf_paragraph() {
-            return Ok(false);
+            return Self::spans_objects(core, start, end);
         }
         let paragraph = core.native_text_paragraph(start)?;
         let from = core.native_layout_offset(start)?;
@@ -797,6 +963,19 @@ impl NativeEditor {
             .iter()
             .zip(paragraph.logical_control_positions())
             .any(|(control, slot)| control.is_logical_inline() && (from..to).contains(&slot)))
+    }
+
+    fn spans_objects(
+        core: &DocumentCore,
+        start: &NativeTextPosition,
+        end: &NativeTextPosition,
+    ) -> Result<bool, NativeHostError> {
+        let first = start.leaf_paragraph() as usize;
+        let last = end.leaf_paragraph() as usize;
+        Ok(core.native_text_container(start)?[first..=last]
+            .iter()
+            .flat_map(|paragraph| &paragraph.controls)
+            .any(|control| !matches!(control, Control::SectionDef(_) | Control::ColumnDef(_))))
     }
 
     fn check_inline_deletion_protection(
@@ -815,7 +994,7 @@ impl NativeEditor {
             if !control.is_logical_inline() || !(from..to).contains(&slot) {
                 continue;
             }
-            if !super::object_deletion::can_delete_inline(control) {
+            if !super::object_deletion::can_delete_control(control) {
                 return Err(NativeHostError::Unsupported(
                     "locked inline objects cannot be removed".into(),
                 ));
@@ -880,25 +1059,18 @@ impl NativeEditor {
             .join("\n")
     }
 
-    fn apply_typed_replacement(
+    fn apply_replacement_with_format(
         core: &mut DocumentCore,
-        range: &NativeTextSelection,
+        selection: &NativeTextSelection,
         text: &str,
-        patch: Option<&NativeCharacterFormatting>,
-    ) -> Result<(), NativeHostError> {
-        Self::apply_replacement(core, range, text)?;
-        if let Some(patch) = patch.filter(|_| !text.is_empty()) {
-            let start = range.ordered().0;
-            let offset = start.scalar_offset as usize;
-            core.apply_char_format_native(
-                start.section as usize,
-                start.paragraph as usize,
-                offset,
-                offset + text.chars().count(),
-                &patch.properties()?,
-            )?;
+        formatting: &NativeTypingFormat,
+    ) -> Result<Option<u32>, NativeHostError> {
+        let page = Self::apply_replacement(core, selection, text)?;
+        if formatting.is_empty() {
+            return Ok(page);
         }
-        Ok(())
+        format_inserted_text(core, selection.ordered().0, text, formatting)?;
+        Ok(None)
     }
 
     pub(super) fn apply_replacement(
@@ -928,27 +1100,35 @@ impl NativeEditor {
             let from = core.native_layout_offset(start)?;
             let to = core.native_layout_offset(end)?;
             if start.cell_path.is_empty() {
-                let result = core.replace_body_text_logical(
+                core.replace_native_editor_body_logical(
                     start.section as usize,
                     start.paragraph as usize,
                     from,
                     to,
                     text,
                 )?;
-                if result.document_pagination_pending {
-                    core.paginate_if_needed();
-                }
-                return Ok(result.affected_page_index);
+            } else {
+                core.replace_native_editor_cell_logical(
+                    start.section as usize,
+                    start.paragraph as usize,
+                    &legacy_cell_path(&start.cell_path),
+                    from,
+                    to,
+                    text,
+                )?;
             }
-            core.replace_cell_text_logical(
-                start.section as usize,
-                start.paragraph as usize,
-                &legacy_cell_path(&start.cell_path),
-                from,
-                to,
-                text,
-            )?;
             return Ok(None);
+        }
+        if start.leaf_paragraph() != end.leaf_paragraph() && Self::spans_objects(core, start, end)?
+        {
+            // The clipboard splice removes text and objects by the same logical
+            // edges that copying uses, then joins the two remaining sides.
+            let caret = core.splice_clipboard_fragment(selection, Vec::new())?;
+            return if text.is_empty() {
+                Ok(None)
+            } else {
+                Self::apply_checked_replacement(core, &caret, text)
+            };
         }
         if !start.cell_path.is_empty() {
             let path = legacy_cell_path(&start.cell_path);
@@ -1035,6 +1215,7 @@ impl NativeEditor {
         range: &NativeTextSelection,
         current: Option<String>,
         text: Option<&str>,
+        formatting: &NativeTypingFormat,
     ) -> Result<(), NativeHostError> {
         self.check_mutation_capacity()?;
         let Some(text) = text else {
@@ -1044,13 +1225,10 @@ impl NativeEditor {
         };
         // A structural selection can span paragraphs and formatted controls.
         // Rebuild it from its full baseline rather than changing its shape twice.
-        // Each formatted preview can register new fonts and shapes. Replaying
-        // from the baseline avoids accumulating temporary jamo in DocInfo.
-        if (range.anchor != range.focus || self.pending_character.is_some())
-            && before.snapshot().is_some()
-        {
+        if (range.anchor != range.focus || !formatting.is_empty()) && before.snapshot().is_some() {
             self.check_snapshot_slots(1)?;
             let rollback = Checkpoint::capture(&mut self.session.core, None);
+            // The first preview already starts from this baseline.
             let reset = if current.is_some() {
                 before.restore(&mut self.session.core, None)
             } else {
@@ -1058,11 +1236,11 @@ impl NativeEditor {
             };
             let result = reset
                 .and_then(|_| {
-                    Self::apply_typed_replacement(
+                    Self::apply_replacement_with_format(
                         &mut self.session.core,
                         range,
                         text,
-                        self.pending_character.as_ref(),
+                        formatting,
                     )
                 })
                 .and_then(|_| self.session.did_mutate().map(|_| ()));
@@ -1081,12 +1259,50 @@ impl NativeEditor {
         };
         // Reject protected spans before changing or restoring anything.
         Self::check_editable_text_span(&self.session.core, &span)?;
-        let result = Self::apply_checked_replacement(&mut self.session.core, &span, text)
-            .and_then(|page| self.session.did_mutate_with_affected_page(page).map(|_| ()));
+        let result = Self::apply_live_preview(
+            &mut self.session.core,
+            range,
+            &span,
+            current.as_deref(),
+            text,
+        )
+        .and_then(|page| self.session.did_mutate_with_affected_page(page).map(|_| ()));
         match result {
             Ok(()) => Ok(()),
             Err(error) => Err(self.restore_composition_preview(before, range, current, error)),
         }
+    }
+
+    fn apply_live_preview(
+        core: &mut DocumentCore,
+        range: &NativeTextSelection,
+        span: &NativeTextSelection,
+        current: Option<&str>,
+        text: &str,
+    ) -> Result<Option<u32>, NativeHostError> {
+        // One Hangul syllable can be overwritten without moving style or
+        // marker boundaries, including around a neighboring inline object.
+        fn single_scalar(text: &str) -> Option<char> {
+            let mut chars = text.chars();
+            let first = chars.next()?;
+            chars.next().is_none().then_some(first)
+        }
+        let point = &range.anchor;
+        if point == &range.focus && point.cell_path.is_empty() {
+            if let Some((previous, next)) = current.and_then(single_scalar).zip(single_scalar(text))
+            {
+                if core.overwrite_body_preedit_scalar(
+                    point.section as usize,
+                    point.paragraph as usize,
+                    point.scalar_offset as usize,
+                    previous,
+                    next,
+                )? {
+                    return Ok(None);
+                }
+            }
+        }
+        Self::apply_checked_replacement(core, span, text)
     }
 
     /// Recover the document state of the previous IME step after an in-place
@@ -1117,7 +1333,7 @@ impl NativeEditor {
 
     fn record(&mut self, mut entry: HistoryEntry) {
         // A formatted composition changes DocInfo too. Restore the full snapshot.
-        if self.pending_character.is_some() {
+        if !self.typing_format.is_empty() {
             entry.text_section = None;
         }
         while let Some(entry) = self.redo.pop() {

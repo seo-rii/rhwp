@@ -3,8 +3,8 @@
 //! The owner dequeues commands in FIFO order. A background export takes its
 //! snapshot at that point and completes independently. Other commands, including
 //! edits and save acknowledgements, still complete in FIFO order.
-//! Only renders are coalesced: a newer accepted render supersedes older renders,
-//! and receipt suppresses frames from a document, revision, font or layout
+//! A newer render supersedes older renders and cached previews. A preview
+//! never supersedes a render. Receipt suppresses frames from a document, revision, font or layout
 //! generation that has since changed. Every accepted request retains one completion credit until
 //! receipt, so an unread completion cannot make the worker block or lose edits.
 //!
@@ -13,7 +13,8 @@
 //! memory. Hosts must also bound runtime count and their own received buffers.
 //! Cancellation covers queued commands, executing renders between stages or
 //! tiles, read-only recovery exports until completion, background exports until
-//! publication, and opens until document replacement. A viewport open also checks
+//! publication, whole-document PDF and markup exports between pages or blocks,
+//! and opens until document replacement. A viewport open also checks
 //! cancellation between layout batches. `close`/Drop discard queued work and unread completions without
 //! joining, and stop rendering at the next boundary. An active synchronous
 //! parse/serialization/Skia call finishes on its owner thread before its document
@@ -32,17 +33,25 @@ use serde::{Deserialize, Serialize};
 pub use crate::diagnostics::open_timings::NativeOpenTimings;
 
 use super::accessibility::{NativeAccessibilityRequest, NativeAccessibilitySnapshot};
-use super::clipboard::{NativeClipboardPayload, MAX_CLIPBOARD_BYTES};
+use super::clipboard::{
+    NativeClipboardPayload, NativeClipboardSource, MAX_CLIPBOARD_BYTES, MAX_FRAGMENT_BYTES,
+    MAX_HTML_OBJECT_BYTES,
+};
+use super::commands::MAX_EQUATION_SCRIPT_BYTES;
 use super::commands::{
     NativeCommandOutcome, NativeEditCommand, NativeImeContext, NativeSelectionFormatting,
-    MAX_EQUATION_SCRIPT_BYTES,
 };
-use super::editable_object::{NativeEditableObject, NativeEquationPatch};
+use super::document_snapshot::{NativeDocumentSnapshot, NativeSnapshotOrigin};
 use super::editor::ime_edit::{NativeImeEdit, NativeImeEditContext, NativeImeReplacement};
 use super::editor::{NativeEditOutcome, NativeEditor};
+use super::equation_object::{NativeEquationObject, NativeEquationPatch};
+use super::header_footer_edit::NativeHeaderFooter;
+use super::page_border_fill::NativePageBorderFill;
 use super::page_setup::NativePageSetup;
 use super::paragraph_style::NativeParagraphStyles;
-use super::picture_object::{NativePictureObject, NativePictureObjectAddress, MAX_PICTURE_BYTES};
+use super::picture_object::{
+    NativeDrawingObject, NativePictureObject, NativePictureObjectAddress, MAX_PICTURE_BYTES,
+};
 use super::render_snapshot::{NativeRenderSnapshot, NativeRenderSnapshotLimits};
 use super::save::NativeSaveCaretPolicy;
 use super::save::{NativeSaveFormat, NativeSaveStatus, NativeSaveToken, PreparedSave};
@@ -52,13 +61,15 @@ use super::table_cell_selection::{
     CELL_SELECTION_RESERVATION, CELL_SUMMARY_RESERVATION,
 };
 use super::table_object::NativeTableObject;
+use super::watermark_edit::NativeWatermark;
 use super::NativePageSize;
 use super::{
     NativeDocumentSession, NativeFrame, NativeHostError, NativePdfImportLayout, MAX_DOCUMENT_BYTES,
     MAX_FRAME_PIXELS,
 };
 use crate::document_core::native_interaction::{
-    NativeCaretRect, NativeHitTest, NativeSelectionRect, NativeTextPosition, NativeTextSelection,
+    NativeCaretRect, NativeCellPathEntry, NativeHitTest, NativeSelectionRect, NativeTextPosition,
+    NativeTextSelection, NATIVE_CELL_PATH_MAX_DEPTH,
 };
 use crate::renderer::raster_pixels::RasterRegion;
 use crate::serializer::ContentLossReport;
@@ -72,6 +83,8 @@ use worker::worker_loop;
 const MAX_OUTSTANDING: usize = 16;
 pub const MAX_LIVE_PDF_PAGES: u32 = 32;
 pub const MAX_LIVE_PDF_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_DOCUMENT_PDF_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_DOCUMENT_MARKUP_BYTES: usize = 32 * 1024 * 1024;
 // Reserve text, structural addresses/keys and optional geometry, including Vec
 // and String allocator slack. Actual retained allocations are checked below.
 const ACCESSIBILITY_RESERVATION_BYTES: usize = 8 * 1024 * 1024;
@@ -109,8 +122,10 @@ pub struct NativeRuntimeConfig {
     /// Includes queued, executing and completed-but-unread requests (1..=16).
     pub max_outstanding: usize,
     /// Aggregate buffer reservations (1..=128 MiB). Renders reserve their exact
-    /// enclosing RGBA output size. Synchronous saves and recovery exports each
-    /// reserve 128 MiB, copy/cut 1 MiB, accessibility 8 MiB and PageSizes 16 bytes
+    /// enclosing RGBA output size. Cached previews reserve the actual source
+    /// grid on the owner immediately before allocating the output, zero on miss.
+    /// Synchronous saves and recovery exports each
+    /// reserve 128 MiB, copy/cut 1 MiB, accessibility 8 MiB and PageSizes 24 bytes
     /// per page before acceptance.
     /// PDF and background saves reserve the caller's capped output budget. Render snapshot
     /// input estimates are charged after the bounded query, with its ceiling clamped to this
@@ -147,9 +162,21 @@ impl From<NativeRuntimeRegion> for RasterRegion {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NativeMarkupFormat {
+    Html,
+    WordHtml,
+    Docx,
+}
+
 /// Typed transport commands; no engine or renderer crosses the thread boundary.
 /// New and all open commands replace a document only when `replace` names its exact
 /// current revision. Passing that target explicitly discards its unsaved state.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Rust clients construct ExecuteCommand by value. The worker queue holds at most 16 commands and ordinary editor input avoids a payload allocation."
+)]
 #[derive(Serialize, Deserialize)]
 #[serde(
     tag = "op",
@@ -181,6 +208,20 @@ pub enum NativeRuntimeCommand {
         replace: Option<NativeRuntimeTarget>,
         bytes: Vec<u8>,
     },
+    #[serde(skip)]
+    OpenDocumentSnapshot {
+        replace: Option<NativeRuntimeTarget>,
+        snapshot: Arc<NativeDocumentSnapshot>,
+    },
+    ExportDocumentSnapshot {
+        target: NativeRuntimeTarget,
+    },
+    #[serde(skip)]
+    CommitDocumentSnapshot {
+        target: NativeRuntimeTarget,
+        snapshot: Arc<NativeDocumentSnapshot>,
+        selection: NativeTextSelection,
+    },
     Info {},
     ExecuteCommand {
         target: NativeRuntimeTarget,
@@ -191,41 +232,91 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         bytes: Vec<u8>,
     },
-    EditableObjectAt {
+    ShapeObject {
         target: NativeRuntimeTarget,
-        page: u32,
-        x: f64,
-        y: f64,
+        address: NativePictureObjectAddress,
     },
     ExportPictureOriginal {
         target: NativeRuntimeTarget,
         address: NativePictureObjectAddress,
         max_output_bytes: Option<usize>,
     },
+    #[serde(skip)]
+    InsertPictureAt {
+        target: NativeRuntimeTarget,
+        bytes: Vec<u8>,
+        options: super::picture_object::NativePictureInsertOptions,
+    },
     PictureObjectAt {
         target: NativeRuntimeTarget,
         page: u32,
         x: f64,
         y: f64,
+        #[serde(default)]
+        include_shapes: bool,
+        #[serde(default)]
+        include_equations: bool,
     },
     PictureObject {
         target: NativeRuntimeTarget,
         page: u32,
         address: NativePictureObjectAddress,
     },
+    TextShape {
+        target: NativeRuntimeTarget,
+        selection: NativeTextSelection,
+        #[serde(default)]
+        cell_block: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
+    },
     SelectionFormatting {
         target: NativeRuntimeTarget,
         font_generation: u64,
         selection: NativeTextSelection,
     },
+    DocumentHistory {
+        target: NativeRuntimeTarget,
+        section: u32,
+        start: u32,
+    },
+    AgentInspect {
+        target: NativeRuntimeTarget,
+        query: super::agent_document::NativeAgentQuery,
+    },
     ParagraphStyles {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
+    },
+    /// Read-only details for editor menus and dialogs.
+    DocumentQuery {
+        target: NativeRuntimeTarget,
+        query: super::document_query::NativeDocumentQuery,
+    },
+    HeaderFooter {
+        target: NativeRuntimeTarget,
+        page: u32,
+        is_header: bool,
+    },
+    Watermark {
+        target: NativeRuntimeTarget,
+        page: u32,
+    },
+    PageBorderFill {
+        target: NativeRuntimeTarget,
+        page: u32,
     },
     PageSetup {
         target: NativeRuntimeTarget,
         page: Option<u32>,
         section: Option<u32>,
+    },
+    TableResizeEdge {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        page: u32,
+        point: NativeTableCellPoint,
+        tolerance: f64,
     },
     TableObject {
         target: NativeRuntimeTarget,
@@ -273,6 +364,19 @@ pub enum NativeRuntimeCommand {
         expected: Box<NativeImeEditContext>,
         edit: NativeImeEdit,
     },
+    CopyFragment {
+        target: NativeRuntimeTarget,
+        source: NativeClipboardSource,
+    },
+    RemoveFragment {
+        target: NativeRuntimeTarget,
+        source: NativeClipboardSource,
+    },
+    #[serde(skip_deserializing)]
+    PasteFragment {
+        target: NativeRuntimeTarget,
+        bytes: Vec<u8>,
+    },
     CopySelection {
         target: NativeRuntimeTarget,
     },
@@ -284,6 +388,11 @@ pub enum NativeRuntimeCommand {
         text: String,
     },
     PasteHtml {
+        target: NativeRuntimeTarget,
+        html: String,
+    },
+    /// Paste HTML with its tables and embedded pictures into the current text.
+    PasteHtmlObjects {
         target: NativeRuntimeTarget,
         html: String,
     },
@@ -324,24 +433,39 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         page: u32,
     },
+    PageDimensions {
+        target: NativeRuntimeTarget,
+        page_count: u32,
+    },
     PageSizes {
         target: NativeRuntimeTarget,
         first_page: u32,
         page_count: u32,
     },
+    /// `page` picks the page of a header or footer that is drawn on many pages.
     CaretRect {
         target: NativeRuntimeTarget,
         position: NativeTextPosition,
+        #[serde(default)]
+        page: Option<u32>,
     },
     HitTest {
         target: NativeRuntimeTarget,
         page: u32,
         x: f64,
         y: f64,
+        /// Enter header and footer text. The default leaves both areas inert.
+        #[serde(default)]
+        header_footer: bool,
+        /// Keep the hit inside the header, footer or note of this position.
+        #[serde(default)]
+        within: Option<NativeTextPosition>,
     },
     SelectionRects {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
+        #[serde(default)]
+        page: Option<u32>,
     },
     CloseDocument {
         target: NativeRuntimeTarget,
@@ -353,6 +477,9 @@ pub enum NativeRuntimeCommand {
         first_page: u32,
         page_count: u32,
         max_output_bytes: usize,
+        /// Include structure tags and the reading order.
+        #[serde(default)]
+        tagged: bool,
     },
     /// Synchronous compatibility export. Limited to MAX_LIVE_PDF_PAGES.
     ExportPdf {
@@ -360,6 +487,21 @@ pub enum NativeRuntimeCommand {
         font_generation: u64,
         first_page: u32,
         page_count: u32,
+        max_output_bytes: usize,
+        /// Include structure tags and the reading order.
+        #[serde(default)]
+        tagged: bool,
+    },
+    /// Print all pages of the designated live revision into one PDF.
+    ExportDocumentPdf {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        max_output_bytes: usize,
+    },
+    /// Export the live revision as HTML, Word-compatible HTML, or a DOCX package.
+    ExportDocumentMarkup {
+        target: NativeRuntimeTarget,
+        format: NativeMarkupFormat,
         max_output_bytes: usize,
     },
     RenderRegion {
@@ -384,6 +526,18 @@ pub enum NativeRuntimeCommand {
         page: u32,
         region: NativeRuntimeRegion,
         scale: f64,
+        #[serde(default)]
+        sampling_border: u8,
+    },
+    /// Query a fully covered lower grid without scheduling new raster work.
+    /// A preview never supersedes the target-scale render.
+    CachedTiledPreview {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        layout_generation: u64,
+        page: u32,
+        region: NativeRuntimeRegion,
+        scale: f64,
     },
     /// Release rebuildable document, raster and renderer caches on the owner thread.
     ClearCaches {
@@ -397,6 +551,13 @@ pub enum NativeRuntimeCommand {
     RasterCacheStats {
         target: NativeRuntimeTarget,
     },
+    /// Editor-only paint options. This command does not change the document revision.
+    SetEditorViewMarks {
+        target: NativeRuntimeTarget,
+        paragraph_marks: bool,
+        control_codes: bool,
+        transparent_borders: bool,
+    },
     BeginEdit {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
@@ -409,6 +570,12 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         text: String,
     },
+    /// One atomic, possibly multi-paragraph paste at a captured scalar range.
+    PasteTextRange {
+        target: NativeRuntimeTarget,
+        selection: NativeTextSelection,
+        text: String,
+    },
     /// Replace a caller-named range, preserving the live selection for undo.
     ReplaceRange {
         target: NativeRuntimeTarget,
@@ -416,6 +583,10 @@ pub enum NativeRuntimeCommand {
         text: String,
     },
     BeginComposition {
+        target: NativeRuntimeTarget,
+    },
+    /// Compose over the character after a collapsed caret.
+    BeginOverwriteComposition {
         target: NativeRuntimeTarget,
     },
     UpdateComposition {
@@ -482,56 +653,132 @@ impl NativeRuntimeCommand {
     fn is_render(&self) -> bool {
         matches!(
             self,
-            Self::RenderRegion { .. } | Self::RenderPatch { .. } | Self::RenderTiledRegion { .. }
+            Self::RenderRegion { .. }
+                | Self::RenderPatch { .. }
+                | Self::RenderTiledRegion { .. }
+                | Self::CachedTiledPreview { .. }
         )
     }
 
     fn byte_reservation(&self) -> Result<usize, NativeRuntimeError> {
+        if let Self::PageDimensions { page_count, .. } = self {
+            let count = *page_count as usize;
+            if count > super::view::MAX_VIEW_PAGES {
+                return Err(NativeRuntimeError::InvalidArgument);
+            }
+            return Ok(count * std::mem::size_of::<super::view::NativeViewSize>());
+        }
         if let Self::ExportRenderSnapshot { limits, .. } = self {
             limits
                 .validate()
                 .map_err(|_| NativeRuntimeError::InvalidArgument)?;
             return Ok(0);
         }
-        if let Self::ExportPictureOriginal {
+        if let Self::ExportDocumentMarkup {
             max_output_bytes, ..
         } = self
         {
-            if !(1..=MAX_DOCUMENT_BYTES).contains(&max_output_bytes.unwrap_or(MAX_DOCUMENT_BYTES)) {
+            if !(1..=MAX_DOCUMENT_MARKUP_BYTES).contains(max_output_bytes) {
                 return Err(NativeRuntimeError::InvalidArgument);
             }
-            // The worker reserves the embedded resource's byte bound before loading it.
-            return Ok(0);
+            return Ok(*max_output_bytes);
         }
-        if let Self::ExportPdfBackground {
-            first_page,
-            page_count,
-            max_output_bytes,
+        if let Self::ShapeObject { address, .. }
+        | Self::ExecuteCommand {
+            command:
+                NativeEditCommand::EditShapeText { shape: address }
+                | NativeEditCommand::MovePictureObject {
+                    picture: address, ..
+                },
             ..
+        } = self
+        {
+            return Ok(address
+                .cell_path
+                .capacity()
+                .saturating_mul(std::mem::size_of::<
+                    crate::document_core::native_interaction::NativeCellPathEntry,
+                >()));
         }
-        | Self::ExportPdf {
-            first_page,
-            page_count,
+        if let Self::ExecuteCommand {
+            command: NativeEditCommand::UpdateShapeObject { shape, properties },
+            ..
+        } = self
+        {
+            let address_bytes = shape
+                .cell_path
+                .capacity()
+                .saturating_mul(std::mem::size_of::<
+                    crate::document_core::native_interaction::NativeCellPathEntry,
+                >());
+            return Ok(
+                address_bytes.saturating_add(super::shape_object::property_bytes(properties))
+            );
+        }
+        if let Self::ExportPictureOriginal {
+            address,
             max_output_bytes,
             ..
         } = self
         {
-            if *page_count == 0
-                || (!self.is_background() && *page_count > MAX_LIVE_PDF_PAGES)
-                || first_page.checked_add(*page_count).is_none()
-                || !(1..=MAX_LIVE_PDF_BYTES).contains(max_output_bytes)
-            {
+            if max_output_bytes.is_some_and(|bytes| !(1..=MAX_DOCUMENT_BYTES).contains(&bytes)) {
+                return Err(NativeRuntimeError::InvalidArgument);
+            }
+            return Ok(address
+                .cell_path
+                .capacity()
+                .saturating_mul(std::mem::size_of::<
+                    crate::document_core::native_interaction::NativeCellPathEntry,
+                >()));
+        }
+        let pdf_budget = match self {
+            Self::ExportPdfBackground {
+                first_page,
+                page_count,
+                max_output_bytes,
+                ..
+            }
+            | Self::ExportPdf {
+                first_page,
+                page_count,
+                max_output_bytes,
+                ..
+            } => {
+                if *page_count == 0
+                    || (!self.is_background() && *page_count > MAX_LIVE_PDF_PAGES)
+                    || first_page.checked_add(*page_count).is_none()
+                {
+                    return Err(NativeRuntimeError::InvalidArgument);
+                }
+                Some((*max_output_bytes, MAX_LIVE_PDF_BYTES))
+            }
+            Self::ExportDocumentPdf {
+                max_output_bytes, ..
+            } => Some((*max_output_bytes, MAX_DOCUMENT_PDF_BYTES)),
+            _ => None,
+        };
+        if let Some((bytes, limit)) = pdf_budget {
+            if !(1..=limit).contains(&bytes) {
                 return Err(NativeRuntimeError::InvalidArgument);
             }
             return Ok(if cfg!(feature = "native-skia") {
-                *max_output_bytes
+                bytes
             } else {
                 0
             });
         }
+        if let Self::RenderTiledRegion {
+            sampling_border, ..
+        } = self
+        {
+            if !matches!(sampling_border, 0 | 2) {
+                return Err(NativeRuntimeError::InvalidArgument);
+            }
+        }
         if let Self::RenderRegion { region, scale, .. }
         | Self::RenderPatch { region, scale, .. }
-        | Self::RenderTiledRegion { region, scale, .. } = self
+        | Self::RenderTiledRegion { region, scale, .. }
+        | Self::CachedTiledPreview { region, scale, .. } = self
         {
             NativeDocumentSession::check_scale(*scale)
                 .map_err(|_| NativeRuntimeError::InvalidArgument)?;
@@ -541,10 +788,15 @@ impl NativeRuntimeCommand {
             } else {
                 (options.max_dimension, MAX_FRAME_PIXELS)
             };
-            return RasterRegion::from(*region)
+            let window = RasterRegion::from(*region)
                 .pixel_window(*scale, dimension, pixels)
-                .map(|window| window.output_bytes)
-                .map_err(|_| NativeRuntimeError::InvalidArgument);
+                .map_err(|_| NativeRuntimeError::InvalidArgument)?;
+            // Only the owner knows whether a preview is cached and at which scale.
+            return Ok(if matches!(self, Self::CachedTiledPreview { .. }) {
+                0
+            } else {
+                window.output_bytes
+            });
         }
         let selection_bytes = |selection: &NativeTextSelection| {
             selection
@@ -552,60 +804,30 @@ impl NativeRuntimeCommand {
                 .cell_path
                 .capacity()
                 .checked_add(selection.focus.cell_path.capacity())?
-                .checked_mul(std::mem::size_of::<
-                    crate::document_core::native_interaction::NativeCellPathEntry,
-                >())
+                .checked_mul(std::mem::size_of::<NativeCellPathEntry>())
         };
-        let bytes = match self {
-            Self::TableCellSelection {
-                summary_only,
-                anchor,
-                focus,
-                cells,
-                ..
-            } => {
-                let paths = [anchor, focus]
-                    .into_iter()
-                    .flatten()
-                    .map(|p| p.cell_path.capacity())
-                    .try_fold(0usize, usize::checked_add);
-                paths
-                    .and_then(|n| {
-                        n.checked_mul(std::mem::size_of::<
-                            crate::document_core::native_interaction::NativeCellPathEntry,
-                        >())
-                    })
-                    .and_then(|n| {
-                        n.checked_add(cells.capacity().checked_mul(std::mem::size_of::<u32>())?)
-                    })
-                    .map(|n| {
-                        n.max(if *summary_only {
-                            CELL_SUMMARY_RESERVATION
-                        } else {
-                            CELL_SELECTION_RESERVATION
-                        })
-                    })
-            }
-            Self::TableCellAppearance {
-                selection, cells, ..
-            } => selection_bytes(selection).and_then(|n| {
-                n.checked_add(cells.capacity().checked_mul(std::mem::size_of::<u32>())?)
-            }),
-            Self::ExecuteCommand {
+        let selection_cells = match self {
+            Self::TextShape { cells, .. }
+            | Self::TableCellAppearance { cells, .. }
+            | Self::TableCellSelection { cells, .. }
+            | Self::ExecuteCommand {
                 command:
-                    NativeEditCommand::FormatTableCells {
-                        selection,
-                        cells,
-                        properties,
-                        ..
-                    },
+                    NativeEditCommand::FormatTextShape { cells, .. }
+                    | NativeEditCommand::FormatTableCells { cells, .. }
+                    | NativeEditCommand::FormatTableCellText { cells, .. }
+                    | NativeEditCommand::EditTableGrid { cells, .. },
                 ..
-            } => selection_bytes(selection)
-                .and_then(|n| {
-                    n.checked_add(cells.capacity().checked_mul(std::mem::size_of::<u32>())?)
-                })
-                .and_then(|n| n.checked_add(super::commands::property_bytes(properties))),
-            Self::InsertPicture { bytes, .. } => {
+            } => Some(cells),
+            _ => None,
+        };
+        if selection_cells.is_some_and(|cells| cells.len() > 16_384) {
+            return Err(NativeRuntimeError::InvalidArgument);
+        }
+        let selection_cell_bytes = selection_cells.map_or(0, |cells| {
+            cells.capacity().saturating_mul(std::mem::size_of::<u32>())
+        });
+        let bytes = match self {
+            Self::InsertPicture { bytes, .. } | Self::InsertPictureAt { bytes, .. } => {
                 if bytes.len() > MAX_PICTURE_BYTES {
                     return Err(NativeRuntimeError::InvalidArgument);
                 }
@@ -621,6 +843,60 @@ impl NativeRuntimeCommand {
                 .checked_add(password.as_ref().map_or(0, Vec::capacity)),
             Self::OpenRecovery { bytes, .. } => Some(bytes.capacity()),
             Self::ExecuteCommand {
+                command: NativeEditCommand::AppendPage { blocks },
+                ..
+            } => Some(
+                super::commands::authored_page::request_bytes(blocks)
+                    .map_err(|_| NativeRuntimeError::InvalidArgument)?,
+            ),
+            Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::InsertBodyParagraphs {
+                        anchor,
+                        paragraphs,
+                        style,
+                        ..
+                    }
+                    | NativeEditCommand::InsertCellParagraphs {
+                        anchor,
+                        paragraphs,
+                        style,
+                    },
+                ..
+            } => {
+                let cell = matches!(
+                    self,
+                    Self::ExecuteCommand {
+                        command: NativeEditCommand::InsertCellParagraphs { .. },
+                        ..
+                    }
+                );
+                if cell == anchor.cell_path.is_empty()
+                    || anchor.cell_path.len() > NATIVE_CELL_PATH_MAX_DEPTH
+                    || paragraphs.is_empty()
+                    || paragraphs.len() > 128
+                {
+                    return Err(NativeRuntimeError::InvalidArgument);
+                }
+                paragraphs
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<String>())
+                    .and_then(|n| {
+                        n.checked_add(
+                            anchor
+                                .cell_path
+                                .capacity()
+                                .checked_mul(std::mem::size_of::<NativeCellPathEntry>())?,
+                        )
+                    })
+                    .and_then(|n| n.checked_add(style.as_ref().map_or(0, String::capacity)))
+                    .and_then(|n| {
+                        paragraphs
+                            .iter()
+                            .try_fold(n, |total, s| total.checked_add(s.capacity()))
+                    })
+            }
+            Self::ExecuteCommand {
                 command:
                     NativeEditCommand::InsertEquation { script, .. }
                     | NativeEditCommand::UpdateEquationObject {
@@ -633,28 +909,225 @@ impl NativeRuntimeCommand {
                     },
                 ..
             } => Some(script.capacity()),
+            Self::PictureObjectAt {
+                include_equations: true,
+                ..
+            } => Some(MAX_EQUATION_SCRIPT_BYTES),
+            Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::UpdatePictureObject {
+                        caption_text,
+                        caption_paragraph_edits,
+                        description,
+                        ..
+                    },
+                ..
+            } => Some(
+                caption_paragraph_edits
+                    .as_ref()
+                    .map_or(0, |edits| {
+                        edits.iter().fold(0usize, |bytes, (index, text)| {
+                            bytes
+                                .saturating_add(std::mem::size_of::<(String, String)>())
+                                .saturating_add(index.capacity())
+                                .saturating_add(text.capacity())
+                        })
+                    })
+                    .saturating_add(caption_text.as_ref().map_or(0, String::capacity))
+                    .saturating_add(description.as_ref().map_or(0, String::capacity)),
+            ),
+            Self::ExecuteCommand {
+                command: NativeEditCommand::ResizePictureObject { description, .. },
+                ..
+            } => Some(description.as_ref().map_or(0, String::capacity)),
+            Self::ExecuteCommand {
+                command: NativeEditCommand::SetFormControl { form, change },
+                ..
+            } => form
+                .retained_bytes()
+                .checked_add(change.text.as_ref().map_or(0, String::capacity)),
             Self::Replace { text, .. }
             | Self::UpdateComposition { text, .. }
             | Self::PasteText { text, .. } => Some(text.capacity()),
             Self::PasteHtml { html, .. } => Some(html.capacity()),
+            Self::PasteHtmlObjects { html, .. } => {
+                if html.len() > MAX_HTML_OBJECT_BYTES {
+                    return Err(NativeRuntimeError::InvalidArgument);
+                }
+                Some(html.capacity())
+            }
+            Self::CopyFragment { source, .. } => source
+                .retained_bytes()
+                .checked_add(MAX_FRAGMENT_BYTES + MAX_CLIPBOARD_BYTES),
+            Self::RemoveFragment { source, .. } => Some(source.retained_bytes()),
+            Self::PasteFragment { bytes, .. } => {
+                if bytes.len() > MAX_FRAGMENT_BYTES {
+                    return Err(NativeRuntimeError::InvalidArgument);
+                }
+                Some(bytes.capacity())
+            }
             Self::CopySelection { .. } | Self::CutSelection { .. } => Some(MAX_CLIPBOARD_BYTES),
             Self::BeginEdit { selection, .. }
             | Self::SetSelection { selection, .. }
             | Self::SelectionFormatting { selection, .. }
+            | Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::EditTableGrid { selection, .. }
+                    | NativeEditCommand::DeleteBodyParagraph { selection },
+                ..
+            }
             | Self::ParagraphStyles { selection, .. } => selection_bytes(selection),
+            Self::TextShape { selection, .. } | Self::TableCellAppearance { selection, .. } => {
+                selection_bytes(selection)
+            }
+            Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::FormatTextShape {
+                        selection,
+                        paragraph,
+                        character,
+                        ..
+                    },
+                ..
+            } => selection_bytes(selection)
+                .and_then(|n| {
+                    n.checked_add(super::commands::cell_appearance::property_bytes(paragraph))
+                })
+                .and_then(|n| {
+                    n.checked_add(super::commands::cell_appearance::property_bytes(character))
+                }),
+            Self::ExecuteCommand {
+                command: NativeEditCommand::SetDocumentPageLayout { change },
+                ..
+            } => Some(change.retained_bytes()),
+            Self::ExecuteCommand {
+                command: NativeEditCommand::SetPageBorderFill { properties, .. },
+                ..
+            } => Some(super::commands::cell_appearance::property_bytes(properties)),
+            Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::FormatTableCells {
+                        selection,
+                        properties,
+                        ..
+                    },
+                ..
+            } => selection_bytes(selection).and_then(|bytes| {
+                bytes.checked_add(super::commands::cell_appearance::property_bytes(properties))
+            }),
+            Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::FormatTableCellText {
+                        selection,
+                        characters,
+                        ..
+                    },
+                ..
+            } => selection_bytes(selection).and_then(|bytes| {
+                bytes.checked_add(characters.as_ref().map_or(0, |format| {
+                    format.font_name.as_ref().map_or(0, String::capacity)
+                        + format
+                            .font_slot_names
+                            .iter()
+                            .flatten()
+                            .flatten()
+                            .map(String::capacity)
+                            .sum::<usize>()
+                        + format.text_color.as_ref().map_or(0, String::capacity)
+                        + format.shade_color.as_ref().map_or(0, String::capacity)
+                }))
+            }),
             Self::ReplaceRange {
                 selection, text, ..
+            }
+            | Self::PasteTextRange {
+                selection, text, ..
             } => selection_bytes(selection).and_then(|bytes| bytes.checked_add(text.capacity())),
-            Self::CaretRect { position, .. } | Self::TableObject { position, .. } => position
+            Self::ExecuteCommand {
+                command: NativeEditCommand::DocumentObjectAction { selection, action },
+                ..
+            } => selection_bytes(selection)
+                .and_then(|n| n.checked_add(serde_json::to_vec(action).ok()?.len())),
+            Self::ExecuteCommand {
+                command: NativeEditCommand::CreatePopulatedTable { anchor, cells, .. },
+                ..
+            } => cells
+                .capacity()
+                .checked_mul(std::mem::size_of::<String>())
+                .and_then(|bytes| {
+                    cells
+                        .iter()
+                        .try_fold(bytes, |n, value| n.checked_add(value.capacity()))
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(anchor.as_ref().map_or(0, |p| {
+                        p.cell_path.capacity().saturating_mul(std::mem::size_of::<
+                            crate::document_core::native_interaction::NativeCellPathEntry,
+                        >())
+                    }))
+                }),
+            Self::ExecuteCommand {
+                command: NativeEditCommand::EditAddressedTable { position, action },
+                ..
+            } => position
+                .cell_path
+                .capacity()
+                .checked_mul(std::mem::size_of::<
+                    crate::document_core::native_interaction::NativeCellPathEntry,
+                >())
+                .and_then(|bytes| bytes.checked_add(action.retained_bytes())),
+            Self::DocumentQuery { .. } => Some(super::document_query::MAX_DOCUMENT_QUERY_BYTES),
+            Self::HitTest { within, .. } => within.as_ref().map_or(Some(0), |position| {
+                position
+                    .cell_path
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<
+                        crate::document_core::native_interaction::NativeCellPathEntry,
+                    >())
+            }),
+            Self::AgentInspect {
+                query:
+                    super::agent_document::NativeAgentQuery::TableCell { position, .. }
+                    | super::agent_document::NativeAgentQuery::TextLeaf { position }
+                    | super::agent_document::NativeAgentQuery::ParagraphStyles { position },
+                ..
+            }
+            | Self::ExecuteCommand {
+                command: NativeEditCommand::ResizeTableEdge { position, .. },
+                ..
+            }
+            | Self::CaretRect { position, .. }
+            | Self::TableObject { position, .. } => position
                 .cell_path
                 .capacity()
                 .checked_mul(std::mem::size_of::<
                     crate::document_core::native_interaction::NativeCellPathEntry,
                 >()),
+            Self::TableCellSelection {
+                anchor,
+                focus,
+                summary_only,
+                ..
+            } => [anchor, focus]
+                .into_iter()
+                .flatten()
+                .map(|position| position.cell_path.capacity())
+                .try_fold(0usize, usize::checked_add)
+                .and_then(|length| {
+                    length.checked_mul(std::mem::size_of::<
+                        crate::document_core::native_interaction::NativeCellPathEntry,
+                    >())
+                })
+                .map(|bytes| {
+                    bytes.max(if *summary_only {
+                        CELL_SUMMARY_RESERVATION
+                    } else {
+                        CELL_SELECTION_RESERVATION
+                    })
+                }),
             Self::SelectionRects { selection, .. } => {
                 selection_bytes(selection).map(|input| input.max(1024 * 1024))
             }
-            Self::EditableObjectAt { .. } => Some(MAX_EQUATION_SCRIPT_BYTES),
             Self::PrepareSave { .. } | Self::ExportRecoverySnapshot { .. } => {
                 Some(MAX_DOCUMENT_BYTES)
             }
@@ -666,6 +1139,9 @@ impl NativeRuntimeCommand {
                 }
                 Some(*max_output_bytes)
             }
+            Self::ExportDocumentSnapshot { .. } => Some(MAX_DOCUMENT_BYTES),
+            Self::OpenDocumentSnapshot { snapshot, .. }
+            | Self::CommitDocumentSnapshot { snapshot, .. } => Some(snapshot.retained_bytes()),
             Self::ImeContext { .. } | Self::ImeEditContext { .. } => Some(64 * 1024),
             Self::ApplyImeEdit { expected, edit, .. } => {
                 let replacement_bytes = match edit {
@@ -733,7 +1209,9 @@ impl NativeRuntimeCommand {
             }
             _ => Some(0),
         };
-        bytes.ok_or(NativeRuntimeError::ByteCapacity)
+        bytes
+            .and_then(|bytes| bytes.checked_add(selection_cell_bytes))
+            .ok_or(NativeRuntimeError::ByteCapacity)
     }
 }
 
@@ -833,22 +1311,61 @@ impl NativeRuntimePreparedSave {
 }
 
 pub enum NativeRuntimeOutput {
+    DocumentSnapshot {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        snapshot: Arc<NativeDocumentSnapshot>,
+    },
+    DocumentHistory {
+        target: NativeRuntimeTarget,
+        history: super::history::NativeHistoryChunk,
+    },
     Info(NativeRuntimeInfo),
     CommandExecuted(NativeCommandOutcome),
+    PictureMoved {
+        result: NativeCommandOutcome,
+        address: NativePictureObjectAddress,
+    },
     SelectionFormatting {
         target: NativeRuntimeTarget,
         font_generation: u64,
         selection: NativeTextSelection,
         formatting: NativeSelectionFormatting,
     },
+    AgentInspection {
+        target: NativeRuntimeTarget,
+        report: String,
+    },
     ParagraphStyles {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
         paragraph_styles: NativeParagraphStyles,
     },
+    DocumentQuery {
+        target: NativeRuntimeTarget,
+        data: String,
+    },
+    HeaderFooter {
+        target: NativeRuntimeTarget,
+        header_footer: NativeHeaderFooter,
+    },
+    Watermark {
+        target: NativeRuntimeTarget,
+        watermark: NativeWatermark,
+    },
+    PageBorderFill {
+        target: NativeRuntimeTarget,
+        border_fill: NativePageBorderFill,
+    },
     PageSetup {
         target: NativeRuntimeTarget,
         page_setup: NativePageSetup,
+    },
+    TableResizeEdge {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        page: u32,
+        edge: Option<super::table_resize::NativeTableResizeEdge>,
     },
     TableObject {
         target: NativeRuntimeTarget,
@@ -856,12 +1373,10 @@ pub enum NativeRuntimeOutput {
         page: u32,
         table: NativeTableObject,
     },
-    EditableObject {
+    TextShape {
         target: NativeRuntimeTarget,
-        font_generation: u64,
-        page: u32,
-        object: Option<NativeEditableObject>,
-        picture_address: Option<NativePictureObjectAddress>,
+        values: super::commands::text_shape::NativeTextShape,
+        editable: bool,
     },
     TableCellAppearance {
         target: NativeRuntimeTarget,
@@ -878,6 +1393,8 @@ pub enum NativeRuntimeOutput {
         font_generation: u64,
         page: u32,
         picture: Option<NativePictureObject>,
+        shape: Option<NativeDrawingObject>,
+        equation: Option<NativeEquationObject>,
     },
     SystemFontFamilies {
         target: NativeRuntimeTarget,
@@ -885,6 +1402,11 @@ pub enum NativeRuntimeOutput {
     },
     ImeContext(NativeImeContext),
     ImeEditContext(Box<NativeImeEditContext>),
+    ClipboardFragment {
+        target: NativeRuntimeTarget,
+        payload: NativeClipboardPayload,
+        bytes: Box<[u8]>,
+    },
     Clipboard {
         payload: NativeClipboardPayload,
         outcome: Option<NativeEditOutcome>,
@@ -923,6 +1445,10 @@ pub enum NativeRuntimeOutput {
         page: u32,
         size: NativePageSize,
     },
+    PageDimensions {
+        target: NativeRuntimeTarget,
+        pages: Vec<super::view::NativeViewSize>,
+    },
     PageSizes {
         target: NativeRuntimeTarget,
         first_page: u32,
@@ -941,9 +1467,18 @@ pub enum NativeRuntimeOutput {
         rects: Vec<NativeSelectionRect>,
     },
     Edited(NativeEditOutcome),
+    ShapeObject {
+        target: NativeRuntimeTarget,
+        shape: super::shape_object::NativeShapeObject,
+    },
     PictureOriginal {
         target: NativeRuntimeTarget,
         original: super::picture_object::NativePictureOriginal,
+    },
+    ExportedDocumentMarkup {
+        target: NativeRuntimeTarget,
+        format: NativeMarkupFormat,
+        bytes: Box<[u8]>,
     },
     ExportedPdf {
         target: NativeRuntimeTarget,
@@ -956,6 +1491,13 @@ pub enum NativeRuntimeOutput {
         document_id: NativeRequestId,
         layout_generation: u64,
         frame: NativeFrame,
+    },
+    CachedTiledPreview {
+        document_id: NativeRequestId,
+        layout_generation: u64,
+        page: u32,
+        requested_scale: f64,
+        preview: Option<(f64, NativeFrame)>,
     },
     /// Bytes and loss report from a single read-only export. There is no token to settle.
     RecoverySnapshot {
@@ -979,19 +1521,29 @@ pub enum NativeRuntimeOutput {
 impl fmt::Debug for NativeRuntimeOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::DocumentSnapshot { .. } => "DocumentSnapshot",
             Self::Info(_) => "Info",
             Self::CommandExecuted(_) => "CommandExecuted",
+            Self::PictureMoved { .. } => "PictureMoved",
             Self::SelectionFormatting { .. } => "SelectionFormatting",
+            Self::DocumentHistory { .. } => "DocumentHistory",
+            Self::AgentInspection { .. } => "AgentInspection",
             Self::ParagraphStyles { .. } => "ParagraphStyles",
             Self::PageSetup { .. } => "PageSetup",
+            Self::PageBorderFill { .. } => "PageBorderFill",
+            Self::DocumentQuery { .. } => "DocumentQuery",
+            Self::HeaderFooter { .. } => "HeaderFooter",
+            Self::Watermark { .. } => "Watermark",
             Self::TableObject { .. } => "TableObject",
+            Self::TableResizeEdge { .. } => "TableResizeEdge",
+            Self::TextShape { .. } => "TextShape",
             Self::TableCellAppearance { .. } => "TableCellAppearance",
             Self::TableCellSelection { .. } => "TableCellSelection",
-            Self::EditableObject { .. } => "EditableObject",
             Self::PictureObject { .. } => "PictureObject",
             Self::SystemFontFamilies { .. } => "SystemFontFamilies",
             Self::ImeContext(_) => "ImeContext",
             Self::ImeEditContext(_) => "ImeEditContext",
+            Self::ClipboardFragment { .. } => "ClipboardFragment",
             Self::Clipboard { .. } => "Clipboard",
             Self::Accessibility { .. } => "Accessibility",
             Self::SearchText { .. } => "SearchText",
@@ -1003,14 +1555,18 @@ impl fmt::Debug for NativeRuntimeOutput {
             #[cfg(feature = "native-skia")]
             Self::RasterCacheStats { .. } => "RasterCacheStats",
             Self::PageSize { .. } => "PageSize",
+            Self::PageDimensions { .. } => "PageDimensions",
             Self::PageSizes { .. } => "PageSizes",
             Self::CaretRect { .. } => "CaretRect",
             Self::HitTest { .. } => "HitTest",
             Self::SelectionRects { .. } => "SelectionRects",
             Self::Edited(_) => "Edited",
+            Self::ShapeObject { .. } => "ShapeObject",
             Self::PictureOriginal { .. } => "PictureOriginal",
             Self::ExportedPdf { .. } => "ExportedPdf",
+            Self::ExportedDocumentMarkup { .. } => "ExportedDocumentMarkup",
             Self::Frame { .. } => "Frame",
+            Self::CachedTiledPreview { .. } => "CachedTiledPreview",
             Self::RecoverySnapshot { .. } => "RecoverySnapshot",
             Self::PreparedSave { .. } => "PreparedSave",
             Self::SaveStatus { .. } => "SaveStatus",
@@ -1298,6 +1854,7 @@ struct Request {
     command: NativeRuntimeCommand,
     phase: Arc<RequestPhase>,
     reservation: Arc<ByteReservation>,
+    pdf_progress: Option<NativePdfProgressObserver>,
 }
 struct InFlight {
     progress: Option<NativeExportProgress>,
@@ -1305,6 +1862,29 @@ struct InFlight {
     cancel_after_claim: bool,
     phase: Arc<RequestPhase>,
     reservation: Arc<ByteReservation>,
+    pdf_progress: Option<NativePdfProgressObserver>,
+}
+
+/// Latest count of pages replayed into one live PDF. Polling does not consume the completion.
+#[derive(Clone, Default)]
+pub struct NativePdfProgressObserver(Arc<AtomicU64>);
+
+impl NativePdfProgressObserver {
+    /// Returns (completed pages, total pages) once the requested range has been validated.
+    pub fn pages(&self) -> Option<(u32, u32)> {
+        let value = self.0.load(Ordering::Relaxed);
+        let total = (value >> 32) as u32;
+        (total != 0).then_some((value as u32, total))
+    }
+
+    #[cfg(feature = "native-skia")]
+    fn report(&self, completed: u32, total: u32) {
+        // One atomic snapshot keeps the page count and its denominator together.
+        self.0.store(
+            (u64::from(total) << 32) | u64::from(completed),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 /// A movable host handle; the !Send engine is constructed only inside its worker.
@@ -1340,8 +1920,13 @@ impl NativeRuntime {
             }),
         });
         let worker_shared = Arc::clone(&shared);
-        let worker = thread::Builder::new()
-            .name("rhwp-native-runtime".into())
+        let builder = thread::Builder::new().name("rhwp-native-runtime".into());
+        // In unoptimized builds the command dispatcher and HWP open retain
+        // several by-value session and core temporaries on the same stack.
+        // Their combined frames exceed the default 2 MiB on Linux x86-64.
+        #[cfg(debug_assertions)]
+        let builder = builder.stack_size(8 * 1024 * 1024);
+        let worker = builder
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     thread::scope(|scope| worker_loop(requests, results, &worker_shared, scope))
@@ -1412,6 +1997,8 @@ impl NativeRuntime {
         };
         let phase = Arc::new(RequestPhase::default());
         let render = command.is_render();
+        let supersedes_render =
+            render && !matches!(command, NativeRuntimeCommand::CachedTiledPreview { .. });
         let cancel_after_claim = render
             || background
             || matches!(
@@ -1420,7 +2007,16 @@ impl NativeRuntime {
                     | NativeRuntimeCommand::OpenViewport { .. }
                     | NativeRuntimeCommand::OpenRecovery { .. }
                     | NativeRuntimeCommand::ExportRecoverySnapshot { .. }
+                    | NativeRuntimeCommand::ExportDocumentPdf { .. }
+                    | NativeRuntimeCommand::ExportDocumentMarkup { .. }
             );
+        let pdf_progress = (cfg!(feature = "native-skia")
+            && matches!(
+                &command,
+                NativeRuntimeCommand::ExportPdf { .. }
+                    | NativeRuntimeCommand::ExportDocumentPdf { .. }
+            ))
+        .then(NativePdfProgressObserver::default);
         let progress = background.then(|| NativeExportProgress {
             value: Arc::default(),
             pdf: matches!(&command, NativeRuntimeCommand::ExportPdfBackground { .. }),
@@ -1431,11 +2027,12 @@ impl NativeRuntime {
             command,
             phase: Arc::clone(&phase),
             reservation: Arc::clone(&reservation),
+            pdf_progress: pdf_progress.clone(),
         };
         let Some(sender) = &self.sender else {
             return Err(reject(NativeRuntimeError::Closed, request.command));
         };
-        match sender.try_send(WorkerEvent::Command(request)) {
+        match sender.try_send(WorkerEvent::Command(Box::new(request))) {
             Ok(()) => {
                 self.in_flight.insert(
                     id,
@@ -1445,9 +2042,10 @@ impl NativeRuntime {
                         cancel_after_claim,
                         phase,
                         reservation,
+                        pdf_progress,
                     },
                 );
-                if render {
+                if supersedes_render {
                     self.shared.latest_render.store(id.0, Ordering::Release);
                 }
                 Ok(id)
@@ -1470,9 +2068,22 @@ impl NativeRuntime {
         }
     }
 
-    /// Observe a particular background job without consuming its completion.
+    pub fn pdf_progress(&self, id: NativeRequestId) -> Option<NativePdfProgressObserver> {
+        self.in_flight.get(&id)?.pdf_progress.clone()
+    }
+
+    /// Observe a save or live PDF without consuming its completion.
     pub fn export_progress(&self, id: NativeRequestId) -> Option<NativeExportProgress> {
-        self.in_flight.get(&id)?.progress.clone()
+        let request = self.in_flight.get(&id)?;
+        request.progress.clone().or_else(|| {
+            request
+                .pdf_progress
+                .as_ref()
+                .map(|observer| NativeExportProgress {
+                    value: Arc::clone(&observer.0),
+                    pdf: true,
+                })
+        })
     }
 
     /// Renders and read-only recovery exports can be cancelled until completion.
@@ -1535,11 +2146,19 @@ impl NativeRuntime {
                         ));
                     }
                 }
-                if let Ok(NativeRuntimeOutput::Frame {
-                    document_id,
-                    layout_generation,
-                    frame,
-                }) = &completion.result
+                if let Ok(
+                    NativeRuntimeOutput::Frame {
+                        document_id,
+                        layout_generation,
+                        frame,
+                    }
+                    | NativeRuntimeOutput::CachedTiledPreview {
+                        document_id,
+                        layout_generation,
+                        preview: Some((_, frame)),
+                        ..
+                    },
+                ) = &completion.result
                 {
                     let reason = if self.shared.superseded(completion.request_id) {
                         Some(NativeRuntimeSkipReason::SupersededRender)
@@ -1599,7 +2218,7 @@ impl NativeRuntime {
         }
     }
 
-    /// Cancel queued work, stop rendering at its next boundary and discard
+    /// Cancel queued work, stop cooperative work at its next boundary and discard
     /// unread outputs. Does not persist edits, acknowledge saves, join, or
     /// interrupt an executing native call.
     pub fn close(&mut self) {

@@ -27,13 +27,18 @@ pub(crate) fn prepare(document: &mut Document) {
             Ok(())
         };
         walk_ref(
-            &section.paragraphs,
+            RefNode::Paragraphs(&section.paragraphs),
             &crate::storage::Unbounded,
             &mut collect,
         )
         .unwrap();
         for master in &section.section_def.master_pages {
-            walk_ref(&master.paragraphs, &crate::storage::Unbounded, &mut collect).unwrap();
+            walk_ref(
+                RefNode::Paragraphs(&master.paragraphs),
+                &crate::storage::Unbounded,
+                &mut collect,
+            )
+            .unwrap();
         }
     }
     if !uses_alignment {

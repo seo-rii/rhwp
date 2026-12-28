@@ -66,6 +66,7 @@ class _Cells extends FakeTransport {
             'cellIndices': canonical == null
                 ? (summary ? [] : [0, 1, 2])
                 : explicitIndices ?? canonical,
+            'gridEditable': canonical != null,
             'bounds': [
               if (!summary) {'x': 1, 'y': 2, 'width': 30, 'height': 20},
             ],
@@ -134,6 +135,7 @@ void main() {
     expect(() => block.explicitCells!.add(1), throwsUnsupportedError);
     expect(block.count, 2);
     expect(block.focusCellIndex, 3);
+    expect(block.gridEditable, isTrue);
     final endpoints = {'anchor': _position(0), 'focus': _position(3)};
 
     expect((await block.appearance()).editable, isTrue);

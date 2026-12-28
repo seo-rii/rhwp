@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart'
     show cupertinoTextSelectionHandleControls;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -10,6 +11,8 @@ import 'package:flutter/services.dart';
 
 import 'native_document.dart';
 import 'native_document_view.dart';
+import 'native_editing.dart';
+import 'native_editing_menus.dart';
 import 'native_editor_controller.dart';
 import 'native_ffi.dart' show NativeCallException, NativeDisposedException;
 import 'native_ime.dart' show nativeTextDifference;
@@ -23,6 +26,15 @@ typedef NativePageContextMenu = void Function(
   double x,
   double y,
   Offset globalPosition,
+);
+
+/// Return true when a page-area action consumes a double tap. Otherwise the
+/// view selects a word at the captured Native point if it is still current.
+typedef NativePageDoubleTap = Future<bool> Function(
+  int page,
+  double x,
+  double y,
+  bool Function() stillCurrent,
 );
 
 /// The Native cell text address whose table contains the selected word.
@@ -88,7 +100,7 @@ class NativeEditorView extends StatefulWidget {
     this.page = 0,
     this.viewportBuilder,
     this.onControllerChanged,
-
+    this.editing,
     this.pageViewports,
     this.backgroundBuilder,
     this.onCaretChanged,
@@ -99,7 +111,9 @@ class NativeEditorView extends StatefulWidget {
     this.paintedTypingToken,
     this.touchNavigation = false,
     this.onPagePoint,
+    this.onPageDoubleTap,
     this.onPageContextMenu,
+    this.inputEnabled = true,
     this.onTableSelectionProperties,
     this.readClipboard,
     this.writeClipboard,
@@ -111,6 +125,9 @@ class NativeEditorView extends StatefulWidget {
   /// Observe the view-owned editor to drain accepted input before host actions.
   /// The host must not dispose it. Null means it is being detached or replaced.
   final ValueChanged<NativeEditorController?>? onControllerChanged;
+
+  /// Optional shared editor menus, keyboard shortcuts and dialogs.
+  final NativeEditingHost? editing;
 
   /// Placements supplied by one multi-page viewport owner. This widget owns
   /// input only; [backgroundBuilder] must supply that owner's rendered pages.
@@ -125,7 +142,12 @@ class NativeEditorView extends StatefulWidget {
   final ValueChanged<NativeTypingPreview?>? onTypingPreview;
   final Object? paintedTypingToken;
   final bool touchNavigation;
+
+  /// Allows another editor above this viewport to own focus and input while
+  /// keeping the Native scene and command controller mounted.
+  final bool inputEnabled;
   final void Function(int page, double x, double y)? onPagePoint;
+  final NativePageDoubleTap? onPageDoubleTap;
 
   /// Secondary click on a page, or touch long press on an object.
   final NativePageContextMenu? onPageContextMenu;
@@ -163,6 +185,9 @@ class _NativeEditorViewState extends State<NativeEditorView>
   ({Offset point, Object token, Object? word, bool mouse})? _dragLatest;
   (PointerDeviceKind, int, Offset)? _previousTap;
   Timer? _tapWindow;
+  bool _doubleClick = false;
+  Offset? _pressOrigin;
+  int _tapEpoch = 0;
   Object? _wordDrag;
   bool _wantsSelectionHandles = false;
   NativeDocumentInfo? _handleGeometryRequestedFor;
@@ -204,7 +229,10 @@ class _NativeEditorViewState extends State<NativeEditorView>
     _dismissSelectionMenu();
     _endHandleDrag();
     final old = _editor;
-    if (old != null) widget.onControllerChanged?.call(null);
+    if (old != null) {
+      widget.onControllerChanged?.call(null);
+      widget.editing?.attach(null);
+    }
     old?.removeListener(_changed);
     old?.dispose();
     _editor = null;
@@ -238,6 +266,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
       );
       if (!mounted || binding != _binding) return;
       widget.onControllerChanged?.call(editor);
+      widget.editing?.attach(editor, _focus.requestFocus);
       _openInput();
     } catch (error) {
       if (mounted && binding == _binding) {
@@ -297,7 +326,8 @@ class _NativeEditorViewState extends State<NativeEditorView>
       _dismissSelectionMenu();
       _endHandleDrag();
     }
-    if (!_wantsSelectionHandles ||
+    if (!widget.inputEnabled ||
+        !_wantsSelectionHandles ||
         !_focus.hasFocus ||
         editor == null ||
         !editor.hasNativeSelection ||
@@ -730,12 +760,14 @@ class _NativeEditorViewState extends State<NativeEditorView>
   }
 
   void _requestKeyboard() {
+    if (!widget.inputEnabled) return;
     _inputRequest = _InputRequest.keyboard;
     if (!_focus.hasFocus) _focus.requestFocus();
     _openInput(showAttached: true);
   }
 
   void _focusForMouseSelection() {
+    if (!widget.inputEnabled) return;
     _inputRequest = _InputRequest.attach;
     if (!_focus.hasFocus) _focus.requestFocus();
     _openInput();
@@ -743,7 +775,8 @@ class _NativeEditorViewState extends State<NativeEditorView>
 
   void _openInput({bool showAttached = false}) {
     final editor = _editor;
-    if (_inputRequest == _InputRequest.none ||
+    if (!widget.inputEnabled ||
+        _inputRequest == _InputRequest.none ||
         !_focus.hasFocus ||
         editor == null ||
         !editor.ready) {
@@ -827,7 +860,8 @@ class _NativeEditorViewState extends State<NativeEditorView>
   }
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+    if (!widget.inputEnabled ||
+        (event is! KeyDownEvent && event is! KeyRepeatEvent)) {
       return KeyEventResult.ignored;
     }
     final editor = _editor;
@@ -845,7 +879,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
         _perform(() => editor.copy(cut: true));
       } else if (key == LogicalKeyboardKey.keyV) {
         _caretIntent();
-        _perform(editor.paste);
+        _perform(() => editor.paste(textOnly: keyboard.isShiftPressed));
       } else if (key == LogicalKeyboardKey.keyA) {
         _caretIntent();
         _perform(() => editor.command('selectAll'));
@@ -857,8 +891,10 @@ class _NativeEditorViewState extends State<NativeEditorView>
       } else if (key == LogicalKeyboardKey.keyY) {
         _caretIntent();
         _perform(() => editor.command('redo'));
+      } else if (_wordCommand(key, editor) case final command?) {
+        _keyCommand(editor, command, extend: keyboard.isShiftPressed);
       } else {
-        return KeyEventResult.ignored;
+        return _shared(event);
       }
       _dismissSelectionMenu();
       return KeyEventResult.handled;
@@ -866,13 +902,36 @@ class _NativeEditorViewState extends State<NativeEditorView>
     if (event.logicalKey == LogicalKeyboardKey.escape) {
       _dismissSelectionMenu();
       _clearTyping();
-      _perform(() => editor.focusLost(cancel: true));
+      final leave = widget.editing?.catalog.actions['leaveStory'];
+      if (editor.document.info?.compositionId == null &&
+          leave != null &&
+          editor.offers(leave)) {
+        widget.editing!.start(
+          context,
+          const NativeEditingRequest('leaveStory'),
+        );
+      } else {
+        _perform(() => editor.focusLost(cancel: true));
+      }
       return KeyEventResult.handled;
     }
     // Let the platform IME own editing keys while composing; handling them here
     // as native document commands would apply the same input twice.
     if (editor.value.composing.isValid && !editor.value.composing.isCollapsed) {
       return KeyEventResult.ignored;
+    }
+    if (_shared(event) == KeyEventResult.handled) return KeyEventResult.handled;
+    if (event.logicalKey == LogicalKeyboardKey.tab) {
+      return _tab(editor, back: keyboard.isShiftPressed)
+          ? KeyEventResult.handled
+          : KeyEventResult.ignored;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.enter &&
+        keyboard.isShiftPressed &&
+        editor.supports('insertTextControls')) {
+      _caretIntent();
+      _perform(() => _control(editor, 'lineBreak'));
+      return KeyEventResult.handled;
     }
     final command = {
       LogicalKeyboardKey.arrowLeft: 'moveLeft',
@@ -889,6 +948,53 @@ class _NativeEditorViewState extends State<NativeEditorView>
     _dismissSelectionMenu();
     _keyCommand(editor, command, extend: keyboard.isShiftPressed);
     return KeyEventResult.handled;
+  }
+
+  KeyEventResult _shared(KeyEvent event) =>
+      widget.editing?.handleKey(context, event) == true
+      ? KeyEventResult.handled
+      : KeyEventResult.ignored;
+
+  /// Ctrl with a movement or deletion key. A Mac sends these as selectors.
+  String? _wordCommand(LogicalKeyboardKey key, NativeEditorController editor) {
+    final command = {
+      LogicalKeyboardKey.arrowLeft: ('moveWordLeft', 'wordEditing'),
+      LogicalKeyboardKey.arrowRight: ('moveWordRight', 'wordEditing'),
+      LogicalKeyboardKey.backspace: ('deleteWordBackward', 'wordEditing'),
+      LogicalKeyboardKey.delete: ('deleteWordForward', 'wordEditing'),
+      LogicalKeyboardKey.home: ('moveDocumentStart', 'documentEdgeMovement'),
+      LogicalKeyboardKey.end: ('moveDocumentEnd', 'documentEdgeMovement'),
+    }[key];
+    return command != null &&
+            HardwareKeyboard.instance.isControlPressed &&
+            editor.supports(command.$2)
+        ? command.$1
+        : null;
+  }
+
+  Future<void> _control(NativeEditorController editor, String control) =>
+      editor.command('insertTextControl', arguments: {'control': control});
+
+  /// Tab moves between cells or types a tab. False leaves it to move the focus.
+  bool _tab(NativeEditorController editor, {required bool back}) {
+    if (editor.isInCell) {
+      // The last cell gets a new row below it.
+      _perform(
+        () => !back && editor.supports('tabKeyCommands')
+            ? editor.command('advanceTableCell')
+            : editor.command(
+                'navigateTableCell',
+                arguments: {'direction': back ? 'previous' : 'next'},
+              ),
+      );
+    } else if (back && editor.supports('tabKeyCommands')) {
+      _perform(() => editor.command('setHangingIndent'));
+    } else if (!back && editor.supports('insertTextControls')) {
+      _perform(() => _control(editor, 'tab'));
+    } else {
+      return false;
+    }
+    return true;
   }
 
   void _keyCommand(
@@ -926,17 +1032,31 @@ class _NativeEditorViewState extends State<NativeEditorView>
     return _geometry?.pageBounds.contains(local) == true ? widget.page : null;
   }
 
+  bool get _hasContextMenu =>
+      widget.onPageContextMenu != null || widget.editing != null;
+
+  void _showContextMenu(int page, Offset point, Offset global) {
+    final callback = widget.onPageContextMenu;
+    if (callback != null) {
+      callback(page, point.dx, point.dy, global);
+      return;
+    }
+    final editing = widget.editing;
+    if (editing == null) return;
+    _focus.requestFocus();
+    unawaited(editing.openContextMenu(context, global, page: page, point: point));
+  }
+
   void _secondaryTap(TapUpDetails event) {
+    _openContextMenu(event.localPosition, event.globalPosition);
+  }
+
+  void _openContextMenu(Offset local, Offset global) {
     _clearTap();
-    final page = _pageAt(event.localPosition);
+    final page = _pageAt(local);
     if (page == null || _editor == null) return;
-    final point = _geometryFor(page)!.toNative(event.localPosition);
-    widget.onPageContextMenu?.call(
-      page,
-      point.dx,
-      point.dy,
-      event.globalPosition,
-    );
+    final geometry = _geometryFor(page);
+    if (geometry != null) _showContextMenu(page, geometry.toNative(local), global);
   }
 
   Future<void> _checkSelectedTable(
@@ -997,7 +1117,9 @@ class _NativeEditorViewState extends State<NativeEditorView>
     bool mouseSelection = false,
     bool showSelectionHandles = false,
     Offset? objectMenuAnchor,
+    bool Function()? stillCurrent,
   }) {
+    if (!widget.inputEnabled) return;
     final page = _pageAt(local), editor = _editor;
     if (page == null || editor == null) return;
     final geometry = _geometryFor(page);
@@ -1016,20 +1138,16 @@ class _NativeEditorViewState extends State<NativeEditorView>
         menuEpoch == _selectionMenuEpoch &&
         _pageAt(local) == page &&
         _geometryFor(page)?.toNative(local) == point;
-    final objectMenu =
-        objectMenuAnchor != null && widget.onPageContextMenu != null;
+    final objectMenu = objectMenuAnchor != null && _hasContextMenu;
     void objectHit() {
       _wordDrag = null;
-      widget.onPageContextMenu?.call(
-        page,
-        point.dx,
-        point.dy,
-        objectMenuAnchor!,
-      );
+      _showContextMenu(page, point, objectMenuAnchor!);
     }
 
     void placed() {
-      if (!mounted || !identical(_editor, editor)) return;
+      if (!mounted || !widget.inputEnabled || !identical(_editor, editor)) {
+        return;
+      }
       if (!extend) {
         _wantsSelectionHandles = showSelectionHandles;
         _endHandleDrag();
@@ -1063,7 +1181,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
               wordDrag: wordDrag,
               onTextHit: placed,
               onObjectHit: objectMenu ? objectHit : null,
-              stillCurrent: objectMenu ? currentPoint : null,
+              stillCurrent: objectMenu ? currentPoint : stillCurrent,
             )
           : editor.point(
               page,
@@ -1084,14 +1202,18 @@ class _NativeEditorViewState extends State<NativeEditorView>
   }
 
   void _clearTap() {
+    ++_tapEpoch;
     _tapWindow?.cancel();
     _tapWindow = null;
     _previousTap = null;
+    _doubleClick = false;
   }
 
   void _tap(TapUpDetails event) {
     final previous = _previousTap;
+    final third = _doubleClick;
     _clearTap();
+    if (!widget.inputEnabled) return;
     final touch = event.kind == PointerDeviceKind.touch;
     if (touch && widget.allowTouchCaret?.call() == false) return;
     final page = _pageAt(event.localPosition);
@@ -1101,16 +1223,73 @@ class _NativeEditorViewState extends State<NativeEditorView>
     if (previous != null &&
         (current.$1, current.$2) == (previous.$1, previous.$2) &&
         (current.$3 - previous.$3).distanceSquared <= tolerance * tolerance) {
-      _point(
-        event.localPosition,
-        selectWord: true,
-        showSelectionHandles: touch,
-      );
+      final editor = _editor;
+      final geometry = _geometryFor(page);
+      if (!touch && editor != null && geometry != null) {
+        final point = geometry.toNative(event.localPosition);
+        if (third && editor.supports('textUnitSelection')) {
+          _perform(() => editor.point(page, point.dx, point.dy, unit: 'sentence'));
+          return;
+        }
+        _previousTap = current;
+        _doubleClick = true;
+        _tapWindow = Timer(kDoubleTapTimeout, _clearTap);
+        if (widget.onPageDoubleTap == null &&
+            editor.supports('storyTextEditing') &&
+            editor.story == null) {
+          _perform(() async {
+            if (await editor.enterStory(page, point.dx, point.dy)) return;
+            if (mounted && identical(editor, _editor)) {
+              _point(event.localPosition, selectWord: true);
+            }
+          });
+          return;
+        }
+      }
+      _doubleTap(page, event.localPosition, touch);
       return;
     }
     _previousTap = current;
     _tapWindow = Timer(kDoubleTapTimeout, _clearTap);
     if (touch) _touchPoint(event.localPosition);
+  }
+
+  void _doubleTap(int page, Offset local, bool touch) {
+    final handler = widget.onPageDoubleTap;
+    if (handler == null) {
+      _point(local, selectWord: true, showSelectionHandles: touch);
+      return;
+    }
+    final source = widget.document;
+    final info = source.info;
+    final point = _geometryFor(page)?.toNative(local);
+    if (info == null || point == null) return;
+    final tap = _tapEpoch;
+    bool currentTap() {
+      final current = source.info;
+      return mounted &&
+          widget.inputEnabled &&
+          tap == _tapEpoch &&
+          identical(widget.document, source) &&
+          current?.documentId == info.documentId &&
+          current?.revision == info.revision &&
+          current?.fontGeneration == info.fontGeneration &&
+          _pageAt(local) == page &&
+          _geometryFor(page)?.toNative(local) == point;
+    }
+
+    _perform(() async {
+      if (await handler(page, point.dx, point.dy, currentTap) ||
+          !currentTap()) {
+        return;
+      }
+      _point(
+        local,
+        selectWord: true,
+        showSelectionHandles: touch,
+        stillCurrent: currentTap,
+      );
+    });
   }
 
   void _startWordSelection(LongPressStartDetails event) {
@@ -1129,12 +1308,23 @@ class _NativeEditorViewState extends State<NativeEditorView>
     );
   }
 
+  // A click with a small amount of jitter must not extend a word selection.
+  bool _startPointerDrag(Offset local) {
+    final origin = _pressOrigin;
+    if (origin != null && (local - origin).distance <= kPrecisePointerPanSlop) {
+      return false;
+    }
+    _pressOrigin = null;
+    return true;
+  }
+
   void _drag(
     Offset local,
     Object pointerDrag, {
     Object? wordDrag,
     bool mouseSelection = false,
   }) {
+    if (!widget.inputEnabled) return;
     final latestPoint = (
       point: local,
       token: pointerDrag,
@@ -1258,8 +1448,9 @@ class _NativeEditorViewState extends State<NativeEditorView>
           .take(64)
           .map((node) => (node as Map)['text']! as String)
           .join('\n');
-      return Focus(
+      final surface = Focus(
         focusNode: _focus,
+        canRequestFocus: widget.inputEnabled,
         onKeyEvent: _key,
         child: Semantics(
           container: true,
@@ -1343,9 +1534,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
                                   PointerDeviceKind.touch,
                               }
                               ..onSecondaryTapUp =
-                                  widget.onPageContextMenu == null
-                                  ? null
-                                  : _secondaryTap
+                                  _hasContextMenu ? _secondaryTap : null
                               ..onTapUp = _tap
                               ..onTapCancel = _clearTap,
                           ),
@@ -1391,6 +1580,14 @@ class _NativeEditorViewState extends State<NativeEditorView>
                           return;
                         }
                         if ((event.buttons & kPrimaryButton) == 0) return;
+                        if (_hasContextMenu &&
+                            event.kind == PointerDeviceKind.mouse &&
+                            defaultTargetPlatform == TargetPlatform.macOS &&
+                            HardwareKeyboard.instance.isControlPressed) {
+                          _openContextMenu(event.localPosition, event.position);
+                          return;
+                        }
+                        _pressOrigin = event.localPosition;
                         final mouse =
                             widget.touchNavigation &&
                             event.kind == PointerDeviceKind.mouse;
@@ -1400,9 +1597,12 @@ class _NativeEditorViewState extends State<NativeEditorView>
                           token: token,
                           mouse: mouse,
                         );
+                        final extend = event.kind == PointerDeviceKind.mouse &&
+                            HardwareKeyboard.instance.isShiftPressed;
                         _point(
                           event.localPosition,
-                          pointerDrag: token,
+                          extend: extend,
+                          pointerDrag: extend ? null : token,
                           keyboard: !mouse,
                           mouseSelection: mouse,
                         );
@@ -1416,6 +1616,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
                         if (drag != null &&
                             drag.id == event.pointer &&
                             (event.buttons & kPrimaryButton) != 0) {
+                          if (!_startPointerDrag(event.localPosition)) return;
                           _drag(
                             event.localPosition,
                             drag.token,
@@ -1431,6 +1632,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
                         final drag = _pointerDrag;
                         if (drag == null || drag.id != event.pointer) return;
                         _pointerDrag = null;
+                        if (!_startPointerDrag(event.localPosition)) return;
                         _drag(
                           event.localPosition,
                           drag.token,
@@ -1454,7 +1656,8 @@ class _NativeEditorViewState extends State<NativeEditorView>
                         fit: StackFit.expand,
                         children: [
                           RepaintBoundary(child: background),
-                          if ((_geometry != null ||
+                          if (widget.inputEnabled &&
+                              (_geometry != null ||
                                   widget.pageViewports != null) &&
                               editor != null)
                             IgnorePointer(
@@ -1464,6 +1667,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
                                   widget.pageViewports ??
                                       {widget.page: _geometry!},
                                   _focus.hasFocus,
+                                  MediaQuery.highContrastOf(context),
                                 ),
                               ),
                             ),
@@ -1479,11 +1683,19 @@ class _NativeEditorViewState extends State<NativeEditorView>
                       ),
                     ),
                   ),
-                  ..._selectionHandleWidgets(context, editor),
+                  if (widget.inputEnabled)
+                    ..._selectionHandleWidgets(context, editor),
                 ],
               ),
             ),
           ),
+        ),
+      );
+      return IgnorePointer(
+        ignoring: !widget.inputEnabled,
+        child: ExcludeSemantics(
+          excluding: !widget.inputEnabled,
+          child: surface,
         ),
       );
     },
@@ -1491,11 +1703,29 @@ class _NativeEditorViewState extends State<NativeEditorView>
   @override
   void didUpdateWidget(NativeEditorView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(widget.editing, oldWidget.editing)) {
+      oldWidget.editing?.attach(null);
+      if (identical(widget.document, oldWidget.document) &&
+          widget.page == oldWidget.page &&
+          _editor?.ready == true) {
+        widget.editing?.attach(_editor, _focus.requestFocus);
+      }
+    }
     if (!widget.touchNavigation && oldWidget.touchNavigation) {
       _dismissSelectionMenu();
       _wantsSelectionHandles = false;
       _refreshSelectionHandles();
       _endHandleDrag();
+      if (!widget.inputEnabled) {
+        _clearTap();
+        _closeInput();
+        _focus.unfocus();
+        _pointerDrag = null;
+        _wordDrag = null;
+        _dragLatest = null;
+        _typingPreview = null;
+        _typingOffset = null;
+      }
     }
     final preview = _typingPreview;
     final composing = _editor?.value.composing;
@@ -1534,7 +1764,10 @@ class _NativeEditorViewState extends State<NativeEditorView>
   AutofillScope? get currentAutofillScope => null;
 
   bool get _acceptsPlatformInput =>
-      mounted && _focus.hasFocus && _connection?.attached == true;
+      mounted &&
+      widget.inputEnabled &&
+      _focus.hasFocus &&
+      _connection?.attached == true;
 
   void _clearTyping() {
     if (_typingPreview == null) return;
@@ -1761,6 +1994,16 @@ class _NativeEditorViewState extends State<NativeEditorView>
     final name = selectorName.replaceAll(':', '');
     final extend = name.endsWith('AndModifySelection');
     final base = name.replaceAll('AndModifySelection', '');
+    if (base == 'insertTab' || base == 'insertBacktab') {
+      _tab(editor, back: base == 'insertBacktab');
+      return;
+    }
+    if (base == 'insertLineBreak' && editor.supports('insertTextControls')) {
+      _perform(() => _control(editor, 'lineBreak'));
+      return;
+    }
+    final words = editor.supports('wordEditing');
+    final edges = editor.supports('documentEdgeMovement');
     final command = {
       'moveLeft': 'moveLeft',
       'moveRight': 'moveRight',
@@ -1771,6 +2014,17 @@ class _NativeEditorViewState extends State<NativeEditorView>
       'deleteBackward': 'deleteBackward',
       'deleteForward': 'deleteForward',
       'insertNewline': 'splitParagraph',
+      'insertLineBreak': 'splitParagraph',
+      if (words) ...{
+        'moveWordLeft': 'moveWordLeft',
+        'moveWordRight': 'moveWordRight',
+        'deleteWordBackward': 'deleteWordBackward',
+        'deleteWordForward': 'deleteWordForward',
+      },
+      if (edges) ...{
+        'moveToBeginningOfDocument': 'moveDocumentStart',
+        'moveToEndOfDocument': 'moveDocumentEnd',
+      },
       'selectAll': 'selectAll',
       'undo': 'undo',
       'redo': 'redo',
@@ -1806,6 +2060,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
     _dismissSelectionMenu();
     _endHandleDrag();
     widget.onControllerChanged?.call(null);
+    widget.editing?.attach(null);
     _closeInput();
     unawaited(_changes?.cancel());
     final editor = _editor;
@@ -1854,30 +2109,58 @@ class _SelectionHandleDrag {
 }
 
 class _Overlay extends CustomPainter {
-  _Overlay(this.editor, this.geometries, this.focused);
+  _Overlay(this.editor, this.geometries, this.focused, this.highContrast);
   final NativeEditorController editor;
   final Map<int, NativePageViewport> geometries;
-  final bool focused;
+  final bool focused, highContrast;
   @override
   void paint(Canvas canvas, Size size) {
     canvas.clipRect(Offset.zero & size);
     for (final selection in editor.rectangles) {
       final geometry = geometries[selection['page']];
       if (geometry != null) {
-        canvas.drawRect(
-          geometry.rectangle(selection['bounds']! as Map),
-          Paint()..color = const Color(0x4d3278e6),
-        );
+        final rect = geometry.rectangle(selection['bounds']! as Map);
+        canvas.drawRect(rect, Paint()..color = const Color(0x4d3278e6));
+        if (highContrast) _outline(canvas, rect);
       }
     }
     final caret = editor.caret;
     final caretGeometry = caret == null ? null : geometries[caret['page']];
     if (focused && caret != null && caretGeometry != null) {
-      canvas.drawRect(
-        caretGeometry.caret(caret),
-        Paint()..color = const Color(0xff202020),
-      );
+      final rect = caretGeometry.caret(caret);
+      if (highContrast) {
+        canvas.drawRect(
+          rect.inflate(2),
+          Paint()..color = const Color(0xffffffff),
+        );
+        canvas.drawRect(
+          rect.inflate(1),
+          Paint()..color = const Color(0xff000000),
+        );
+      } else {
+        canvas.drawRect(rect, Paint()..color = const Color(0xff202020));
+      }
     }
+  }
+
+  /// Pages keep the colors of the document, whatever the system theme is.
+  /// A black and white pair stands out from any of them.
+  /// Drawn outside the area to leave its text whole.
+  static void _outline(Canvas canvas, Rect area) {
+    final rect = area.inflate(2);
+    final paint = Paint()..style = PaintingStyle.stroke;
+    canvas.drawRect(
+      rect,
+      paint
+        ..strokeWidth = 4
+        ..color = const Color(0xffffffff),
+    );
+    canvas.drawRect(
+      rect,
+      paint
+        ..strokeWidth = 2
+        ..color = const Color(0xff000000),
+    );
   }
 
   @override

@@ -1,5 +1,7 @@
 //! 그림 삽입/속성/crop native 명령 (object_ops 분할, #1904).
 
+use std::collections::BTreeMap;
+
 use super::MIN_SHAPE_SIZE;
 use crate::document_core::helpers::{get_textbox_from_shape, get_textbox_from_shape_mut};
 use crate::document_core::DocumentCore;
@@ -164,7 +166,7 @@ impl DocumentCore {
         let pic = self.resolve_picture_control_ref(section_idx, parent_para_idx, control_idx)?;
         Self::format_picture_properties_json(pic)
     }
-    fn picture_crop_extent_hu(pic: &crate::model::image::Picture) -> (i64, i64) {
+    pub(crate) fn picture_crop_extent_hu(pic: &crate::model::image::Picture) -> (i64, i64) {
         let (width, height) = pic.crop_reference_size().unwrap_or_else(|| {
             // 원본 이미지 범위가 없는 구형 그림은 기존 개체 크기 기준을 유지한다.
             let attr = &pic.shape_attr;
@@ -182,7 +184,9 @@ impl DocumentCore {
         });
         (i64::from(width), i64::from(height))
     }
-    fn picture_crop_ui_amounts(pic: &crate::model::image::Picture) -> (i32, i32, i32, i32) {
+    pub(crate) fn picture_crop_ui_amounts(
+        pic: &crate::model::image::Picture,
+    ) -> (i32, i32, i32, i32) {
         let (extent_w, extent_h) = Self::picture_crop_extent_hu(pic);
         let left = pic.crop.left.max(0);
         let top = pic.crop.top.max(0);
@@ -557,6 +561,7 @@ impl DocumentCore {
             let had_caption = pic.caption.is_some();
             let caption_width_before = picture_caption_text_width(pic);
             let caption_created = Self::apply_picture_props_inner(pic, props_json);
+            Self::apply_picture_caption_text(pic, props_json, &caption_styles, dpi, hwp3_layout)?;
             reflow_picture_caption_if_width_changed(
                 pic,
                 caption_width_before,
@@ -724,6 +729,114 @@ impl DocumentCore {
         } else {
             Ok("{\"ok\":true}".to_string())
         }
+    }
+    pub(super) fn apply_picture_caption_text(
+        picture: &mut crate::model::image::Picture,
+        props_json: &str,
+        styles: &crate::renderer::style_resolver::ResolvedStyleSet,
+        dpi: f64,
+        hwp3_layout: bool,
+    ) -> Result<(), HwpError> {
+        let props = serde_json::from_str::<serde_json::Value>(props_json).ok();
+        let edits = props
+            .as_ref()
+            .and_then(|props| props.get("captionParagraphEdits"));
+        let text = crate::document_core::helpers::json_str(props_json, "captionText");
+        if edits.is_none() && text.is_none() {
+            return Ok(());
+        }
+        if let (Some(width), Some(caption)) = (
+            picture_caption_text_width(picture),
+            picture.caption.as_mut(),
+        ) {
+            let unsupported = || {
+                HwpError::RenderError("캡션의 번호와 서식을 보존하며 편집할 수 없습니다.".into())
+            };
+            let edits: BTreeMap<usize, String> = match (edits, text) {
+                (Some(edits), None) => {
+                    serde_json::from_value(edits.clone()).map_err(|_| unsupported())?
+                }
+                (None, Some(text)) => {
+                    let (index, _) =
+                        Self::picture_caption_edit_span(caption).ok_or_else(unsupported)?;
+                    BTreeMap::from([(index, text)])
+                }
+                _ => return Err(unsupported()),
+            };
+            let spans = edits
+                .iter()
+                .map(|(&index, text)| {
+                    let start = caption
+                        .paragraphs
+                        .get(index)
+                        .and_then(Self::picture_caption_paragraph_edit_start)
+                        .ok_or_else(unsupported)?;
+                    Ok((index, start, text))
+                })
+                .collect::<Result<Vec<_>, HwpError>>()?;
+            for (index, start, text) in spans {
+                let paragraph = &mut caption.paragraphs[index];
+                paragraph.replace_text_keeping_slots(
+                    start,
+                    paragraph.text.chars().count() - start,
+                    text,
+                    None,
+                    true,
+                );
+            }
+            super::super::text_editing::reflow_caption_paragraphs(
+                caption,
+                width,
+                styles,
+                dpi,
+                hwp3_layout,
+                edits.keys().copied(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn picture_caption_edit_span(
+        caption: &crate::model::shape::Caption,
+    ) -> Option<(usize, usize)> {
+        let [paragraph] = caption.paragraphs.as_slice() else {
+            return None;
+        };
+        Some((0, Self::picture_caption_paragraph_edit_start(paragraph)?))
+    }
+
+    pub(crate) fn picture_caption_paragraph_edit_start(paragraph: &Paragraph) -> Option<usize> {
+        if !paragraph.field_ranges.is_empty()
+            || !paragraph.orphan_field_ends.is_empty()
+            || paragraph
+                .controls
+                .iter()
+                .any(|control| !matches!(control, Control::AutoNumber(_)))
+        {
+            return None;
+        }
+        let start = paragraph
+            .control_text_positions()
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+        let count = paragraph.text.chars().count();
+        if start > count {
+            return None;
+        }
+        // Keep the space owned by AutoNumber. Replacing that placeholder
+        // moves the control behind the caption text in HWPX.
+        let after_number = !paragraph.controls.is_empty()
+            && paragraph.text.chars().nth(start) == Some(' ')
+            && paragraph.char_offsets.get(start).is_some_and(|offset| {
+                let end = paragraph
+                    .char_offsets
+                    .get(start + 1)
+                    .copied()
+                    .unwrap_or(paragraph.char_count.saturating_sub(1));
+                offset.checked_add(crate::model::control::CTRL_CHAR_CODE_UNITS) == Some(end)
+            });
+        Some(start + usize::from(after_number))
     }
     /// [Task #825] 머리말/꼬리말 안 그림 속성 변경.
     /// path: section[si].paragraphs[outer_para].controls[outer_ctrl] = Header/Footer
@@ -1346,7 +1459,10 @@ impl DocumentCore {
             .and_then(|section| {
                 Self::resolve_cell_paragraph_mut(section, src_para, src_cell_path)
             })?;
-        if !matches!(source.controls.get(src_control), Some(Control::Picture(_))) {
+        let source_control = source.controls.get(src_control);
+        if !matches!(source_control, Some(Control::Picture(_)))
+            && !matches!(source_control, Some(Control::Shape(shape)) if matches!(shape.as_ref(), ShapeObject::Picture(_)))
+        {
             return Err(HwpError::RenderError(
                 "지정된 컨트롤이 그림이 아닙니다".to_string(),
             ));
@@ -1419,26 +1535,34 @@ impl DocumentCore {
                 HwpError::RenderError(format!("구역 인덱스 {} 범위 초과", src_section))
             })?;
             let para = Self::resolve_cell_paragraph_mut(section, src_para, src_cell_path)?;
-            match para.controls.get(src_control) {
-                Some(Control::Picture(pic)) if !pic.common.treat_as_char => {}
-                Some(Control::Table(table)) if !table.common.treat_as_char => {}
-                Some(Control::Picture(_) | Control::Table(_)) => {
-                    return Err(HwpError::RenderError(
-                        "글자처럼 취급하는 개체는 옮겨 붙일 수 없습니다".to_string(),
-                    ))
+            let common = match para.controls.get(src_control) {
+                Some(Control::Table(table)) => &table.common,
+                Some(Control::Picture(pic)) => &pic.common,
+                Some(Control::Shape(shape))
+                    if matches!(shape.as_ref(), ShapeObject::Picture(_)) =>
+                {
+                    shape.common()
                 }
                 _ => {
                     return Err(HwpError::RenderError(
                         "지정된 컨트롤이 그림이나 표가 아닙니다".to_string(),
                     ))
                 }
+            };
+            if common.treat_as_char {
+                return Err(HwpError::RenderError(
+                    "글자처럼 취급하는 개체는 옮겨 붙일 수 없습니다".to_string(),
+                ));
             }
             // 표 이름처럼 컨트롤에 딸린 기록도 함께 옮긴다.
-            let record = para.ctrl_data_records.get(src_control).cloned().flatten();
+            let ctrl_data = para
+                .ctrl_data_records
+                .get_mut(src_control)
+                .and_then(Option::take);
             let removed = para.remove_control(src_control);
             Self::reflow_paragraph_line_segs_after_control_delete(para, &self.styles, self.dpi);
             section.raw_stream = None;
-            (removed, record)
+            (removed, ctrl_data)
         };
         if src_cell_path.is_empty() {
             if let Some(active) = self.active_field.as_mut() {
@@ -1459,6 +1583,7 @@ impl DocumentCore {
         let common = match &mut control {
             Control::Picture(pic) => &mut pic.common,
             Control::Table(table) => &mut table.common,
+            Control::Shape(shape) => shape.common_mut(),
             _ => unreachable!("그림·표만 위에서 통과한다"),
         };
         common.horizontal_offset = horz_offset as u32;
@@ -1494,7 +1619,7 @@ impl DocumentCore {
             target.align_ctrl_data_records();
             target.controls.insert(new_ctrl_idx, control);
             target.ctrl_data_records.insert(new_ctrl_idx, ctrl_data);
-            target.shift_for_inline_control_insert(new_ctrl_idx, dst_char_offset);
+            Self::leave_coordinate_trace(target, new_ctrl_idx, dst_char_offset);
             target.control_mask |= 0x00000800;
             new_ctrl_idx
         };

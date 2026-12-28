@@ -15,6 +15,8 @@ struct TextPosition: Codable, Equatable {
     let paragraph: UInt32
     var scalarOffset: UInt32
     let cellPath: [CellPath]
+    /// 같은 글자 위치에서 지나온 글자처럼 취급한 개체 수. 받은 값을 그대로 돌려보낸다.
+    var inlineAffinity: UInt32? = nil
 
     func sharesParagraph(with other: TextPosition) -> Bool {
         section == other.section && paragraph == other.paragraph && cellPath == other.cellPath
@@ -117,6 +119,7 @@ struct EditorInputContext {
             index += 1
         }
         guard offset == consumed else { return nil }
+        if position.scalarOffset != index { position.inlineAffinity = nil }
         position.scalarOffset = index
         return position
     }

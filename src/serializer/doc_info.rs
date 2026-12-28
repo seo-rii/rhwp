@@ -1430,6 +1430,12 @@ pub fn surgical_update_section_count(
     Ok(())
 }
 
+/// 원본 속성 레코드를 재사용할 때와 DocInfo 전체를 쓸 때 같은 캐럿 필드를 갱신한다.
+pub(crate) fn document_properties_caret_range(record_len: usize) -> std::ops::Range<usize> {
+    let fields = crate::parser::doc_info::document_properties_fields_offset(record_len);
+    fields + 14..fields + 26
+}
+
 /// Return precisely the bytes overwritten by a caret stamp, even when the
 /// on-disk record uses an extended header or follows another record.
 pub(crate) fn raw_caret_range(raw_stream: &[u8]) -> Result<std::ops::Range<usize>, String> {
@@ -1440,10 +1446,6 @@ pub(crate) fn raw_caret_range(raw_stream: &[u8]) -> Result<std::ops::Range<usize
         .find(|r| r.tag_id == tags::HWPTAG_DOCUMENT_PROPERTIES)
         .ok_or_else(|| "DOCUMENT_PROPERTIES 레코드를 찾을 수 없음".to_string())?;
 
-    let data_off = doc_props_pos.data_offset
-        + crate::parser::doc_info::document_properties_fields_offset(
-            doc_props_pos.data_size as usize,
-        );
     if doc_props_pos.data_size < 26 {
         return Err(format!(
             "DOCUMENT_PROPERTIES 데이터 크기 부족: {} < 26",
@@ -1451,13 +1453,15 @@ pub(crate) fn raw_caret_range(raw_stream: &[u8]) -> Result<std::ops::Range<usize
         ));
     }
 
-    Ok(data_off + 14..data_off + 26)
+    let offset = doc_props_pos.data_offset;
+    let caret = document_properties_caret_range(doc_props_pos.data_size as usize);
+    Ok(offset + caret.start..offset + caret.end)
 }
 
 /// DocInfo raw_stream 내 DOCUMENT_PROPERTIES 레코드의 캐럿 위치만 갱신한다.
 ///
 /// raw_stream 전체를 재직렬화하지 않고, 캐럿 위치 3필드(12바이트)만 in-place 수정.
-/// DocProperties 레코드 구조:
+/// DocProperties 필드 시작점 기준 오프셋 (한글 2024 확장 레코드는 256바이트 뒤):
 ///   offset 0-1:  section_count (u16)
 ///   offset 2-13: page/footnote/endnote/picture/table/equation_start_num (u16 × 6)
 ///   offset 14-17: caret_list_id (u32)
@@ -1470,11 +1474,24 @@ pub fn surgical_update_caret(
     caret_char_pos: u32,
 ) -> Result<(), String> {
     let range = raw_caret_range(raw_stream)?;
-    let caret = &mut raw_stream[range];
+    write_caret_bytes(
+        &mut raw_stream[range],
+        caret_list_id,
+        caret_para_id,
+        caret_char_pos,
+    );
+    Ok(())
+}
+
+pub(crate) fn write_caret_bytes(
+    caret: &mut [u8],
+    caret_list_id: u32,
+    caret_para_id: u32,
+    caret_char_pos: u32,
+) {
     caret[0..4].copy_from_slice(&caret_list_id.to_le_bytes());
     caret[4..8].copy_from_slice(&caret_para_id.to_le_bytes());
     caret[8..12].copy_from_slice(&caret_char_pos.to_le_bytes());
-    Ok(())
 }
 
 #[cfg(test)]

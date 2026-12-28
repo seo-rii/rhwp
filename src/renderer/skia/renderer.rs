@@ -507,6 +507,7 @@ pub struct SkiaLayerRenderer {
     font_fallback_observer: Option<super::font_observation::FontFallbackObserver>,
     font_mgr: FontMgr,
     pdf_fonts: Option<super::pdf_fonts::PdfFontCache>,
+    pdf_words: Option<RefCell<super::text_replay::PdfWordCapture>>,
     pdf_vector_svg: bool,
     text_shaper: OnceCell<Option<Shaper>>,
     /// 사용자 지정 경로의 family별 TTC face·스타일 catalog.
@@ -547,6 +548,7 @@ impl SkiaLayerRenderer {
             font_fallback_observer: None,
             font_mgr: font_mgr.clone(),
             pdf_fonts: None,
+            pdf_words: None,
             pdf_vector_svg: false,
             text_shaper: OnceCell::new(),
             custom_typefaces: TypefaceCatalog::default(),
@@ -568,7 +570,15 @@ impl SkiaLayerRenderer {
     /// Use PDF-specific font programs only while recording a direct PDF.
     pub(crate) fn for_pdf(mut self) -> Self {
         self.pdf_fonts = Some(super::pdf_fonts::PdfFontCache::new());
+        self.pdf_words = Some(RefCell::new(super::text_replay::PdfWordCapture::new()));
         self
+    }
+
+    pub(crate) fn take_pdf_words(&self) -> Vec<String> {
+        self.pdf_words
+            .as_ref()
+            .map(|words| words.borrow_mut().take_page())
+            .unwrap_or_default()
     }
 
     /// Enable static SVG picture recording for this direct PDF export only.
@@ -723,17 +733,34 @@ impl SkiaLayerRenderer {
         character: char,
     ) -> crate::renderer::font_decision::BackendDecision {
         use super::font_lookup::{
-            font_style_for_text, resolve_typeface_for_character, text_typeface_candidates_for_style,
+            font_style_for_text, resolve_typeface_for_character,
+            text_typeface_candidates_for_source, text_typeface_candidates_for_style,
         };
 
         let requested = crate::renderer::native_font_family_for_style(style);
-        let (mut candidates, typefaces) = text_typeface_candidates_for_style(
-            &self.font_mgr,
-            &self.system_families,
-            &self.custom_typefaces,
-            &self.bundled_typefaces,
-            style,
-        );
+        // 요청 이름은 원본 그대로 두고, 측정에서 별도 공급자를 정한 낱글자만
+        // 실제 text_replay의 font_for_text와 같은 후보 순서로 관측한다.
+        let (mut candidates, typefaces) = if let Some(family) =
+            crate::renderer::measured_glyph_supplier::family_for_char(style, character)
+        {
+            text_typeface_candidates_for_source(
+                &self.font_mgr,
+                &self.system_families,
+                &self.custom_typefaces,
+                &self.bundled_typefaces,
+                family,
+                font_style_for_text(style),
+                style.source_font_is_ttf,
+            )
+        } else {
+            text_typeface_candidates_for_style(
+                &self.font_mgr,
+                &self.system_families,
+                &self.custom_typefaces,
+                &self.bundled_typefaces,
+                style,
+            )
+        };
         let selected = resolve_typeface_for_character(
             &typefaces,
             character,
@@ -741,6 +768,7 @@ impl SkiaLayerRenderer {
             font_style_for_text(style),
             &self.custom_typefaces,
             &self.bundled_typefaces,
+            Some(style),
         );
         if let Some(std::borrow::Cow::Owned(candidate)) = selected.as_ref() {
             let family = candidate.typeface.family_name();
@@ -823,11 +851,10 @@ impl SkiaLayerRenderer {
 
     /// Render only an enclosing integer pixel window on the full-page grid.
     ///
-    /// Replay uses the full page's surface size and device origin, then copies
-    /// the intersecting pixels without resampling. Even an exact integer CTM
-    /// translation can change Skia antialiasing, so a translated small surface
-    /// cannot satisfy the full-page crop contract. Off-page pixels retain the
-    /// normal clear color. This is not subtree culling or a GPU surface.
+    /// Replay keeps the full page's device origin and copies pixels without
+    /// resampling. Screen draws with proven clip or ink bounds can omit
+    /// trailing rows and columns. Even an integer CTM translation can change
+    /// antialiasing. Off-page pixels retain the normal clear color.
     ///
     /// Output dimensions/pixels still use `options`. Independently, the working
     /// raster is limited to 16,384 per dimension and 16,777,216 pixels; working
@@ -957,12 +984,10 @@ impl SkiaLayerRenderer {
             .checked_mul(height as usize)
             .ok_or_else(|| HwpError::ResourceLimit("raster byte count overflow".into()))?;
         let (surface_width, surface_height, origin_x, origin_y) = match region {
-            Some(plan) => (
-                plan.page_width(),
-                plan.page_height(),
-                plan.origin_x(),
-                plan.origin_y(),
-            ),
+            Some(plan) => {
+                let (w, h) = plan.transient_size(tree, options.scale as f32);
+                (w, h, plan.origin_x(), plan.origin_y())
+            }
             None => (width, height, 0, 0),
         };
         // Region copy bounds and working/output budgets come from the same
@@ -1002,7 +1027,7 @@ impl SkiaLayerRenderer {
                 })?;
             let canvas = surface.canvas();
             canvas.clear(clear_color);
-            // Full-page and region replay have identical CTM and device clip.
+            // Keep the original CTM, including its unshifted origin.
             if options.scale != 1.0 {
                 canvas.scale((options.scale as f32, options.scale as f32));
             }
@@ -1462,6 +1487,7 @@ impl SkiaLayerRenderer {
                         cache_context.page_extent.1,
                         f64::from(fallback_raster_scale),
                     ))),
+                self.pdf_fonts.is_some().then_some(fallback_raster_scale),
             )
         };
         let equation_fonts = EquationFonts {
@@ -1474,6 +1500,10 @@ impl SkiaLayerRenderer {
         let text_replay = SkiaTextReplay {
             candidate_cache: cache_context.text_candidates,
             pdf_fonts: self.pdf_fonts.as_ref(),
+            pdf_words: self
+                .pdf_words
+                .as_ref()
+                .filter(|_| cache_context.pdf_headings.is_none()),
             canvas,
             font_fallback_observer: self.font_fallback_observer.as_ref(),
             raster_target: cache_context.raster_target,
@@ -1548,7 +1578,8 @@ impl SkiaLayerRenderer {
                 // GL records the root in canonical device coordinates. The
                 // replay key includes the complete tree, resource digest,
                 // output policy, plane and matrix, independently of tile clip.
-                let cache_entry = ((cache_page_root || *cache_hint == CacheHint::StaticSubtree)
+                let cache_entry = (self.pdf_words.is_none()
+                    && (cache_page_root || *cache_hint == CacheHint::StaticSubtree)
                     && cache_context.pdf_headings.is_none()
                     && self.picture_cache.borrow().enabled())
                 .then_some(cache_context.seed)
@@ -2050,6 +2081,7 @@ impl SkiaLayerRenderer {
                                 bbox,
                                 &ShapeStyle {
                                     fill_color: background.background_color,
+                                    pattern: background.pattern,
                                     ..Default::default()
                                 },
                                 background.gradient.as_deref(),
@@ -2234,6 +2266,7 @@ impl SkiaLayerRenderer {
                             };
                             text_replay.draw_text(
                                 run.metric_or_display_text(),
+                                Some(&run.text),
                                 bbox,
                                 style,
                                 run.baseline,
@@ -2266,6 +2299,7 @@ impl SkiaLayerRenderer {
                             let style = marker.paint_style();
                             text_replay.draw_text(
                                 &marker.text,
+                                None,
                                 *bbox,
                                 &style,
                                 marker.baseline,
@@ -2290,8 +2324,8 @@ impl SkiaLayerRenderer {
                                 ..Default::default()
                             };
                             text_replay.draw_text(
-                                label, *bbox, &style, 10.0, 0.0, false, None, false, false, false,
-                                None, 0, false, false,
+                                label, None, *bbox, &style, 10.0, 0.0, false, None, false, false,
+                                false, None, 0, false, false,
                             );
                         }
                         PaintOp::Line { bbox, line } => {
@@ -3780,6 +3814,7 @@ mod tests {
                     BoundingBox::new(0.0, 0.0, 8.0, 8.0),
                     PageBackgroundNode {
                         background_color: Some(0x0000ff00),
+                        pattern: None,
                         border_color: Some(0x00ff0000),
                         border_width: 2.0,
                         gradient: None,
@@ -3814,6 +3849,7 @@ mod tests {
                     BoundingBox::new(0.0, 0.0, 8.0, 8.0),
                     PageBackgroundNode {
                         background_color: None,
+                        pattern: None,
                         border_color: None,
                         border_width: 0.0,
                         gradient: None,
@@ -3974,6 +4010,7 @@ mod tests {
                 0,
                 0,
                 ImageSampling::linear(),
+                None,
             )
         };
         assert!(!image(&vec![b' '; 16 * 1024 * 1024 + 1], 8.0, 8.0));

@@ -211,6 +211,7 @@ fn searching_and_saving_finish_layout_without_changing_the_revision() {
                     request: NativeSearchRequest {
                         query: "한".into(),
                         case_sensitive: true,
+                        include_stories: false,
                         max_matches: 1,
                         range: None,
                     },
@@ -247,6 +248,7 @@ fn settled_layout_suppresses_unread_provisional_frames_only() {
     let mut runtime = NativeRuntime::spawn(Default::default()).unwrap();
     let target = open_viewport(&mut runtime);
     let tile = || Command::RenderTiledRegion {
+        sampling_border: 0,
         target,
         page: 0,
         font_generation: 0,

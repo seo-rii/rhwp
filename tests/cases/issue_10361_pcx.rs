@@ -73,6 +73,7 @@ fn background(image: PageBackgroundImage) -> PageLayerTree {
     page(PaintOp::page_background(
         bounds(),
         PageBackgroundNode {
+            pattern: None,
             background_color: Some(0x00e0f0fc),
             border_color: None,
             border_width: 0.0,

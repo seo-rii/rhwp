@@ -13,6 +13,7 @@ pub(crate) enum PropKind {
     Int(i64, i64),
     Str,
     /// 허용하는 문자열 값 목록. 대소문자를 구분한다.
+    ImageFillMode,
     Enum(&'static [&'static str]),
 }
 
@@ -159,6 +160,11 @@ pub(crate) const SHAPE_PROPS: &[PropSpec] = &[
     prop("fillPatColor", COLOR),
     prop("fillPatType", I32),
     prop("fillAlpha", PropKind::Int(0, u8::MAX as i64)),
+    prop("imageBinDataId", PropKind::Int(1, u16::MAX as i64)),
+    prop("imageFillMode", PropKind::ImageFillMode),
+    prop("imageBrightness", PropKind::Int(-100, 100)),
+    prop("imageContrast", PropKind::Int(-100, 100)),
+    prop("imageEffect", PropKind::Int(0, 3)),
     prop("gradientType", I16),
     prop("gradientAngle", I16),
     prop("gradientCenterX", I16),
@@ -255,6 +261,15 @@ pub(crate) fn check_props(json: &str, specs: &[PropSpec], what: &str) -> Result<
             PropKind::Str => {
                 if !v.is_string() {
                     return Err(format!("--props 의 {key} 값은 문자열이어야 합니다: {v}"));
+                }
+            }
+            PropKind::ImageFillMode => {
+                if !v.as_str().is_some_and(|name| {
+                    crate::document_core::helpers::IMAGE_FILL_MODES
+                        .iter()
+                        .any(|(allowed, _)| *allowed == name)
+                }) {
+                    return Err(format!("잘못된 그림 채우기 배치: {v}"));
                 }
             }
             PropKind::Enum(allowed) => {

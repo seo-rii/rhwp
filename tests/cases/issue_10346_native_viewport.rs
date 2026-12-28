@@ -25,12 +25,15 @@ fn sample(name: &str) -> Vec<u8> {
     .unwrap()
 }
 
-fn request(worker: &mut NativeRuntime, command: Command) -> Result<Output, NativeRuntimeFailure> {
+fn request(
+    worker: &mut NativeRuntime,
+    command: Command,
+) -> Result<Output, Box<NativeRuntimeFailure>> {
     let id = worker.try_submit(command).unwrap();
     loop {
         if let Some(reply) = worker.recv_timeout(Duration::from_secs(1)).unwrap() {
             assert_eq!(reply.request_id, id);
-            return reply.result;
+            return reply.result.map_err(Box::new);
         }
     }
 }
@@ -118,11 +121,11 @@ fn edit_exam(viewport: bool) -> (Vec<PageOutput>, Vec<PageOutput>, Box<[u8]>) {
     // Paragraph zero includes a table and header/footer controls. The first
     // plain paragraph is editable through the worker's scalar text interface.
     let point = NativeTextPosition {
+        inline_affinity: 0,
         section: 0,
         paragraph: 1,
         scalar_offset: 0,
         cell_path: Vec::new(),
-        inline_affinity: 0,
     };
     let editing = info(
         &mut worker,

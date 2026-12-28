@@ -23,7 +23,8 @@ import { clampedCellAfterDelete } from '@/engine/table-cell-clamp';
 import { positionInParentCell, withCellPathTarget } from '@/engine/cell-block-format';
 import { isSameNestedTablePath } from '@/engine/table-bbox-cache';
 import type { WasmBridge } from '@/core/wasm-bridge';
-import type { CellPathEntry, DocumentPosition } from '@/core/types';
+import type { CellInfo, CellPathEntry, DocumentPosition } from '@/core/types';
+
 const inTable = (ctx: EditorContext) => ctx.inTable;
 const inTableOrCellSelection = (ctx: EditorContext) => ctx.inTable || ctx.inCellSelectionMode;
 const hasMultiCellSelection = (ctx: EditorContext) => ctx.hasMultiCellSelection;
@@ -32,8 +33,8 @@ type CellRange = { startRow: number; startCol: number; endRow: number; endCol: n
 type TableDimensions = { rowCount: number; colCount: number; cellCount: number };
 type TableCellCommandContext = {
   ih: NonNullable<ReturnType<CommandServices['getInputHandler']>>;
-  pos: ReturnType<NonNullable<ReturnType<CommandServices['getInputHandler']>>['getCursorPosition']>;
-  cellInfo: ReturnType<CommandServices['wasm']['getCellInfo']>;
+  pos: DocumentPosition;
+  cellInfo: CellInfo;
 };
 
 function safeTableOp(fn: () => void, label: string): boolean {
@@ -261,6 +262,21 @@ function currentTableCellContext(services: CommandServices): TableCellCommandCon
   if (pos.parentParaIndex === undefined || pos.controlIndex === undefined || pos.cellIndex === undefined) return null;
   const cellInfo = cellInfoForPosition(services.wasm, pos);
   return { ih, pos, cellInfo };
+}
+
+// 대화상자를 열어 둔 동안 바뀐 문서나 다른 표에 이전 명령을 적용하지 않는다.
+function gridDialogTarget(services: CommandServices, ih: TableCellCommandContext['ih']): () => boolean {
+  const generation = services.wasm.documentGeneration;
+  const address = () => {
+    const pos = ih.getCursorPosition();
+    return JSON.stringify([
+      pos.sectionIndex, pos.parentParaIndex, pos.controlIndex, pos.cellIndex, pos.cellParaIndex,
+      pos.cellPath, ih.getSelectedCellRange(), hasNonRectangularCellSelection(ih),
+    ]);
+  };
+  const opened = address();
+  return () => generation === services.wasm.documentGeneration && ih === services.getInputHandler()
+    && opened === address();
 }
 
 function restoreEditorFocus(ih: TableCellCommandContext['ih']): void {
@@ -566,8 +582,11 @@ export const tableCommands: CommandDef[] = [
     execute(services) {
       const ih = services.getInputHandler();
       if (!ih) return;
+      const hasTarget = gridDialogTarget(services, ih);
       const dialog = new TableInsertRowColumnDialog();
-      dialog.onApply = ({ mode, count }) => applyTableInsertRowColumn(services, mode, count);
+      dialog.onApply = ({ mode, count }) => {
+        if (hasTarget()) applyTableInsertRowColumn(services, mode, count);
+      };
       dialog.afterClose = () => restoreEditorFocus(ih);
       dialog.show();
     },
@@ -581,8 +600,11 @@ export const tableCommands: CommandDef[] = [
     execute(services) {
       const ih = services.getInputHandler();
       if (!ih) return;
+      const hasTarget = gridDialogTarget(services, ih);
       const dialog = new TableDeleteRowColumnDialog();
-      dialog.onApply = ({ mode }) => applyTableDeleteRowColumn(services, mode);
+      dialog.onApply = ({ mode }) => {
+        if (hasTarget()) applyTableDeleteRowColumn(services, mode);
+      };
       dialog.afterClose = () => restoreEditorFocus(ih);
       dialog.show();
     },
@@ -646,6 +668,7 @@ export const tableCommands: CommandDef[] = [
       if (!ih) return;
       const pos = ih.getCursorPosition();
       if (pos.parentParaIndex === undefined || pos.controlIndex === undefined || pos.cellIndex === undefined) return;
+      const hasTarget = gridDialogTarget(services, ih);
 
       // F5 셀 선택 모드: 범위 선택 여부 확인
       const selection = ih.getResolvedCellSelection();
@@ -664,7 +687,7 @@ export const tableCommands: CommandDef[] = [
       const dialog = new CellSplitDialog(isMerged);
       dialog.onApply = (nRows, mCols, equalHeight, mergeFirst) => {
         const ih2 = services.getInputHandler();
-        if (!ih2) return;
+        if (!ih2 || !hasTarget()) return;
         safeTableOp(() => ih2.executeOperation({
           kind: 'snapshot',
           operationType: 'splitTableCell',

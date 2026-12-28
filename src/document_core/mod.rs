@@ -39,6 +39,8 @@ const LAYER_JSON_BUDGET: usize = 64 << 20;
 const LAYER_TREE_BUDGET: usize = crate::paint::input_cost::MAX_SNAPSHOT_PAYLOAD_BYTES;
 
 mod native_pua_fonts;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod native_snapshot;
 pub use native_pua_fonts::NativePuaFontRequest;
 mod font_environment;
 mod host_font_environment;
@@ -62,11 +64,14 @@ pub use commands::paragraph_block::{
     TemplateFillTarget, TemplateOperation, TemplateOperationResult, TemplateScope,
     TEMPLATE_REQUEST_MAX_BYTES,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use commands::StructureEdit;
 pub use commands::{
     check_picture_props, check_shape_props, ComposeHost, ControlCode, TableColumnWidths,
     TableCreationOptions,
 };
 pub mod converters;
+mod docx;
 pub(crate) mod html_table_import;
 mod html_table_width;
 /// 한글 클립보드 문서모델(hwpjson) → HWPX 변환
@@ -305,7 +310,15 @@ pub struct DocumentCore {
     pub(crate) document: Document,
     /// 페이지 분할 결과
     pub(crate) pagination: Vec<PaginationResult>,
+    /// Document-wide line tolerance used by the last pagination pass.
+    pub(crate) paginated_hwp3_tolerance: bool,
+    /// HWP5 loads and edits use different normalization and table measurement.
+    pub(crate) paginated_session_edited: bool,
+    /// Whole-paragraph/page fit checkpoints; invalidated with derived layout.
+    pub(crate) reflow_cache: Vec<crate::renderer::typeset::reflow::Cache>,
     pub(crate) viewport_layout: Option<ViewportLayout>,
+    /// 고치는 중인 글자처럼 취급 그림·도형이 글줄에서 차지하던 크기.
+    pub(crate) inline_object: Option<tac_host_rows::InlineObject>,
     /// 해소된 스타일 세트
     pub(crate) styles: ResolvedStyleSet,
     native_pua_fonts: std::sync::Arc<crate::renderer::native_pua_fonts::NativePuaFonts>,
@@ -699,6 +712,7 @@ impl DocumentCore {
     }
 
     pub(crate) fn rebuild_resolved_styles(&mut self) -> bool {
+        self.reflow_cache.clear();
         let equation_sections = crate::renderer::equation::declared_frame::set_generation(
             &mut self.document,
             self.hangul2024_compat,
@@ -827,6 +841,9 @@ impl DocumentCore {
         DocumentCore {
             document: Document::default(),
             pagination: Vec::new(),
+            paginated_hwp3_tolerance: false,
+            paginated_session_edited: false,
+            reflow_cache: Vec::new(),
             styles: ResolvedStyleSet::default(),
             native_pua_fonts: Default::default(),
             canvas_metrics: None,
@@ -867,6 +884,7 @@ impl DocumentCore {
             deferred_pagination_descriptor: None,
             pending_pagination_job: None,
             viewport_layout: None,
+            inline_object: None,
             page_generations: Default::default(),
             page_tree_cache: RefCell::new(PageCache::new(PAGE_TREE_BUDGET)),
             print_page_tree_cache: RefCell::new(None),

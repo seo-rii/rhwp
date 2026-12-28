@@ -18,11 +18,23 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(RhwpD3dTiles)' == 'true'">
+    <DefineConstants>$(DefineConstants);RHWP_D3D_TILES</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(RhwpD3dTiles)' == 'true'">
+    <PackageReference Include="Vortice.Direct3D12" Version="3.8.3" />
+    <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(RhwpD3dTiles)' != 'true'">
+    <Compile Remove="D3dTileDevice.cs;D3dTileProducer.cs;D3dTileNative.cs;NativeWorkerDispatcher.D3d.cs;DocumentEditor.D3d.cs" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.0" />
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="2.7.0" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.2957" />
+    <ProjectReference Include="../../bindings/csharp/Proofreading/Rhwp.Proofreading.csproj" />
     <Compile Include="../../bindings/csharp/RhwpNative.cs" Link="RhwpNative.cs" />
+    <EmbeddedResource Include="Packaging/Apply-Update.ps1" LogicalName="Rhwp.WinUI.ApplyUpdate.ps1" />
     <EmbeddedResource Include="../../rhwp-desk/icons/32x32.png" LogicalName="Rhwp.WinUI.TitleLogo.png" />
   </ItemGroup>
   <ItemGroup Condition="'$(RhwpNativeDll)' != ''">

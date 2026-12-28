@@ -40,9 +40,15 @@ internal static class DirectEditSmoke
                 "discarding a save token after composition cancellation preserves the clean document");
 
             begun = await worker.BeginCompositionAsync(cancelled.Target, Token);
-            empty = await worker.ReadImeEditContextAsync(begun.Target, Token);
-            preview = await worker.ContinueCompositionAsync(begun.Target, empty,
-                new(new(0, 0), "한"), new(1, 1), Token);
+            ulong composition = begun.Outcome.CompositionId!.Value;
+            preview = await worker.UpdateCompositionAsync(begun.Target, composition, "하", Token);
+            await Reject(worker.UpdateCompositionAsync(begun.Target, composition, "한", Token), "revision");
+            preview = await worker.UpdateCompositionAsync(preview.Target, composition, "한", Token);
+            var (previewInfo, previewPage) = await worker.ReadEditedPageAsync(page, preview.Target, Token);
+            Assert(previewPage is { } updated && updated.Target == preview.Target && updated.PageCount == previewInfo.PageCount &&
+                previewInfo.CompositionId == composition && !previewInfo.IsDirty &&
+                (await worker.ReadImeEditContextAsync(preview.Target, Token)).Context.Text == "한",
+                "a whole preedit update replaces earlier jamo and reads its current page and info together");
             EditResult committed = await worker.CommitCompositionAsync(preview.Target, preview.Outcome.CompositionId!.Value, Token);
             Assert(committed.Target == preview.Target && !committed.Outcome.DocumentChanged &&
                 committed.Outcome.HistoryChanged && (await worker.GetDocumentInfoAsync(committed.Target, Token)).IsDirty,

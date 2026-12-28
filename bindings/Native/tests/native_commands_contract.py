@@ -130,7 +130,8 @@ def selection_formatting(library):
         assert empty["formatting"]["bold"]["kind"] == "uniform", empty
         assert empty["formatting"]["fontSize"]["kind"] == "uniform", empty
         unchanged = {name: empty["formatting"][name]
-                     for name in ("fontNames", "textColor", "italic", "underline", "strikethrough", "shadeColor")}
+                     for name in ("fontNames", "textColor", "italic", "underline", "strikethrough", "shadeColor",
+                                  "paragraphStyleName", "metrics")}
         assert accepted(op="info")["info"] == before
         composing = accepted(op="beginComposition", target=target)["outcome"]
         assert send(**query)["code"] == "invalidArgument"
@@ -185,13 +186,12 @@ def selection_formatting(library):
             worker.host.call("close", handle)
 
 
-def caret_insertion_formatting(library):
+def caret_typing_formatting(library):
     left = ("Gulim", 1100)
     right = ("Batang", 1800)
 
-    def check_format(reply, expected):
+    def check_format(formatting, expected):
         family, size = expected
-        formatting = reply["formatting"]
         assert formatting["fontNames"] == [{"kind": "uniform", "value": family}] * 7, formatting
         assert formatting["fontSize"] == {"kind": "uniform", "value": size}, formatting
 
@@ -213,64 +213,66 @@ def caret_insertion_formatting(library):
                 return outcome
 
             if in_cell:
-                leaf = edit(op="executeCommand", command={
-                    "command": "createTable", "rows": 1, "columns": 1,
-                })["selection"]["focus"]
+                outcome = edit(op="executeCommand", command={
+                    "command": "createTable", "rows": 1, "columns": 1})
+                leaf = outcome["selection"]["focus"]
+
+            def selection(start, end):
+                return {"anchor": {**leaf, "scalarOffset": start}, "focus": {**leaf, "scalarOffset": end}}
 
             def select(start, end):
-                selection = {"anchor": {**leaf, "scalarOffset": start}, "focus": {**leaf, "scalarOffset": end}}
-                accepted(op="setSelection", target=target, selection=selection)
-                return selection
+                selected = selection(start, end)
+                accepted(op="setSelection", target=target, selection=selected)
+                return selected
 
             def formatting(start, end):
                 return accepted(op="selectionFormatting", target=target, fontGeneration=info["fontGeneration"],
-                                selection=select(start, end))
+                                selection=select(start, end))["formatting"]
 
-            original_text = "가나"
-            edit(op="replace", text=original_text)
+            original = "가나"
+            edit(op="replace", text=original)
             for offset, (family, size) in enumerate((left, right)):
                 select(offset, offset + 1)
                 edit(op="executeCommand", command={
-                    "command": "formatCharacters", "fontName": family, "fontSize": size,
-                })
+                    "command": "formatCharacters", "fontName": family, "fontSize": size})
 
             for offset, expected in ((0, left), (1, left), (2, right)):
                 check_format(formatting(offset, offset), expected)
+                details = accepted(op="textShape", target=target, selection=selection(offset, offset),
+                                   cellBlock=False)["values"]["character"]
+                assert details["fontFamilies"] == [expected[0]] * 7, details
                 if offset == 1:
                     context = accepted(op="imeEditContext", target=target)["context"]
                     edit(op="applyImeEdit", expected=context, edit={
-                        "kind": "commit", "replacement": {"range": {"start": offset, "end": offset}, "text": "다"},
-                    })
+                        "kind": "commit", "replacement": {"range": {"start": offset, "end": offset}, "text": "다"}})
                 else:
                     edit(op="replace", text="다")
-                document_context = accepted(op="imeEditContext", target=target)["context"]["context"]
-                text = document_context["text"]
-                assert text == original_text[:offset] + "다" + original_text[offset:], text
+                context = accepted(op="imeEditContext", target=target)["context"]["context"]
+                assert context["text"] == original[:offset] + "다" + original[offset:], context
                 check_format(formatting(offset, offset + 1), expected)
-                left_offset = 1 if offset == 0 else 0
-                right_offset = 1 if offset == 2 else 2
-                check_format(formatting(left_offset, left_offset + 1), left)
-                check_format(formatting(right_offset, right_offset + 1), right)
+                left_index = 1 if offset == 0 else 0
+                right_index = 1 if offset == 2 else 2
+                check_format(formatting(left_index, left_index + 1), left)
+                check_format(formatting(right_index, right_index + 1), right)
 
                 for save_format in ("hwp", "hwpx"):
                     prepared = accepted(op="prepareSave", target=target, format=save_format)
-                    data = worker.host.copy_buffer(prepared)
+                    data = worker.copy_buffer(prepared)
                     accepted(op="cancelSave", documentId=target["documentId"], token=prepared["token"])
-                    reopened = worker.host.open_bytes(data)
+                    handle = worker.host.open_bytes(data)
                     try:
-                        saved = worker.host.request(reopened, op="info")
-                        inserted = {"anchor": {**leaf, "scalarOffset": offset},
-                                    "focus": {**leaf, "scalarOffset": offset + 1}}
-                        worker.host.request(reopened, op="beginEdit", expectedRevision=saved["revision"],
+                        saved = worker.host.request(handle, op="info")
+                        inserted = selection(offset, offset + 1)
+                        worker.host.request(handle, op="beginEdit", expectedRevision=saved["revision"],
                                             selection=inserted)
-                        check_format(worker.host.request(
-                            reopened, op="selectionFormatting", selection=inserted,
-                            expectedRevision=saved["revision"], fontGeneration=saved["fontGeneration"],
-                        ), expected)
+                        readback = worker.host.request(handle, op="selectionFormatting", selection=inserted,
+                                                      expectedRevision=saved["revision"],
+                                                      fontGeneration=saved["fontGeneration"])
+                        check_format(readback["formatting"], expected)
                     finally:
-                        worker.host.call("close", reopened)
+                        worker.host.call("close", handle)
                 edit(op="undo")
-    print("PASS: caret font and actual insertion agree at body/cell start, boundary and end after HWP/HWPX reopen")
+    print("PASS: caret formatting matches inserted text in body and cells after HWP/HWPX reopen")
 
 
 def character_font_color_formatting(library):
@@ -561,7 +563,8 @@ def page_setup(library):
         assert outcome["documentChanged"] and outcome["historyChanged"], outcome
         target["revision"] = outcome["revision"]
         assert read(page=0)["settings"] == settings
-        assert accepted(op="pageSize", target=target, page=0)["size"] == {"width": 1200.0, "height": 900.0}
+        assert accepted(op="pageSize", target=target, page=0)["size"] == {"width": 1200.0, "height": 900.0,
+                                                                          "section": 0, "sectionCount": 1}
         assert send(op="pageSetup", target=stale, page=0)["code"] == "staleRevision"
 
         for file_format in ("hwp", "hwpx"):
@@ -594,6 +597,29 @@ def page_setup(library):
             assert read_back["pageSetup"]["settings"] == settings, read_back
         finally:
             worker.host.call("close", handle)
+
+        assert worker.host.call("capabilities")["pageLayoutCommands"]
+        args = dict(command="setPageColumns", section=0,
+                    columns=dict(count=2, kind=0, sameWidth=True, gap=2268))
+        invalid = {**args, "columns": {**args["columns"], "count": 9}}
+        assert send(op="executeCommand", target=target, command=invalid)["code"] == "invalidArgument"
+        outcome = accepted(op="executeCommand", target=target, command=args)["outcome"]
+        target["revision"] = outcome["revision"]
+        assert outcome["historyChanged"] and read(page=0)["columns"] == args["columns"]
+        undone = accepted(op="undo", target=target)["outcome"]
+        target["revision"] = undone["revision"]
+        assert read(page=0)["columns"] == initial["columns"]
+
+        for column in (True, False):
+            outcome = accepted(op="executeCommand", target=target,
+                               command={"command": "insertLayoutBreak", "column": column})["outcome"]
+            target["revision"] = outcome["revision"]
+            assert outcome["historyChanged"] and outcome["selection"]["focus"]["paragraph"] == 1
+            assert outcome["selection"]["focus"]["scalarOffset"] == 0
+            if not column:
+                assert accepted(op="info")["info"]["pageCount"] == 2
+            target["revision"] = accepted(op="undo", target=target)["outcome"]["revision"]
+            assert accepted(op="info")["info"]["pageCount"] == 1
 
         # Duplicate the existing blank section in memory. Applying settings to
         # its page must keep the original section's paper and selection intact.
@@ -758,7 +784,7 @@ def table_creation(library):
                         command={"command": "createTable", "rows": rows, "columns": columns})
 
         caps = worker.host.call("capabilities")
-        assert caps["createTable"] is True, caps
+        assert caps["createTable"] is True and caps["createTableInCell"] is True, caps
         assert (caps["maxCreateTableRows"], caps["maxCreateTableColumns"],
                 caps["maxCreateTableCells"]) == (256, 256, 4096), caps
         info = accepted(op="new", replace=None)["info"]
@@ -787,8 +813,17 @@ def table_creation(library):
         rejected = send(op="executeCommand", target=target, command=select_text_unit("word", caption))
         assert not rejected["ok"] and rejected["code"] == "unsupported", rejected
         assert accepted(op="info")["info"] == before
-        rejected = create(1, 1)
-        assert not rejected["ok"] and rejected["code"] == "unsupported", rejected
+        nested = create(1, 1)
+        assert nested["ok"], nested
+        outcome = nested["outcome"]
+        target["revision"] = outcome["revision"]
+        expected = {**first, "cellPath": first["cellPath"] + [
+            {"control": 0, "cell": 0, "paragraph": 0},
+        ]}
+        assert outcome["selection"] == collapsed(expected), outcome
+        undone_nested = accepted(op="undo", target=target)["outcome"]
+        target["revision"] = undone_nested["revision"]
+        assert undone_nested["selection"] == collapsed(first), undone_nested
         undone = accepted(op="undo", target=target)["outcome"]
         target["revision"] = undone["revision"]
         assert undone["selection"] == collapsed(body), undone
@@ -911,17 +946,75 @@ def table_object_properties(library):
             assert outcome["selection"] == typed["selection"], outcome
             return outcome
 
-        unchanged = apply("setTableObjectProperties", properties={"paddingTop": properties["paddingTop"]})
+        def check_saved_properties(expected):
+            assert table()["properties"] == expected
+            for file_format in ("hwp", "hwpx"):
+                saved = call(worker, op="prepareSave", target=target, format=file_format)
+                assert saved["report"]["count"] == 0, saved
+                data = worker.copy_buffer(saved)
+                call(worker, op="cancelSave", documentId=target["documentId"], token=saved["token"])
+                with NativeWorker(library) as verifier:
+                    opened = verifier.wait(verifier.open_bytes(data))
+                    assert opened["ok"], opened
+                    reopened = document_target(opened["info"])
+                    point = locate_table(verifier, reopened)
+                    actual = call(verifier, op="tableObject", target=reopened, position=point,
+                                  page=page)["table"]["properties"]
+                    assert actual == expected, (file_format, expected, actual)
+                    handle = verifier.host.open_bytes(data)
+                    try:
+                        direct = verifier.host.request(handle, op="tableObject", expectedRevision=0,
+                                                       position=point, page=page)
+                        assert direct["table"]["properties"] == expected, direct
+                    finally:
+                        verifier.host.call("close", handle)
+            return data  # HWPX for the protected and resized fixtures below.
+
+        # The default must persist before any placement edit.
+        assert properties["restrictInPage"] is True
+        check_saved_properties(properties)
+        placement = properties["placement"]
+        assert placement and isinstance(placement["treatAsChar"], bool)
+        unchanged = apply("setTableObjectProperties", properties={"paddingTop": properties["paddingTop"], "placement": placement})
         assert not unchanged["documentChanged"]
         changed_properties = {"outerLeft": 500, "paddingTop": 250, "cellSpacing": 100,
                               "repeatHeader": True, "pageBreak": 2}
+
+        # Check a new, non-inline grid before toggling its placement below.
+        assert not placement["treatAsChar"]
+        width, height = properties["tableWidth"] - 5000, properties["tableHeight"] + 3500
+        apply("setTableObjectProperties", properties=changed_properties)
+        apply("resizeTableObject", width=width, height=height)
+        grid_properties = {**properties, **changed_properties, "tableWidth": width, "tableHeight": height}
+        grid_hwpx = check_saved_properties(grid_properties)
+        # #10605: a retained outer height alone does not enlarge the rows in
+        # Hancom. This unmerged grid must carry the resize in every column.
+        with ZipFile(BytesIO(grid_hwpx)) as saved_hwpx:
+            root = minidom.parseString(saved_hwpx.read("Contents/section0.xml"))
+        rows = root.getElementsByTagName("hp:tr")
+        assert len(rows) == baseline["rowCount"]
+        heights = [[int(size.getAttribute("height")) for size in row.getElementsByTagName("hp:cellSz")]
+                   for row in rows]
+        assert all(len(row) == baseline["columnCount"] for row in heights), heights
+        # One gap at each outer edge, plus one between adjacent rows.
+        gaps = (len(rows) + 1) * grid_properties["cellSpacing"]
+        assert all(sum(column) + gaps == height for column in zip(*heights)), heights
+
+        for _ in range(2):
+            target["revision"] = call(worker, op="undo", target=target)["outcome"]["revision"]
+        assert table()["properties"] == properties
+
+        changed_properties["placement"] = {**placement, "treatAsChar": not placement["treatAsChar"],
+            "textWrap": "TopAndBottom", "horzRelTo": "Column", "horzAlign": "Center", "horzOffset": -170,
+            "vertRelTo": "Para", "vertAlign": "Top", "vertOffset": 270, "allowOverlap": True}
+        changed_properties["restrictInPage"] = True
+        changed_properties["keepWithAnchor"] = True
         initial_revision = target["revision"]
         outcome = apply("setTableObjectProperties", properties=changed_properties)
         assert outcome["documentChanged"] and outcome["historyChanged"]
         assert target["revision"] == initial_revision + 1
         before_resize = {**properties, **changed_properties}
         assert table()["properties"] == before_resize
-        width, height = properties["tableWidth"] - 5000, properties["tableHeight"] + 3500
         outcome = apply("resizeTableObject", width=width, height=height)
         assert outcome["documentChanged"] and target["revision"] == initial_revision + 2
         expected = {**before_resize, "tableWidth": width, "tableHeight": height}
@@ -948,40 +1041,7 @@ def table_object_properties(library):
         assert table()["properties"] == properties
         for _ in range(2):
             target["revision"] = call(worker, op="redo", target=target)["outcome"]["revision"]
-        assert table()["properties"] == expected
-
-        for file_format in ("hwp", "hwpx"):
-            saved = call(worker, op="prepareSave", target=target, format=file_format)
-            assert saved["report"]["count"] == 0, saved
-            data = worker.copy_buffer(saved)
-            call(worker, op="cancelSave", documentId=target["documentId"], token=saved["token"])
-            with NativeWorker(library) as verifier:
-                opened = verifier.wait(verifier.open_bytes(data))
-                assert opened["ok"], opened
-                reopened = document_target(opened["info"])
-                point = locate_table(verifier, reopened)
-                assert call(verifier, op="tableObject", target=reopened, position=point,
-                            page=page)["table"]["properties"] == expected
-                handle = verifier.host.open_bytes(data)
-                try:
-                    direct = verifier.host.request(handle, op="tableObject", expectedRevision=0,
-                                                   position=point, page=page)
-                    assert direct["table"]["properties"] == expected, direct
-                finally:
-                    verifier.host.call("close", handle)
-
-        # #10605: a retained outer height alone does not enlarge the rows in
-        # Hancom. This unmerged grid must carry the resize in every column.
-        with ZipFile(BytesIO(data)) as saved_hwpx:
-            root = minidom.parseString(saved_hwpx.read("Contents/section0.xml"))
-        rows = root.getElementsByTagName("hp:tr")
-        assert len(rows) == baseline["rowCount"]
-        heights = [[int(size.getAttribute("height")) for size in row.getElementsByTagName("hp:cellSz")]
-                   for row in rows]
-        assert all(len(row) == baseline["columnCount"] for row in heights), heights
-        # One gap at each outer edge, plus one between adjacent rows.
-        gaps = (len(rows) + 1) * expected["cellSpacing"]
-        assert all(sum(column) + gaps == height for column in zip(*heights)), heights
+        data = check_saved_properties(expected)
 
         with NativeWorker(library) as verifier:
             protected_data = update_hwpx(
@@ -1046,7 +1106,196 @@ def table_object_properties(library):
             reopened["revision"] = changed["revision"]
             resized_single = call(verifier, op="tableObject", target=reopened, position=point, page=page)["table"]
             assert resized_single["properties"]["tableHeight"] == 2000
+
+        outcome = apply("setTableObjectProperties", properties={"restrictInPage": False})
+        assert outcome["documentChanged"]
+        check_saved_properties({**expected, "restrictInPage": False})
     print("PASS: whole-table bounds, protected properties, resize, undo/redo and HWP/HWPX reopen")
+
+
+def table_edge_drag(library):
+    from tempfile import TemporaryDirectory
+    import xml.etree.ElementTree as ET
+
+    fixture = Path(__file__).resolve().parents[3] / 'samples/hwpx/basic-table-01.hwpx'
+    def sizes(data):
+        with ZipFile(BytesIO(data)) as archive:
+            xml = ET.fromstring(archive.read('Contents/section0.xml'))
+        return {(int(cell.find('{*}cellAddr').get('rowAddr')), int(cell.find('{*}cellAddr').get('colAddr'))):
+                (int(cell.find('{*}cellSz').get('width')), int(cell.find('{*}cellSz').get('height')))
+                for cell in xml.find('.//{*}tbl').findall('./{*}tr/{*}tc')}
+
+    with NativeWorker(library) as worker, TemporaryDirectory() as directory:
+        assert worker.host.call('capabilities')['tableEdgeResize']
+        def call(**command):
+            reply=worker.wait(worker.submit(command))
+            assert reply['ok'], reply
+            return reply
+        info=worker.wait(worker.open_bytes(fixture.read_bytes()))['info']
+        target={key:info[key] for key in ('documentId','revision')}
+        fonts=info['fontGeneration']
+        nodes=call(op='accessibility', target=target, request={})['snapshot']['nodes']
+        first=next(n['start'] for n in nodes if n.get('start') and n['start'].get('cellPath'))
+        def position(index):
+            return {**first,'scalarOffset':0,'cellPath':[{**first['cellPath'][0],'cell':index,'paragraph':0}]}
+        def rect(index):
+            selection=call(op='tableCellSelection',target=target,fontGeneration=fonts,page=0,anchor=position(index))['selection']
+            return selection['bounds'][0]
+        def hit(x,y):
+            return call(op='tableResizeEdge',target=target,fontGeneration=fonts,page=0,point=dict(x=x,y=y),tolerance=2)['edge']
+        def edge(index,side):
+            r=rect(index)
+            x=r['x']+(0 if side=='left' else r['width'] if side=='right' else r['width']/2)
+            y=r['y']+(0 if side=='top' else r['height'] if side=='bottom' else r['height']/2)
+            result=hit(x,y)
+            assert result and result['axis']==('column' if side in ('left','right') else 'row'), (result,side,r)
+            return result
+        def drag(e,delta):
+            outcome=call(op='executeCommand',target=target,command=dict(command='resizeTableEdge',page=0,fontGeneration=fonts,
+                position=e['position'],axis=e['axis'],boundary=e['boundary'],delta=delta))['outcome']
+            assert outcome['documentChanged']==(delta!=0),outcome
+            target['revision']=outcome['revision']
+        def undo():
+            target['revision']=call(op='undo',target=target)['outcome']['revision']
+        def save():
+            out=call(op='prepareSave',target=target,format='hwpx')
+            data=worker.copy_buffer(out)
+            call(op='cancelSave',documentId=target['documentId'],token=out['token'])
+            return data
+        p=position(0)
+        call(op='beginEdit',target=target,selection=dict(anchor=p,focus=p))
+        original=sizes(save())
+        r=rect(0)
+        assert hit(r['x']+r['width']/2,r['y']+r['height']/2) is None
+        for index,side in ((0,'right'),(0,'bottom'),(0,'left'),(0,'top'),(3,'right'),(8,'bottom')):
+            e=edge(index,side)
+            drag(e,0)
+            delta=min(375,e['maxDelta']); assert delta>75, (side,e)
+            drag(e,delta)
+            saved=save(); changed=sizes(saved)
+            hit_cell = list(original)[e['position']['cellPath'][-1]['cell']]
+            axis = 0 if e['axis'] == 'column' else 1
+            expected_extent = e['cellExtent'] + (delta if e['trailingEdge'] else -delta)
+            assert changed[hit_cell][axis] == expected_extent, (side, hit_cell, changed[hit_cell], e)
+            filename=Path(directory)/(side+'.hwpx'); filename.write_bytes(saved)
+            with NativeWorker(library) as reopened:
+                assert reopened.wait(reopened.open_bytes(filename.read_bytes()))['ok']
+            if side in ('left','right'):
+                for (row,col),(width,height) in original.items():
+                    change=delta if col+1==e['boundary'] else -delta if col==e['boundary'] else 0
+                    assert changed[row,col]==(width+change,height), (side,row,col,changed[row,col],change)
+            else:
+                assert all(changed[key][0]==original[key][0] for key in original)
+                assert changed!=original and any(changed[key][1]!=original[key][1] for key in original)
+            undo(); assert sizes(save())==original, side
+        # The merged cell has no vertical seam. The same logical boundary on the next row moves
+        # its neighbors without changing the spanning cell's width.
+        old=rect(0)
+        merge=call(op='executeCommand',target=target,command=dict(command='editTableGrid',
+            selection=dict(anchor=position(0),focus=position(1)),all=False,action=dict(kind='merge')))['outcome']
+        target['revision']=merge['revision']
+        assert hit(old['x']+old['width'],old['y']+old['height']/2) is None
+        merged=sizes(save()); seam=rect(0)
+        e=hit(old['x']+old['width'],seam['y']+seam['height']+rect(3)['height']/2)
+        assert e and e['boundary']==1,e
+        drag(e,300); after=sizes(save()); assert after[0,0][0]==merged[0,0][0] and after[1,0][0]==merged[1,0][0]+300
+        undo(); assert sizes(save())==merged
+
+
+
+def addressed_table_edits(library):
+    import xml.etree.ElementTree as ET
+
+    with NativeWorker(library) as worker:
+        def call(**command):
+            reply = worker.wait(worker.submit(command))
+            assert reply['ok'], reply
+            return reply
+
+        assert worker.host.call('capabilities')['addressedTableEdits']
+        info = call(op='new', replace=None)['info']
+        target = {key: info[key] for key in ('documentId', 'revision')}
+        body = dict(section=0, paragraph=0, scalarOffset=0, cellPath=[])
+        call(op='beginEdit', target=target, selection=dict(anchor=body, focus=body))
+
+        def edit(**command):
+            result = call(op='executeCommand', target=target, command=command)['outcome']
+            assert result['documentChanged'], result
+            target['revision'] = result['revision']
+            return result['selection']['focus']
+
+        def undo():
+            target['revision'] = call(op='undo', target=target)['outcome']['revision']
+
+        def section(name='Contents/section0.xml'):
+            out = call(op='prepareSave', target=target, format='hwpx')
+            data = worker.copy_buffer(out)
+            call(op='cancelSave', documentId=target['documentId'], token=out['token'])
+            with ZipFile(BytesIO(data)) as archive:
+                return ET.fromstring(archive.read(name))
+
+        def cells():
+            return section().findall('.//{*}tbl/{*}tr/{*}tc')
+
+        def text_grid():
+            return [''.join(n.text or '' for n in c.iterfind('.//{*}t')) for c in cells()]
+
+        def table_xml_sizes():
+            return [(int(e.get('width')), int(e.get('height'))) for c in cells()
+                    for e in [c.find('{*}cellSz')]]
+
+        original = ['항목', '분류', '우유🥛', '2개', '귤', '3개']
+        ref = edit(command='createPopulatedTable', placement='end', columns=2, cells=original)
+        assert text_grid() == original
+        undo()
+        assert not cells(), 'one undo must remove all six populated cells'
+        ref = edit(command='createPopulatedTable', placement='start', columns=2, cells=original)
+
+        def at(**action):
+            return edit(command='editAddressedTable', position=ref, action=action)
+
+        check = call(op='agentInspect', target=target, query=dict(kind='tableCell', position=ref, row=2, column=1))
+        assert check['data']['text'] == '3개' and check['data']['selection']['anchor']['cellPath'][-1]['cell'] == 5, check
+        at(kind='setText', row=2, column=1, text='네 개🍊')
+        assert text_grid() == original[:-1] + ['네 개🍊']
+        undo()
+        assert text_grid() == original
+        old = table_xml_sizes()
+        at(kind='setSize', columnWidth=7287, rowHeight=3210)
+        expected = [(7287 if i % 2 == 0 else w, 3210 if i // 2 == 0 else h) for i, (w,h) in enumerate(old)]
+        assert table_xml_sizes() == expected, (table_xml_sizes(), expected)
+        undo()
+        assert table_xml_sizes() == old
+
+        at(kind='format', scope='column', properties={'fillType':'solid','fillColor':'#ae2233','verticalAlign':2})
+        ids = [c.get('borderFillIDRef') for c in cells()]
+        assert len(set(ids[::2])) == len(set(ids[1::2])) == 1 and ids[0] != ids[1], ids
+        assert all(c.find('{*}subList').get('vertAlign') == 'BOTTOM' for c in cells()[::2])
+        undo()
+        assert len(set(c.get('borderFillIDRef') for c in cells())) == 1
+
+        line = dict(type=3, width=7, color='#3366ff')
+        at(kind='format', scope='row', properties={side:line for side in ['borderTop','borderLeft','borderRight','borderBottom']})
+        ids = [c.get('borderFillIDRef') for c in cells()]
+        styles = {border.get('id'): border for border in section('Contents/header.xml').findall('.//{*}borderFill')}
+        requested = {'type': 'DASH', 'width': '0.5 mm', 'color': '#3366FF'}  # HWPX spelling of HWP5 style 3.
+        for index, style in enumerate(ids):
+            for side in ['leftBorder','rightBorder','topBorder','bottomBorder']:
+                attrs = styles[style].find('{*}' + side).attrib
+                # The next row shares the edited row's bottom edge.
+                if index < 2 or (index < 4 and side == 'topBorder'):
+                    assert attrs == requested, (index, side, attrs)
+                else:
+                    assert attrs == {'type':'SOLID','width':'0.12 mm','color':'#000000'}, (index, side, attrs)
+        undo()
+        at(kind='merge', direction='right', span=2)
+        assert len(cells()) == 5 and cells()[0].find('{*}cellSpan').get('colSpan') == '2'
+        denied = worker.wait(worker.submit(dict(op='executeCommand',target=target,command=dict(
+            command='editAddressedTable', position=ref, action=dict(kind='setText', row=0, column=1, text='wrong')))))
+        assert not denied['ok'], denied
+        assert len(cells()) == 5
+        undo()
+        assert text_grid() == original
 
 
 if __name__ == "__main__":
@@ -1056,10 +1305,12 @@ if __name__ == "__main__":
     run(library)
     text_unit_selection(library)
     selection_formatting(library)
-    caret_insertion_formatting(library)
+    caret_typing_formatting(library)
     character_font_color_formatting(library)
     character_decoration_formatting(library)
     table_navigation(library)
     table_creation(library)
     page_setup(library)
     table_object_properties(library)
+    table_edge_drag(library)
+    addressed_table_edits(library)

@@ -491,6 +491,19 @@ impl DocumentCore {
         )
     }
 
+    /// 데스크톱 편집기도 새 본문 표의 쪽 영역 제한을 같은 기본값으로 적용한다.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn create_editor_block_table(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        char_offset: usize,
+        row_count: u16,
+        col_count: u16,
+    ) -> Result<String, HwpError> {
+        self.create_table_native(section_idx, para_idx, char_offset, row_count, col_count)
+    }
+
     /// 글자처럼 취급하지 않는 표를 만든다. `row_heights_hu` 는 글자처럼 취급하는 표와 같이
     /// 글 한 줄이 들어가는 높이보다 작으면 그 높이로 올린다.
     #[allow(clippy::too_many_arguments)]
@@ -711,7 +724,7 @@ impl DocumentCore {
 
         let repeat_header = options.repeat_header.unwrap_or(true);
         let mut table = Table {
-            attr: 0x082A2210, // 한컴 기본값 (blank_h_saved.hwp)
+            attr: flags,
             row_count,
             col_count,
             cell_spacing: 0,
@@ -1346,6 +1359,69 @@ impl DocumentCore {
         row_heights_hu: Option<&[u32]>,
         treat_as_char: bool,
     ) -> Result<String, HwpError> {
+        let table_para_idx = self.create_cell_table(
+            section_idx,
+            parent_para_idx,
+            path,
+            Some(char_offset),
+            row_count,
+            col_count,
+            col_widths_hu,
+            row_heights_hu,
+            treat_as_char,
+        )?;
+        let mut cell_path: Vec<String> = path
+            .iter()
+            .enumerate()
+            .map(|(i, &(ctrl, cell, cpi))| {
+                let cpi = if i + 1 == path.len() {
+                    table_para_idx
+                } else {
+                    cpi
+                };
+                format!(
+                    "{{\"controlIndex\":{},\"cellIndex\":{},\"cellParaIndex\":{}}}",
+                    ctrl, cell, cpi
+                )
+            })
+            .collect();
+        cell_path.push("{\"controlIndex\":0,\"cellIndex\":0,\"cellParaIndex\":0}".to_string());
+        Ok(crate::document_core::helpers::json_ok_with(&format!(
+            "\"cellParaIdx\":{},\"controlIdx\":0,\"cellPath\":[{}]",
+            table_para_idx,
+            cell_path.join(",")
+        )))
+    }
+
+    /// Insert a table-only sibling after the addressed cell paragraph, preserving even
+    /// an empty anchor and any following paragraphs. Return its cell-paragraph index.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn create_table_after_cell_paragraph(
+        &mut self,
+        section: usize,
+        paragraph: usize,
+        path: &[(usize, usize, usize)],
+        rows: u16,
+        columns: u16,
+    ) -> Result<usize, HwpError> {
+        self.create_cell_table(
+            section, paragraph, path, None, rows, columns, None, None, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_cell_table(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        split_at: Option<usize>,
+        row_count: u16,
+        col_count: u16,
+        col_widths_hu: Option<&[u32]>,
+        row_heights_hu: Option<&[u32]>,
+        treat_as_char: bool,
+    ) -> Result<usize, HwpError> {
         use crate::model::paragraph::{CharShapeRef, LineSeg};
 
         if row_count == 0 || col_count == 0 || col_count > 256 {
@@ -1370,6 +1446,7 @@ impl DocumentCore {
                 HwpError::RenderError(format!("칸 문단 {} 범위 초과", cell_para_idx))
             })?;
             let caret_len = para.text.chars().count() + para.controls.len();
+            let char_offset = split_at.unwrap_or(caret_len);
             if char_offset > caret_len {
                 return Err(HwpError::RenderError(format!(
                     "offset {} 이 칸 문단 길이 {} 를 넘는다",
@@ -1455,16 +1532,23 @@ impl DocumentCore {
         // ── 칸 문단을 가르고 끼운다 ──
         self.document.sections[section_idx].raw_stream = None;
         let paras = self.get_cell_paragraphs_mut_by_path(section_idx, parent_para_idx, path)?;
-        let tail = paras[cell_para_idx].split_at(char_offset);
-        let head = &paras[cell_para_idx];
-        let table_para_idx = if head.text.is_empty() && head.controls.is_empty() {
-            paras[cell_para_idx] = table_para;
-            cell_para_idx
+        let (table_para_idx, reflow_end) = if let Some(offset) = split_at {
+            let tail = paras[cell_para_idx].split_at(offset);
+            let head = &paras[cell_para_idx];
+            let index = if head.text.is_empty() && head.controls.is_empty() {
+                paras[cell_para_idx] = table_para;
+                cell_para_idx
+            } else {
+                paras.insert(cell_para_idx + 1, table_para);
+                cell_para_idx + 1
+            };
+            paras.insert(index + 1, tail);
+            (index, index + 1)
         } else {
-            paras.insert(cell_para_idx + 1, table_para);
-            cell_para_idx + 1
+            let index = cell_para_idx + 1;
+            paras.insert(index, table_para);
+            (index, index)
         };
-        paras.insert(table_para_idx + 1, tail);
         // 문단 목록의 끝 표시(char_count MSB)는 마지막 문단에만 — 칸 문단이 늘었다.
         let last = paras.len() - 1;
         for (i, p) in paras.iter_mut().enumerate() {
@@ -1472,7 +1556,7 @@ impl DocumentCore {
         }
 
         // ── 칸 by-path 편집의 뒤처리 순서(붙여넣기·글자 입력과 같다) ──
-        for i in cell_para_idx..=table_para_idx + 1 {
+        for i in cell_para_idx..=reflow_end {
             self.reflow_cell_paragraph_by_path(section_idx, parent_para_idx, path, i);
         }
         self.recalculate_cell_paragraph_vpos_by_path(
@@ -1498,27 +1582,7 @@ impl DocumentCore {
             cell: path[0].1,
         });
 
-        let mut cell_path: Vec<String> = path
-            .iter()
-            .enumerate()
-            .map(|(i, &(ctrl, cell, cpi))| {
-                let cpi = if i + 1 == path.len() {
-                    table_para_idx
-                } else {
-                    cpi
-                };
-                format!(
-                    "{{\"controlIndex\":{},\"cellIndex\":{},\"cellParaIndex\":{}}}",
-                    ctrl, cell, cpi
-                )
-            })
-            .collect();
-        cell_path.push("{\"controlIndex\":0,\"cellIndex\":0,\"cellParaIndex\":0}".to_string());
-        Ok(crate::document_core::helpers::json_ok_with(&format!(
-            "\"cellParaIdx\":{},\"controlIdx\":0,\"cellPath\":[{}]",
-            table_para_idx,
-            cell_path.join(",")
-        )))
+        Ok(table_para_idx)
     }
 
     /// 경로의 마지막 마디가 **표 칸**이나 머리말·꼬리말인가(글상자·캡션이 아니라). 경로가 틀려도 false.
@@ -1766,7 +1830,15 @@ impl DocumentCore {
             HwpError::RenderError(format!("셀 내 컨트롤 {} 범위 초과", inner_control_idx))
         })?;
         let pic = match ctrl {
-            Control::Picture(p) => p,
+            Control::Picture(p) => p.as_ref(),
+            Control::Shape(shape)
+                if matches!(shape.as_ref(), crate::model::shape::ShapeObject::Picture(_)) =>
+            {
+                let crate::model::shape::ShapeObject::Picture(picture) = shape.as_ref() else {
+                    unreachable!()
+                };
+                picture.as_ref()
+            }
             _ => {
                 return Err(HwpError::RenderError(
                     "지정된 셀 내 컨트롤이 그림이 아닙니다".to_string(),
@@ -1820,6 +1892,7 @@ impl DocumentCore {
         use crate::document_core::helpers::{json_bool, json_i32};
 
         let path = Self::parse_cell_path_json(cell_path_json)?;
+        self.remember_inline_object(section_idx, parent_para_idx, &path, inner_control_idx);
         let restrict_change = json_bool(props_json, "restrictInPage");
         let restrict_enabled_by_this_call = restrict_change.unwrap_or(false);
         let clamp_horz =
@@ -1840,7 +1913,15 @@ impl DocumentCore {
                     HwpError::RenderError(format!("셀 내 컨트롤 {} 범위 초과", inner_control_idx))
                 })?;
             let pic = match ctrl {
-                Control::Picture(p) => p,
+                Control::Picture(p) => p.as_mut(),
+                Control::Shape(shape)
+                    if matches!(shape.as_ref(), crate::model::shape::ShapeObject::Picture(_)) =>
+                {
+                    let crate::model::shape::ShapeObject::Picture(picture) = shape.as_mut() else {
+                        unreachable!()
+                    };
+                    picture.as_mut()
+                }
                 _ => {
                     return Err(HwpError::RenderError(
                         "지정된 셀 내 컨트롤이 그림이 아닙니다".to_string(),
@@ -1858,6 +1939,7 @@ impl DocumentCore {
                 pic.set_locked(locked);
             }
             let caption_created = Self::apply_picture_props_inner(pic, props_json);
+            Self::apply_picture_caption_text(pic, props_json, &caption_styles, dpi, hwp3_layout)?;
             super::picture::reflow_picture_caption_if_width_changed(
                 pic,
                 caption_width_before,
@@ -1929,7 +2011,7 @@ impl DocumentCore {
             parent_para_idx,
             cell_path_json,
             inner_control_idx,
-            |c| matches!(c, Control::Picture(_)),
+            |c| matches!(c, Control::Picture(_)) || matches!(c,Control::Shape(shape) if matches!(shape.as_ref(),crate::model::shape::ShapeObject::Picture(_))),
             "그림이",
         )
     }
@@ -1949,6 +2031,24 @@ impl DocumentCore {
             inner_control_idx,
             |c| matches!(c, Control::Shape(_)),
             "도형이",
+        )
+    }
+
+    /// 표 셀·글상자 안 수식 삭제 (cell_path 기반).
+    pub fn delete_cell_equation_control_by_path_native(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        cell_path_json: &str,
+        inner_control_idx: usize,
+    ) -> Result<String, HwpError> {
+        self.delete_cell_control_by_path_native(
+            section_idx,
+            parent_para_idx,
+            cell_path_json,
+            inner_control_idx,
+            |c| matches!(c, Control::Equation(_)),
+            "수식이",
         )
     }
 
@@ -2077,6 +2177,7 @@ impl DocumentCore {
     ) -> Result<String, HwpError> {
         self.validate_image_fill_reference(props_json)?;
         let path = Self::parse_cell_path_json(cell_path_json)?;
+        self.remember_inline_object(section_idx, parent_para_idx, &path, inner_control_idx);
         let caption_styles = self.resolve_render_styles();
         let (dpi, hwp3_layout) = (self.dpi, self.document.layout_profile().hwp3_layout());
         let caption_changed = {

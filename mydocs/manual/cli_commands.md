@@ -407,6 +407,15 @@ HWP/HWPX → PDF (svg2pdf + pdf-writer).
   `stage`는 사전 검사·디코딩·재생 등을 구분한다. `suggestedBackend`가 있으면 해당 백엔드로 다시 요청할 수 있다.
 - `--raster-dpi <DPI>` — `direct` backend fallback raster DPI(기본값: 144). `direct` backend
   에서만 사용할 수 있다.
+- `--tagged` — `direct` backend에서 구조 태그와 읽기 순서를 함께 내보낸다. 제목·문단·목록·표(병합·중첩
+  포함)·각주·글상자·캡션·양식·링크와 설명이 있는 그림·수식을 태그로 쓰고, 머리말·꼬리말·장식은 읽지
+  않게 표시한다. 설명이 없는 그림은 태그 없이 남기고 개수를 stderr에 알린다. 문서 제목과
+  XMP 메타데이터, 링크 설명도 함께 적는다. PDF/UA 적합성을 보증하지 않는다.
+- `--pdf-ua` — `--tagged`의 내용에 PDF/UA-1 표시를 더한다. 제목, 언어, 그림·수식의 설명, 읽기 순서 가운데
+  하나라도 빠지면 이유를 모두 알리고 실패한다. 읽기 순서와 설명이 알맞은지는 사람이 확인해야 한다.
+- `--title <제목>` — `direct` backend 문서 제목. 태그를 붙일 때 생략하면 문서 정보의 제목, 첫 제목 문단 순으로 쓴다.
+- `--lang <언어>` — `direct` backend 문서 언어(BCP 47, 예: `ko-KR`). 생략하면 `--tagged`이고 한글이 있을 때만
+  `ko-KR`로 적는다.
 - `--fallback-serif <family>` — PDF serif generic fallback family
 - `--fallback-sans <family>` — PDF sans-serif generic fallback family
 - `--fallback-mono <family>` — PDF monospace generic fallback family
@@ -1672,11 +1681,10 @@ rhwp edit replace-image 신청서.hwp --table 0 --row 1 --col 0 --ctrl 0 --image
 
 MCP의 `hwp_replace_image`와 Rust의 `assign_picture_image_native`도 같은 그림 교체 경로를 사용한다.
 
-### `edit set-picture <파일> (--section N --para N | --table N --row N --col N [--cell-para N]) --ctrl N --props <JSON> [-o <출력>] [--dry-run] [--verify] [--json]`
-본문 또는 표 칸 그림 속성을 바꾼다. `--ctrl`과 `--props`는 필수다. 본문은 `--section`과
-`--para`를, 칸은 `--table`·`--row`·`--col`과 선택적인 `--cell-para`(기본 0)를 쓴다.
-두 주소는 함께 쓸 수 없다. 번호는 0부터 시작한다. 칸 안에서는 `--ctrl`에 `cellCtrl`을 쓴다.
-`--props` 예:
+### `edit set-picture <파일> --section N --para N --ctrl N --props <JSON> [-o <출력>] [--dry-run] [--verify] [--json]`
+본문 그림 속성을 바꾼다. 코어 `set_picture_properties_native`. `--section`/`--para`/`--ctrl`/
+`--props` 필수. 인덱스는 문서를 스캔해 Picture 컨트롤을 고르거나 `insert-picture --json` 결과의
+`section`·`paragraph`·`ctrl` 을 쓴다. `--props` 예:
 `{"brightness":50}`, `{"treatAsChar":true}`, `{"textWrap":"TopAndBottom","horzAlign":"Center"}`.
 
 `--props` 는 JSON 객체여야 하고, 아래 키와 값만 받는다. 모르는 키나 허용하지 않는 값이 하나라도

@@ -405,6 +405,16 @@ fn has_scoped_natural_lines(lines: &[super::ComposedLine], styles: &ResolvedStyl
         }
         let family = cs.font_family_for_lang(run.lang_index);
         run.text.chars().any(|ch| {
+            // 자동 공급한 결측 기호 하나로 앞줄까지 다시 나누지 않는다.
+            // 명시적 프로그램 교체는 위에서, 다른 결측은 글자별로 검사한다.
+            if run.lang_index == 5
+                && !cs.bold
+                && !cs.italic
+                && cs.font_families_natural_program_metrics.get(run.lang_index) != Some(&true)
+                && cs.batang_substitutes[run.lang_index].preserves_stored_rows(ch)
+            {
+                return false;
+            }
             crate::renderer::font_metrics_data::verified_named_program_has_glyph(
                 family, cs.bold, cs.italic, ch,
             ) == Some(false)
@@ -927,6 +937,7 @@ pub(super) fn can_rejoin_stored_word_tail(
     styles: &ResolvedStyleSet,
     dpi: f64,
     supported_inline_picture: bool,
+    refreshes_marker_metrics: bool,
 ) -> bool {
     match can_rejoin_stored_word_tail_with_storage(
         para,
@@ -934,6 +945,7 @@ pub(super) fn can_rejoin_stored_word_tail(
         styles,
         dpi,
         supported_inline_picture,
+        refreshes_marker_metrics,
         &crate::storage::Unbounded,
     ) {
         Ok(value) => value,
@@ -947,6 +959,7 @@ pub(crate) fn can_rejoin_stored_word_tail_with_storage<S: crate::storage::Storag
     styles: &ResolvedStyleSet,
     dpi: f64,
     supported_inline_picture: bool,
+    refreshes_marker_metrics: bool,
     storage: &S,
 ) -> Result<bool, S::Error> {
     Ok({
@@ -961,12 +974,22 @@ pub(crate) fn can_rejoin_stored_word_tail_with_storage<S: crate::storage::Storag
             chars.len(),
         );
         // 어절을 자른 경계인지는 앞줄 끝과 마지막 줄 첫 글자로 판단한다.
-        // 같은 줄 뒤의 다른 어절·문장부호는 이 경계의 소속을 바꾸지 않는다.
-        // 실제 줄 수 감소는 그 뒤 내용까지 포함한 동일 프레임 조판으로 확인한다.
         if start == 0
             || start >= chars.len()
             || !chars[start - 1].is_alphanumeric()
             || !chars[start].is_alphanumeric()
+        {
+            return Ok(false);
+        }
+        // 글자처럼 그림의 공백만 재측정할 때는 홀로 밀린 낱말 꼬리를 복원한다.
+        // 뒤에 다른 낱말까지 있는 정상 저장 줄을 다시 짤 근거는 되지 않는다.
+        if supported_inline_picture
+            && !refreshes_marker_metrics
+            && chars[start..]
+                .split(|ch| ch.is_whitespace())
+                .filter(|word| !word.is_empty())
+                .nth(1)
+                .is_some()
         {
             return Ok(false);
         }

@@ -39,15 +39,19 @@ impl DocumentCore {
     pub(super) fn needs_published_cell_origins(&self, document: &Document) -> bool {
         let mut needed = false;
         for section in &document.sections {
-            let Ok(()) = walk_ref(&section.paragraphs, &crate::storage::Unbounded, |node| {
-                if let RefNode::Control(Control::Table(table)) = node {
-                    needed |= table
-                        .cells
-                        .iter()
-                        .any(|cell| self.published_cell_origin_shift(&cell.paragraphs) != 0);
-                }
-                Ok(())
-            });
+            let Ok(()) = walk_ref(
+                RefNode::Paragraphs(&section.paragraphs),
+                &crate::storage::Unbounded,
+                |node| {
+                    if let RefNode::Control(Control::Table(table)) = node {
+                        needed |= table
+                            .cells
+                            .iter()
+                            .any(|cell| self.published_cell_origin_shift(&cell.paragraphs) != 0);
+                    }
+                    Ok(())
+                },
+            );
         }
         needed
     }

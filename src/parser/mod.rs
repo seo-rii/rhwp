@@ -531,6 +531,18 @@ fn parse_hwp_with_cfb(
         &mut doc_info,
     )?;
 
+    // A full CFB path, a matching stream and an owning picture in a section written
+    // by rhwp are available only after the standard unencrypted body has been parsed.
+    if !encrypted {
+        bin_data::recover_mislabeled_images(
+            &mut doc_info,
+            &mut cfb,
+            compressed,
+            &sections,
+            &rhwp_line_seg_sections,
+        );
+    }
+
     // 5-7. 미리보기, BinData, 추가 스트림
     // Preview is optional document metadata.  A malformed or disproportionately
     // large thumbnail must not prevent the actual document from opening.
@@ -1613,6 +1625,7 @@ impl DocumentParser for HmlParser {
 }
 
 /// HML 입력에서만 제공되는 열기 메타데이터와 손실 진단.
+#[derive(Clone)]
 pub struct HmlImportMetadata {
     pub hwpml_version: Option<String>,
     pub sub_version: Option<String>,
@@ -1741,6 +1754,15 @@ pub(crate) fn parse_document_for_core(
         .map(seal_parsed_doc_info)
 }
 
+pub(crate) fn parse_document_for_core_while(
+    data: &[u8],
+    password: Option<&[u8]>,
+    keep_opening: &dyn Fn() -> bool,
+) -> Result<Option<ParsedDocument>, ParseError> {
+    parse_document_inner_unsealed_while(data, password, false, keep_opening)
+        .map(|parsed| parsed.map(seal_parsed_doc_info))
+}
+
 fn seal_parsed_doc_info(mut parsed: ParsedDocument) -> ParsedDocument {
     // [#4493] 파싱과 모든 load fixup 이 끝난 마지막 지점에서 DocInfo raw 출처를
     // 봉인한다 — 이보다 앞(포맷별 파서 내부)에서 봉인하면 HWP3-변환본 spacing
@@ -1767,14 +1789,33 @@ fn parse_document_inner_unsealed(
     password: Option<&[u8]>,
     recover_legacy_hwpx_alpha: bool,
 ) -> Result<ParsedDocument, ParseError> {
+    Ok(
+        parse_document_inner_unsealed_while(data, password, recover_legacy_hwpx_alpha, &|| true)?
+            .expect("parse is never cancelled"),
+    )
+}
+
+fn parse_document_inner_unsealed_while(
+    data: &[u8],
+    password: Option<&[u8]>,
+    recover_legacy_hwpx_alpha: bool,
+    keep_opening: &dyn Fn() -> bool,
+) -> Result<Option<ParsedDocument>, ParseError> {
     let open_policy = document_open_decompression_policy();
     match detect_format(data) {
         FileFormat::Hwp => {
             parse_hwp_inner_with_limits(data, password, open_policy.hwp5).map(without_hml_metadata)
         }
-        FileFormat::Hwpx => hwpx::parse_hwpx_for_open(data, password, recover_legacy_hwpx_alpha)
+        FileFormat::Hwpx => {
+            return hwpx::parse_hwpx_for_open_while(
+                data,
+                password,
+                recover_legacy_hwpx_alpha,
+                keep_opening,
+            )
             .map_err(ParseError::from)
-            .map(without_hml_metadata),
+            .map(|document| document.map(without_hml_metadata));
+        }
         FileFormat::Hwp3 => match password {
             Some(password) => hwp3::parse_hwp3_with_open_body_limit_and_password(
                 data,
@@ -1831,6 +1872,7 @@ fn parse_document_inner_unsealed(
             hint: SUPPORTED_FORMATS_HINT,
         }),
     }
+    .map(Some)
 }
 
 fn without_hml_metadata(document: Document) -> ParsedDocument {

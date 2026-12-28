@@ -86,8 +86,10 @@ pub(crate) mod paint_order;
 pub(crate) mod partial_replay;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pdf;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub(crate) mod pdf_accessibility;
 #[cfg(not(target_arch = "wasm32"))]
-mod pdf_outline;
+pub(crate) mod pdf_outline;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pdf_raster_fidelity;
 mod physical_units;
@@ -431,6 +433,7 @@ pub struct TextStyle {
     #[serde(skip_serializing)]
     pub source_font_is_ttf: bool,
     /// 한글과 영문 슬롯이 서로 다른 원본 프로그램을 명시한 글자 모양이다.
+    /// 한글 슬롯에 휴먼명조 원본 프로그램을 확정한 문서는 제외한다.
     #[serde(skip)]
     pub source_latin_slot_differs: bool,
     #[serde(skip)]
@@ -444,6 +447,9 @@ pub struct TextStyle {
     /// HWP3 원본의 HFT 굵기 전진 계약을 적용한다.
     #[serde(skip_serializing)]
     pub source_hwp3_hft_bold: bool,
+    /// 한양신명조의 숫자와 기호가 원본 전진을 유지하며 윤곽만 굵어지는 경우다.
+    #[serde(skip)]
+    pub hanyang_fallback_ink: bool,
     /// 휴먼명조의 전진에 적용할 세션의 한컴 2024 조판 여부다.
     #[serde(skip)]
     pub hangul2024_layout: bool,
@@ -678,6 +684,12 @@ pub struct TextStyle {
     /// 원본 한글 HFT 기호 슬롯의 전각 폭 보존 여부. ASCII 반각 판정과 별개다.
     #[serde(skip_serializing)]
     pub hft_fullwidth_dot: bool,
+    /// HWPX의 비내장 맑은 고딕 기호 슬롯이 자동 표시 치환을 사용한다.
+    #[serde(skip_serializing)]
+    pub malgun_print_symbols: bool,
+    /// 기호별 한컴바탕 대체를 확인한 원본 글꼴 선언이다.
+    #[serde(skip_serializing)]
+    pub batang_substitute: symbol_slot_supply::BatangSubstituteSource,
     /// [#7418] 이 run 이 한글 슬롯이고 글자 모양이 `ascii_punct_latin_slot` 이면, ASCII
     /// 구두점을 잴 때 쓸 **영문 슬롯**의 기본 메트릭. run 을 쪼개지 않고 글자 단위로 폭만
     /// 영문 슬롯으로 잰다(#7051 HFT 반각 ASCII 와 같은 자리). 양쪽 정렬 여분 등 배치가 얹는
@@ -687,7 +699,7 @@ pub struct TextStyle {
     #[serde(skip_serializing)]
     pub ascii_punct_latin: Option<Box<LatinSlotMetrics>>,
 }
-crate::storage::clone_fields!(TextStyle, {hft_symbol_program, literal_soft_hyphen, text_paint, continuous_shadow, inherited_half_space_em, script_metrics, shadow_offset_percent, space_compression, literal_figure_space, literal_figure_space_em, unpaired_low_surrogate, native_pua_metrics, native_otf_metrics, bidi_layout, emphasis_skip_first_cluster, top_underline_font_size, top_underline_phase, underline_line_descent, supplemental_metrics, isolated_jamo_font, font_family, font_size, fixed_glyph_advances, source_font_is_hft, source_font_is_ttf, source_latin_slot_differs, fallback_heavy_face, selected_primary_font_program, source_verified_hft_bold_tracking, source_hwp3_hft_bold, hangul2024_layout, modern_hft_triangle_advance, legacy_hft_symbol_point, preserve_hwp2007_hft_round_marker, h2gtrm_faux_bold_tracking, replay_hangul_bold, resolved_font_size, print_ink_font_size, font_position, hft_print_frame, print_text_device_frame, source_dc_frame, preserve_glyph_ink, natural_program_metrics, latin_decimal_halfwidth, color, bold, italic, underline, strikethrough, kerning, letter_spacing, ratio, default_tab_width, tab_stops, auto_tab_right, auto_left_tab_position, available_width, line_x_offset, text_start_offset, right_tab_block_width_override, tab_leaders, inline_tabs, extra_word_spacing, unjustified_leading_spaces, extra_char_spacing, cell_advance_scale, extra_dash_advance, outline_type, shadow_type, shadow_color, shadow_offset_x, shadow_offset_y, emboss, engrave, superscript, subscript, emphasis_dot, underline_shape, strike_shape, underline_color, strike_color, shade_color, font_metric_trusted, glyph_fallback_advance_explicit, latin_slot_gulim_supply, hangul_declares_batang_substitute, early_batang_bullet, metric_font_family, original_glyph_metric_family, font_space_em, layout_half_space, layout_half_space_em, regenerated_font_metrics, hft_hangul_face, hft_font_face, hft_fullwidth_dot, ascii_punct_latin});
+crate::storage::clone_fields!(TextStyle, {hft_symbol_program, literal_soft_hyphen, text_paint, continuous_shadow, inherited_half_space_em, script_metrics, shadow_offset_percent, space_compression, literal_figure_space, literal_figure_space_em, unpaired_low_surrogate, native_pua_metrics, native_otf_metrics, bidi_layout, emphasis_skip_first_cluster, top_underline_font_size, top_underline_phase, underline_line_descent, supplemental_metrics, isolated_jamo_font, font_family, font_size, fixed_glyph_advances, source_font_is_hft, source_font_is_ttf, source_latin_slot_differs, fallback_heavy_face, selected_primary_font_program, source_verified_hft_bold_tracking, source_hwp3_hft_bold, hanyang_fallback_ink, hangul2024_layout, modern_hft_triangle_advance, legacy_hft_symbol_point, preserve_hwp2007_hft_round_marker, h2gtrm_faux_bold_tracking, replay_hangul_bold, resolved_font_size, print_ink_font_size, font_position, hft_print_frame, print_text_device_frame, source_dc_frame, preserve_glyph_ink, natural_program_metrics, latin_decimal_halfwidth, color, bold, italic, underline, strikethrough, kerning, letter_spacing, ratio, default_tab_width, tab_stops, auto_tab_right, auto_left_tab_position, available_width, line_x_offset, text_start_offset, right_tab_block_width_override, tab_leaders, inline_tabs, extra_word_spacing, unjustified_leading_spaces, extra_char_spacing, cell_advance_scale, extra_dash_advance, outline_type, shadow_type, shadow_color, shadow_offset_x, shadow_offset_y, emboss, engrave, superscript, subscript, emphasis_dot, underline_shape, strike_shape, underline_color, strike_color, shade_color, font_metric_trusted, glyph_fallback_advance_explicit, latin_slot_gulim_supply, hangul_declares_batang_substitute, early_batang_bullet, metric_font_family, original_glyph_metric_family, font_space_em, layout_half_space, layout_half_space_em, regenerated_font_metrics, hft_hangul_face, hft_font_face, hft_fullwidth_dot, batang_substitute, malgun_print_symbols, ascii_punct_latin});
 
 /// [#7418] 영문 슬롯의 기본 메트릭 — [`TextStyle::ascii_punct_latin`] 참조.
 #[derive(Debug, Clone, PartialEq)]
@@ -746,6 +758,18 @@ pub(crate) fn faux_bold_stroke_width(style: &TextStyle, font_size: f64) -> Optio
 }
 
 impl TextStyle {
+    /// 한컴 2020 인쇄에서 확인한 기호 공급만 허용한다. 화면용 대체 이후
+    /// 명시한 프로그램이나 글리프 체인이 있으면 그 결정을 우선한다.
+    pub(crate) fn uses_malgun_print_symbols(&self) -> bool {
+        self.malgun_print_symbols
+            && !self.hangul2024_layout
+            && !self.italic
+            && !self.natural_program_metrics
+            && !self.glyph_fallback_advance_explicit
+            && self.selected_primary_font_program.is_none()
+            && self.native_otf_metrics.is_none()
+    }
+
     /// 명시한 한컴바탕 대체가 기호 전진과 잉크에 함께 적용되는 경우다.
     pub(crate) fn explicit_batang_symbol_supplier(&self) -> bool {
         self.glyph_fallback_advance_explicit
@@ -955,6 +979,7 @@ impl Default for TextStyle {
             selected_primary_font_program: None,
             source_verified_hft_bold_tracking: false,
             source_hwp3_hft_bold: false,
+            hanyang_fallback_ink: false,
             hangul2024_layout: false,
             modern_hft_triangle_advance: false,
             legacy_hft_symbol_point: false,
@@ -1029,6 +1054,8 @@ impl Default for TextStyle {
             hft_hangul_face: false,
             hft_font_face: false,
             hft_fullwidth_dot: false,
+            malgun_print_symbols: false,
+            batang_substitute: Default::default(),
             ascii_punct_latin: None,
         }
     }

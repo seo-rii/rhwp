@@ -51,6 +51,12 @@ class PackageNativeHostContracts(unittest.TestCase):
             (self.source / "bindings/Native/examples" / name).write_text(EXAMPLE, encoding="utf-8")
         self.library = self.root / packager.LIBRARY_NAMES[packager.platform.system()]
         self.library.write_bytes(b"fixture native library")
+        # Contract tests use a synthetic dylib. The macOS package command runs
+        # the real signed application and its native acceptance path separately.
+        appkit = patch.object(packager, "package_appkit", side_effect=lambda source, library, staging:
+                              (staging / packager.APPKIT_ARCHIVE).write_bytes(b"fixture app archive"))
+        self.appkit = appkit.start()
+        self.addCleanup(appkit.stop)
         self.output = self.root / "package"
         self.revision = "1234567890abcdef" * 2 + "12345678"
 
@@ -83,12 +89,24 @@ class PackageNativeHostContracts(unittest.TestCase):
         self.assertEqual(manifest["platform"], packager.platform.system())
         self.assertEqual(manifest["architecture"], packager.architecture())
         expected = {*packager.SOURCE_FILES, "run.py", manifest["artifact"]["path"]}
+        if packager.platform.system() == "Darwin":
+            expected.add(packager.APPKIT_ARCHIVE)
+            self.appkit.assert_called_once()
         self.assertEqual(set(manifest["files"]), expected)
         self.assertIn("docs/QT_NATIVE_HOST.md", manifest["files"])
         for relative, digest in manifest["files"].items():
             self.assertEqual(digest, hashlib.sha256((self.output / relative).read_bytes()).hexdigest())
         self.assertEqual(manifest["artifact"]["sha256"], packager.sha256(self.library))
         self.assertEqual(list(self.root.glob(".rhwp-native-package-*")), [])
+
+    def test_macos_appkit_failure_does_not_publish_partial_package(self):
+        self.library = self.root / packager.LIBRARY_NAMES["Darwin"]
+        self.library.write_bytes(b"fixture native library")
+        self.appkit.side_effect = subprocess.CalledProcessError(1, "AppKit acceptance")
+        with patch.object(packager.platform, "system", return_value="Darwin"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.build()
+        self.assertFalse(self.output.exists())
 
     def test_missing_or_wrong_capabilities_fail_without_output(self):
         for name, value in (

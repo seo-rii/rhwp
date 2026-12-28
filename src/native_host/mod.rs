@@ -4,11 +4,15 @@
 //! 페이지 좌표는 기존 layer tree의 96-DPI 논리 좌표를 그대로 사용한다.
 
 pub mod accessibility;
+pub mod agent_document;
 pub mod clipboard;
 pub mod commands;
-pub mod editable_object;
+pub mod document_query;
+pub mod document_snapshot;
 pub mod editor;
+pub mod equation_object;
 pub mod fonts;
+pub mod form_control;
 #[cfg(all(feature = "native-skia-d3d", target_os = "windows"))]
 pub mod gpu_d3d;
 #[cfg(all(
@@ -33,23 +37,38 @@ pub mod gpu_metal;
     all(feature = "native-skia-d3d", target_os = "windows"),
 ))]
 pub(crate) mod gpu_tiles;
+pub mod header_footer_edit;
+pub mod history;
 #[cfg(feature = "native-skia")]
 mod live_pdf;
+pub mod memo_edit;
+pub mod object_arrange;
 mod object_deletion;
+pub mod page_border_fill;
+pub mod page_layout;
 pub mod page_setup;
 pub mod paragraph_style;
 pub mod picture_object;
 pub mod presentation;
+pub mod reference_edit;
 #[cfg(feature = "native-skia")]
 pub mod region_cache;
 pub mod render_snapshot;
 pub mod runtime;
 pub mod save;
 pub mod search;
+pub mod section_edit;
+pub mod shape_object;
+pub mod story_edit;
+pub mod style_edit;
 pub mod table_cell_selection;
 pub mod table_object;
+pub mod table_resize;
+pub mod table_tools;
+pub mod typing_edit;
 pub mod view;
 mod viewport;
+pub mod watermark_edit;
 
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -59,7 +78,7 @@ use serde::{Deserialize, Serialize};
 use crate::{DocumentCore, HwpError};
 
 pub const MAX_DOCUMENT_BYTES: usize = 128 * 1024 * 1024;
-/// Bound a pageSizes completion to 4 KiB of unscaled screen geometry.
+/// Limit each pageSizes response, including section metadata, to 256 pages.
 pub const MAX_PAGE_SIZES: u32 = 256;
 pub const MAX_FRAME_PIXELS: u64 = 16 * 1024 * 1024;
 pub const MAX_PATCH_PIXELS: u64 = 1024 * 1024;
@@ -165,15 +184,8 @@ impl NativeHostError {
 pub struct NativePageSize {
     pub width: f64,
     pub height: f64,
-}
-
-impl NativePageSize {
-    fn from_page(page: &crate::renderer::pagination::PageContent) -> Self {
-        Self {
-            width: page.layout.page_width,
-            height: page.layout.page_height,
-        }
-    }
+    pub section: u32,
+    pub section_count: u32,
 }
 
 fn page_sizes_end(first_page: u32, page_count: u32) -> Option<u32> {
@@ -268,12 +280,24 @@ impl NativeDocumentSession {
     }
 
     pub fn open_bytes(bytes: &[u8], password: Option<&[u8]>) -> Result<Self, NativeHostError> {
+        Ok(Self::open_bytes_while(bytes, password, &|| true)?.expect("open is never cancelled"))
+    }
+
+    fn open_bytes_while(
+        bytes: &[u8],
+        password: Option<&[u8]>,
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, NativeHostError> {
+        if !keep_opening() {
+            return Ok(None);
+        }
         Self::validate_open_input(bytes, password)?;
-        let mut core = DocumentCore::new_empty();
-        core.load_bytes(bytes, password)?;
+        let Some(core) = DocumentCore::from_bytes_while(bytes, password, keep_opening)? else {
+            return Ok(None);
+        };
         let mut session = Self::from_core(core);
         session.saved_revision = Some(0);
-        Ok(session)
+        Ok(keep_opening().then_some(session))
     }
 
     /// Import a PDF with an explicit body layout. The input must carry the PDF
@@ -284,14 +308,7 @@ impl NativeDocumentSession {
         password: Option<&[u8]>,
         layout: NativePdfImportLayout,
     ) -> Result<Self, NativeHostError> {
-        if bytes.is_empty() {
-            return Err(NativeHostError::InvalidArgument("empty document".into()));
-        }
-        if bytes.len() > MAX_DOCUMENT_BYTES || password.is_some_and(|p| p.len() > 4096) {
-            return Err(NativeHostError::LimitExceeded(
-                "document or password exceeds limit".into(),
-            ));
-        }
+        Self::validate_open_input(bytes, password)?;
         if crate::parser::detect_format(bytes) != crate::parser::FileFormat::Pdf {
             return Err(NativeHostError::InvalidArgument(
                 "pdfLayout requires a PDF document".into(),
@@ -335,13 +352,42 @@ impl NativeDocumentSession {
     /// Open an explicitly chosen recovery payload as an unsaved document.
     /// The recovery artifact is not a user save checkpoint or a source path.
     pub fn open_recovery_bytes(bytes: &[u8]) -> Result<Self, NativeHostError> {
-        let mut session = Self::open_bytes(bytes, None)?;
-        session.saved_revision = None;
-        Ok(session)
+        Ok(Self::open_recovery_bytes_while(bytes, &|| true)?.expect("open is never cancelled"))
+    }
+
+    fn open_recovery_bytes_while(
+        bytes: &[u8],
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, NativeHostError> {
+        let candidate = Self::open_bytes_while(bytes, None, keep_opening)?;
+        Ok(candidate.map(|mut session| {
+            session.saved_revision = None;
+            session
+        }))
     }
 
     pub fn document(&self) -> &DocumentCore {
         &self.core
+    }
+
+    pub(super) fn set_editor_view_marks(
+        &mut self,
+        paragraph_marks: bool,
+        control_codes: bool,
+        transparent_borders: bool,
+    ) {
+        let previous = (
+            self.core.show_paragraph_marks,
+            self.core.show_control_codes,
+            self.core.show_transparent_borders,
+        );
+        if previous != (paragraph_marks, control_codes, transparent_borders) {
+            self.core.show_paragraph_marks = paragraph_marks;
+            self.core.show_control_codes = control_codes;
+            self.core.show_transparent_borders = transparent_borders;
+            self.core.invalidate_page_tree_cache();
+            self.clear_caches();
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -418,19 +464,15 @@ impl NativeDocumentSession {
         Ok(())
     }
 
-    fn check_page_geometry(&self, page: u32) -> Result<(), NativeHostError> {
-        self.check_page(page)?;
-        self.core.require_portable_metrics()?;
-        if let Some(error) = &self.core.body_page_field_error {
-            return Err(crate::HwpError::RenderError(error.clone()).into());
-        }
-        Ok(())
-    }
-
     pub fn page_size(&self, page: u32) -> Result<NativePageSize, NativeHostError> {
-        self.check_page_geometry(page)?;
-        let (page, _, _) = self.core.find_page(page)?;
-        Ok(NativePageSize::from_page(page))
+        self.check_page(page)?;
+        let (width, height, section) = self.core.screen_page_metrics(page)?;
+        Ok(NativePageSize {
+            width,
+            height,
+            section: section as u32,
+            section_count: self.core.document().sections.len() as u32,
+        })
     }
 
     /// Read a complete range in physical page order, in the same 96-DPI
@@ -442,7 +484,7 @@ impl NativeDocumentSession {
     ) -> Result<Box<[NativePageSize]>, NativeHostError> {
         let end = page_sizes_end(first_page, page_count)
             .ok_or_else(|| NativeHostError::InvalidArgument("invalid page size range".into()))?;
-        self.check_page_geometry(end - 1)?;
+        let last = self.page_size(end - 1)?;
         let mut skip = first_page as usize;
         let count = page_count as usize;
         let mut sizes = Vec::with_capacity(count);
@@ -453,7 +495,12 @@ impl NativeDocumentSession {
             }
             let pages = &section.pages[skip..];
             let take = pages.len().min(count - sizes.len());
-            sizes.extend(pages[..take].iter().map(NativePageSize::from_page));
+            sizes.extend(pages[..take].iter().map(|page| NativePageSize {
+                width: page.layout.page_width,
+                height: page.layout.page_height,
+                section: page.section_index as u32,
+                section_count: last.section_count,
+            }));
             if sizes.len() == count {
                 return Ok(sizes.into_boxed_slice());
             }
@@ -470,6 +517,25 @@ impl NativeDocumentSession {
             ));
         }
         Ok(())
+    }
+
+    fn page_dimensions(
+        &self,
+        page_count: u32,
+    ) -> Result<Vec<view::NativeViewSize>, NativeHostError> {
+        if page_count as usize > view::MAX_VIEW_PAGES || self.core.page_count() != page_count {
+            return Err(NativeHostError::InvalidArgument(
+                "unexpected view page count".into(),
+            ));
+        }
+        if page_count == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .core
+            .screen_page_dimensions()?
+            .map(|(width, height)| view::NativeViewSize { width, height })
+            .collect())
     }
 
     pub fn render_page(&self, page: u32, scale: f64) -> Result<NativeFrame, NativeHostError> {

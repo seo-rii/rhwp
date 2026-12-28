@@ -21,6 +21,21 @@ macOS는 `.dylib`, Windows는 `rhwp_native_ffi.dll`을 사용한다.
 예제의 `/path/to/`와 target 경로는 실제 작업공간과 운영체제에 맞게 바꾼다.
 호출 시에는 라이브러리와 입력·출력 경로를 절대 경로로 지정하면 현재 디렉터리에 영향을 받지 않는다.
 
+## 확대할 때 캐시된 타일로 임시 화면 표시
+
+ABI 1의 `cachedTiledPreview` 기능이 있는 라이브러리에서는 같은 이름의 명령으로
+이미 그린 낮은 배율의 타일을 읽을 수 있다. `renderTiledRegion`과 같은 페이지 좌표와
+목표 `scale`을 사용한다. 직접 호출은 `page, x, y, width, height, scale`을 넘긴다.
+worker 호출은 `target, fontGeneration, layoutGeneration, page, region, scale`을 넘긴다.
+
+응답의 `kind`는 `cachedTiledPreview`이고 `requestedScale`은 목표 배율이다.
+요청 영역을 모두 덮는 낮은 배율이 없으면 `hit=false`로 끝나며 버퍼가 없다.
+`hit=true`이면 가능한 가장 높은 단일 배율이 `scale`에 담긴다.
+`originX, originY, width, height, stride`와 RGBA 픽셀은 이 실제 배율의 원본 격자에 있다.
+원점과 크기를 실제 배율로 나눠 문서 좌표로 표시하고 사용하지 않는 응답도 버퍼를 해제한다.
+배율을 높일 때에만 선별적으로 요청하고 문서·쪽·세대·표시 영역을 대조한다.
+더 선명한 화면이 이미 있으면 유지한다. 미리보기와 별개로 목표 배율의 본 렌더를 요청한다.
+
 ## 새 문서 편집·저장
 
 ```sh
@@ -78,25 +93,37 @@ python3 /path/to/rhwp/bindings/Native/tests/native_host_smoke.py \
   --library /path/to/librhwp_native_ffi.so
 ```
 
-본문 도형과 수식의 좌표 선택, 속성 편집, 실행 취소, HWP·HWPX 재열기는 다음 명령으로 확인한다.
-요청과 응답 형식은 [Native 본문 도형·수식 속성](../../../mydocs/tech/native_editable_objects.md)에 정리했다.
-
-```sh
-python3 bindings/Native/tests/native_editable_object_contract.py --library /path/to/librhwp_native_ffi.so
-```
-
-셀 범위를 지정할 때는 `tableCellGridRange` 기능을 확인하고 `tableCellSelection`에 현재 셀의 `anchor`, 쪽과 글꼴 세대, `gridRange`를 보낸다. `startRow`, `startColumn`, `endRow`, `endColumn`은 모두 0부터 시작하며 끝 좌표를 포함한다. 응답의 `gridRange`는 걸쳐 있는 병합 셀 전체를 포함하고, `bounds`는 요청한 쪽의 강조 영역을 담는다.
-
-좌표 입력창처럼 강조 영역을 그리지 않는 화면은 `tableCellSelectionSummary` 지원 여부를 확인한 뒤 `anchor`와 `gridRange`가 있는 요청에 `"summaryOnly": true`를 추가할 수 있다. 이 요청은 페이지 그리기 트리를 조회하지 않으며, `bounds`와 `cellIndices`에 빈 배열을 반환한다. 병합 범위와 양 끝점, 실제 선택된 셀 수, 쪽·글꼴 세대·문서 버전 검증은 일반 범위 요청과 같다. 점, 이동 방향, 별도 `focus`, 전체 표 또는 개별 셀 목록으로 선택할 때는 일반 요청을 사용한다.
-
-직사각형 범위의 `anchor`와 `focus`를 그대로 `tableCellAppearance`와 `executeCommand`의 `formatTableCells`에 사용한다. 예를 들어 배경은 `properties: {"fillType":"solid","fillColor":"#336699"}`로 지정한다. 테두리 방향은 `borderLeft`, `borderRight`, `borderTop`, `borderBottom`이며 `borderScope`는 `each`, `outer`, `inner`, `asOne`을 지원한다. 같은 범위의 변경은 한 번에 실행 취소할 수 있다. 선택 안에 보호 셀이 있거나 요청한 테두리가 보호된 이웃 셀과 공유되면 수정 요청을 거부한다.
-
-```sh
-python3 bindings/Native/tests/native_cell_block_format_contract.py --library /path/to/librhwp_native_ffi.so
-```
-
 mock 통과와 실제 라이브러리·대상 플랫폼 실행은 구분해 보고한다.
 실행하지 않은 macOS/Windows SDK·OS UI·한컴 시각 검증을 완료로 해석하지 않는다.
+
+수식 재편집을 지원하는 Native는 `equationObjectProperties`를 알린다.
+`pictureObjectAt`에 `includeEquations: true`를 전달하면 본문 수식의 주소와 속성을 조회할 수 있다.
+편집 가능한 수식은 `updateEquationObject`의 `properties`에 `script`, `fontSize` 중 바꿀 항목을 전달한다.
+표 셀과 각주 안의 수식은 이 경로에서 선택하지 않으며, 기존 색상은 유지된다.
+기존 그림·도형 조회 요청은 `includeEquations` 생략 시 같은 응답을 유지한다.
+
+```sh
+python3 /path/to/rhwp/bindings/Native/tests/native_equation_contract.py \
+  --library /path/to/librhwp_native_ffi.so
+```
+
+## PDF 단어 선택 진단
+
+Linux에서 Fontconfig, Poppler 명령행 도구(`pdftotext`, `pdftoppm`, `pdffonts`), Python 3.10 이상과 `fontTools`를 사용한다.
+`native_pdf_word_selection.py`는 합성 글꼴로 두 쪽을 만든 뒤, 한 쪽 범위와 전체 문서 PDF의 첫 쪽을 비교한다.
+텍스트와 단어별 선택 영역, 96·192 DPI 픽셀 해시를 출력한다.
+
+```sh
+mkdir -p output
+python3 bindings/Native/tests/native_pdf_word_selection.py \
+  --library /path/to/librhwp_native_ffi.so --document-proof output/pdf-selection-reference.pdf
+python3 bindings/Native/tests/native_pdf_word_selection.py \
+  --library /path/to/candidate/librhwp_native_ffi.so --require-joined \
+  --reference-pdf output/pdf-selection-reference.pdf
+```
+
+`--require-joined`는 추출 문자열과 선택 영역에 `Worker`와 `PDF`가 각각 온전한 단어로 남는지 검사한다.
+`--reference-pdf`는 같은 Poppler 환경에서 만든 비교 PDF의 픽셀과 단어 영역을 대조한다. 분리된 영역은 원래 단어별로 합친다.
 
 ## 장문서의 Native Skia CPU 타일 탐색
 

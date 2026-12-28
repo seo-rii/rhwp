@@ -517,7 +517,14 @@ impl FontEnvironment {
             // Resolve the actual default in each language slot before collapsing
             // equal program choices. A different document substitute in another
             // slot must not erase this slot's default.
+            // DrawingML 테마 참조는 설치할 서체 이름이 아니다. 표시용 대체를
+            // 계속 선택하되 문서의 대체 글꼴과 그림문자 전진은 유지한다.
+            let theme_reference = matches!(
+                request.source.as_str(),
+                "+mj-lt" | "+mj-ea" | "+mj-cs" | "+mn-lt" | "+mn-ea" | "+mn-cs"
+            );
             let unmeasured_ttf = !primary_present
+                && !theme_reference
                 && !public_fallback_blocked_sources.contains(&request.source)
                 && doc_info
                     .font_faces
@@ -1203,6 +1210,19 @@ impl FontEnvironment {
             .or_else(|| self.replacement(face))
     }
 
+    /// 구형 슬롯별 선택은 조회 이름 없이 프로그램 ID만 가질 수 있다.
+    /// 명시한 선택을 보호할 때는 해시 인증이나 조회 이름의 유무를 요구하지 않는다.
+    pub(crate) fn has_program_selection_for(
+        &self,
+        source: &str,
+        language_slot: usize,
+        font_id: u16,
+    ) -> bool {
+        self.document_substitution(source, language_slot, font_id)
+            .is_some()
+            || self.selected_family_query(source).is_some()
+    }
+
     /// 선택 대상이 그대로일 때 실제 조회한 원본·문서 지정 이름을 반환한다.
     pub(crate) fn selected_program_query_for(
         &self,
@@ -1213,8 +1233,12 @@ impl FontEnvironment {
         if let Some(selection) = self.document_substitution(source, language_slot, font_id) {
             return selection.query.as_deref();
         }
+        self.selected_family_query(source)
+    }
+
+    fn selected_family_query(&self, source: &str) -> Option<&str> {
         let selected = self.selected_programs.get(source)?;
-        (self.replacement_for(source, language_slot, font_id) == Some(selected.family.as_str()))
+        (self.replacement(source) == Some(selected.family.as_str()))
             .then_some(selected.query.as_str())
     }
 

@@ -487,6 +487,11 @@ fn snapshot_restore_discards_pending_format_positions() {
 #[test]
 fn mixed_batch_insertion_keeps_pending_cell_format() {
     let (mut core, para, ctrl) = stored_cell(&[0, 1600, 3200]);
+    let Control::Table(original) = &core.document().sections[0].paragraphs[para].controls[ctrl]
+    else {
+        panic!("원래 표가 있어야 한다");
+    };
+    let instance_id = original.common.instance_id;
     core.begin_batch_native().unwrap();
     core.apply_para_format_in_cell_native(0, para, ctrl, 0, 0, r#"{"spacingAfter":200}"#)
         .unwrap();

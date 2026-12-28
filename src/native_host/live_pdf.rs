@@ -7,12 +7,15 @@ use std::sync::Arc;
 
 use super::render_snapshot::{NativeRenderSnapshotLimits, MAX_SNAPSHOT_PAYLOAD_BYTES};
 use super::{NativeDocumentSession, NativeHostError};
+use crate::document_core::queries::page_text::PdfStructureBuilder;
 use crate::paint::{PageLayerTree, RenderProfile};
 use crate::renderer::hyperlinks::{PdfLink, PdfNamedDestination};
 use crate::renderer::pdf::{
-    check_complete_pdf, write_layer_trees_pdf_with_progress, DirectPdfExportOptions,
-    DirectPdfFailure, DirectPdfFailureStage, DirectPdfNavigation, PdfOutlineEntry,
+    check_complete_pdf, pdf_word_document, write_layer_trees_pdf_with_progress, write_pdf_pages,
+    DirectPdfExportOptions, DirectPdfFailure, DirectPdfFailureStage, DirectPdfNavigation,
+    PdfOutlineEntry,
 };
+use crate::renderer::pdf_outline::structure::PdfStructure;
 
 /// All document queries run on the session owner. The export thread only
 /// receives immutable print inputs and creates its own Skia objects.
@@ -22,6 +25,7 @@ pub(super) struct PdfSnapshot {
     destinations: Vec<Vec<PdfNamedDestination>>,
     source_pages: Vec<u32>,
     outline: Vec<PdfOutlineEntry>,
+    structure: Option<PdfStructure>,
     font_data: Arc<[Vec<u8>]>,
 }
 
@@ -30,27 +34,120 @@ const _: fn() = || {
     assert_send::<PdfSnapshot>();
 };
 
+type PreparedPdfPage = (Arc<PageLayerTree>, Vec<PdfLink>, Vec<PdfNamedDestination>);
+
 impl NativeDocumentSession {
     pub(super) fn export_pdf(
         &self,
         first_page: u32,
         page_count: u32,
+        tagged: bool,
         max_output_bytes: usize,
-    ) -> Result<Box<[u8]>, NativeHostError> {
-        self.pdf_snapshot(first_page, page_count, || true)?
-            .export(max_output_bytes, || true, |_, _| {})?
+        is_active: impl Fn() -> bool,
+        mut progress: impl FnMut(u32, u32),
+    ) -> Result<Option<Box<[u8]>>, NativeHostError> {
+        if tagged {
+            return self
+                .pdf_snapshot(first_page, page_count, true, &is_active)?
+                .export(max_output_bytes, is_active, progress);
+        }
+        let end = first_page
+            .checked_add(page_count)
+            .filter(|end| page_count > 0 && *end <= self.document().page_count())
             .ok_or_else(|| {
-                NativeHostError::DirectPdf(DirectPdfFailure::new(
-                    DirectPdfFailureStage::Output,
-                    "PDF export cancelled",
-                ))
+                NativeHostError::InvalidArgument("PDF page range is out of bounds".into())
+            })?;
+
+        let renderer = crate::renderer::skia::SkiaLayerRenderer::new()
+            .with_cache_limits(
+                super::MAX_RENDER_CACHE_ENTRIES,
+                super::MAX_RENDER_CACHE_BYTES,
+            )
+            .try_with_font_data(&self.font_data)?;
+        let failed = Cell::new(false);
+        let mut output = PdfOutput {
+            max_bytes: max_output_bytes,
+            bytes: Vec::new(),
+            failed: &failed,
+        };
+        // Replay bounded snapshots one at a time into the same PDF document.
+        let pages = (first_page..end).map_while(|page| {
+            (is_active() && !failed.get()).then(|| {
+                self.prepare_pdf_page(page, MAX_SNAPSHOT_PAYLOAD_BYTES)
+                    .map(|(inputs, _)| inputs)
             })
+        });
+        let mut completed = 0;
+        progress(completed, page_count);
+        let result = write_pdf_pages(
+            pages,
+            first_page..end,
+            &DirectPdfExportOptions::default(),
+            &mut output,
+            || renderer,
+            NativeHostError::DirectPdf,
+            || {
+                if !failed.get() && is_active() {
+                    completed += 1;
+                    progress(completed, page_count);
+                }
+            },
+        );
+
+        output.finish(result.map(Some), is_active)
+    }
+
+    /// Charge the explicit fonts once across a retained job. A synchronous
+    /// whole-document export drops each tree before preparing the next page.
+    fn prepare_pdf_page(
+        &self,
+        page: u32,
+        remaining_payload: usize,
+    ) -> Result<(PreparedPdfPage, usize), NativeHostError> {
+        let snapshot = self.render_snapshot_with_limits(
+            page,
+            RenderProfile::Print,
+            NativeRenderSnapshotLimits {
+                max_payload_bytes: remaining_payload,
+                ..Default::default()
+            },
+        )?;
+        let usage = snapshot.usage();
+        let remaining_payload = remaining_payload - usage.estimated_bytes;
+        let tree = snapshot.tree();
+        let page_links = self.document().pdf_links_in_layer_tree(tree)?;
+        let page_destinations = self.document().bookmarks_in_layer_tree(tree)?;
+        let remaining_payload = [
+            page_links.capacity() * size_of::<PdfLink>(),
+            page_destinations.capacity() * size_of::<PdfNamedDestination>(),
+        ]
+        .into_iter()
+        .chain(page_links.iter().map(|link| link.uri.capacity()))
+        .chain(
+            page_destinations
+                .iter()
+                .map(|destination| destination.name.capacity()),
+        )
+        .try_fold(remaining_payload, usize::checked_sub)
+        .ok_or_else(|| {
+            NativeHostError::LimitExceeded(
+                "PDF annotations exceed the retained print input limit".into(),
+            )
+        })?;
+        // The next page's admission counts the same explicit fonts again.
+        // Keep them charged until this page's annotations have also fit.
+        let remaining_payload = remaining_payload + usage.explicit_font_bytes;
+        Ok((
+            (Arc::clone(tree), page_links, page_destinations),
+            remaining_payload,
+        ))
     }
 
     pub(super) fn pdf_snapshot(
         &self,
         first_page: u32,
         page_count: u32,
+        tagged: bool,
         is_active: impl Fn() -> bool,
     ) -> Result<PdfSnapshot, NativeHostError> {
         let end = first_page
@@ -92,6 +189,8 @@ impl NativeDocumentSession {
         let mut trees = Vec::with_capacity(source_pages.len());
         let mut links = Vec::with_capacity(source_pages.len());
         let mut destinations = Vec::with_capacity(source_pages.len());
+        let mut tags =
+            tagged.then(|| PdfStructureBuilder::new(self.document(), RenderProfile::Print));
         for &page in &source_pages {
             if !is_active() {
                 // The owner converts a cancelled phase into a cancelled completion.
@@ -99,42 +198,25 @@ impl NativeDocumentSession {
                     "cancelled PDF preparation".into(),
                 ));
             }
-            let snapshot = self.render_snapshot_with_limits(
-                page,
-                RenderProfile::Print,
-                NativeRenderSnapshotLimits {
-                    max_payload_bytes: remaining_payload,
-                    ..Default::default()
-                },
-            )?;
-            let usage = snapshot.usage();
-            remaining_payload -= usage.estimated_bytes;
-            let tree = snapshot.tree();
-            let page_links = self.document().pdf_links_in_layer_tree(tree)?;
-            let page_destinations = self.document().bookmarks_in_layer_tree(tree)?;
-            remaining_payload = [
-                page_links.capacity() * size_of::<PdfLink>(),
-                page_destinations.capacity() * size_of::<PdfNamedDestination>(),
-            ]
-            .into_iter()
-            .chain(page_links.iter().map(|link| link.uri.capacity()))
-            .chain(
-                page_destinations
-                    .iter()
-                    .map(|destination| destination.name.capacity()),
-            )
-            .try_fold(remaining_payload, usize::checked_sub)
-            .ok_or_else(|| {
-                NativeHostError::LimitExceeded(
-                    "PDF annotations exceed the retained print input limit".into(),
-                )
-            })?;
-            // The next page's admission counts the same explicit fonts again.
-            // Keep them charged until this page's annotations have also fit.
-            remaining_payload += usage.explicit_font_bytes;
+            let ((tree, page_links, page_destinations), next_budget) =
+                self.prepare_pdf_page(page, remaining_payload)?;
+            remaining_payload = next_budget;
+            if let Some(tags) = &mut tags {
+                tags.page(page, &page_links)?;
+            }
             links.push(page_links);
             destinations.push(page_destinations);
-            trees.push(Arc::clone(tree));
+            trees.push(tree);
+        }
+
+        let structure = tags.map(|tags| tags.finish(&outline, &destinations));
+        if structure
+            .as_ref()
+            .is_some_and(|structure| structure.estimated_bytes() > remaining_payload)
+        {
+            return Err(NativeHostError::LimitExceeded(
+                "PDF structure tags exceed the retained print input limit".into(),
+            ));
         }
 
         Ok(PdfSnapshot {
@@ -143,6 +225,7 @@ impl NativeDocumentSession {
             destinations,
             source_pages,
             outline,
+            structure,
             font_data: Arc::clone(&self.font_data),
         })
     }
@@ -169,6 +252,7 @@ impl PdfSnapshot {
             destinations,
             source_pages,
             outline,
+            structure,
             font_data,
         } = self;
         let total = source_pages.len() as u32;
@@ -195,7 +279,7 @@ impl PdfSnapshot {
                 destinations: &destinations,
                 outline: &outline,
                 source_pages: &source_pages,
-                figure_alt: None,
+                structure: structure.as_ref(),
             },
             &DirectPdfExportOptions::default(),
             &mut output,
@@ -213,24 +297,50 @@ impl PdfSnapshot {
                 true
             },
         );
+        let Some(bytes) = output.finish(result.map_err(NativeHostError::DirectPdf), &is_active)?
+        else {
+            return Ok(None);
+        };
+        progress(total, total);
+        Ok(is_active().then_some(bytes))
+    }
+}
+
+impl PdfOutput<'_> {
+    fn finish(
+        mut self,
+        result: Result<Option<Vec<Vec<String>>>, NativeHostError>,
+        is_active: impl Fn() -> bool,
+    ) -> Result<Option<Box<[u8]>>, NativeHostError> {
         if !is_active() {
             return Ok(None);
         }
         // Skia can close the document even if its stream rejected a write.
         // Never hand a caller the prefix produced before that failure.
-        if failed.get() {
+        if self.failed.get() {
             return Err(NativeHostError::LimitExceeded(
                 "PDF output exceeds its reserved byte limit or could not be allocated".into(),
             ));
         }
-        if result.map_err(NativeHostError::DirectPdf)?.is_none() {
+        let Some(words) = result? else {
+            return Ok(None);
+        };
+        pdf_word_document::preserve_words(&mut self.bytes, &words, self.max_bytes, &is_active)
+            .map_err(|error| match error {
+                pdf_word_document::Error::Structure(message) => NativeHostError::DirectPdf(
+                    DirectPdfFailure::new(DirectPdfFailureStage::Output, message),
+                ),
+                pdf_word_document::Error::OutputLimit => NativeHostError::LimitExceeded(
+                    "PDF word data exceeds the reserved output byte limit".into(),
+                ),
+            })?;
+        if !is_active() {
             return Ok(None);
         }
-        check_complete_pdf(&output.bytes).map_err(|error| {
+        check_complete_pdf(&self.bytes).map_err(|error| {
             NativeHostError::DirectPdf(DirectPdfFailure::new(DirectPdfFailureStage::Output, error))
         })?;
-        progress(total, total);
-        Ok(is_active().then(|| output.bytes.into_boxed_slice()))
+        Ok(Some(self.bytes.into_boxed_slice()))
     }
 }
 

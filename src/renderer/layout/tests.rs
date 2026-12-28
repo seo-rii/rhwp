@@ -722,6 +722,7 @@ fn test_layout_with_composed_styles() {
     let composed: Vec<_> = paragraphs.iter().map(|p| compose_paragraph(p)).collect();
 
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         source_hwp3_native: false,
         legacy_body_symbols: false,
@@ -898,6 +899,7 @@ fn test_layout_multi_run_x_position() {
 
     let composed: Vec<_> = paragraphs.iter().map(|p| compose_paragraph(p)).collect();
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         source_hwp3_native: false,
         legacy_body_symbols: false,
@@ -1024,6 +1026,7 @@ fn test_resolved_to_text_style() {
     use crate::renderer::style_resolver::ResolvedCharStyle;
 
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         source_hwp3_native: false,
         legacy_body_symbols: false,
@@ -1086,6 +1089,7 @@ fn test_resolved_to_text_style_with_ratio() {
     use crate::renderer::style_resolver::ResolvedCharStyle;
 
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         source_hwp3_native: false,
         legacy_body_symbols: false,
@@ -1385,6 +1389,7 @@ fn test_layout_table_basic() {
     let composed: Vec<_> = paragraphs.iter().map(|p| compose_paragraph(p)).collect();
     // border_fill_id=1은 styles.border_styles[0]을 참조 (1-indexed)
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         page_number_char_style_id: None,
         style_char_shapes: Vec::new(),
@@ -2145,6 +2150,7 @@ fn test_tac_leading_width_block_table_full_line() {
         frame_geometry: None,
     };
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         page_number_char_style_id: None,
         style_char_shapes: Vec::new(),
@@ -2247,6 +2253,7 @@ fn test_tac_leading_width_inline_table_partial() {
         frame_geometry: None,
     };
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         page_number_char_style_id: None,
         style_char_shapes: Vec::new(),
@@ -2344,18 +2351,24 @@ fn task290_inline_left_returns_none() {
                 Some(carried),
                 "공백의 런 분리와 무관하게 전진 유지"
             );
-            for aligned in [
-                PendingTab::Right {
-                    position: 300.0,
-                    fill_type: fill,
-                },
+            let right = PendingTab::Right {
+                position: 300.0,
+                fill_type: fill,
+            };
+            assert_eq!(right.carry_over_blank("\u{2007}", &style), right);
+            let centered = PendingTab::Center {
+                position: 300.0,
+                fill_type: fill,
+                leading_width: 0.0,
+            };
+            assert_eq!(
+                centered.carry_over_blank("\u{2007}", &style),
                 PendingTab::Center {
                     position: 300.0,
                     fill_type: fill,
-                },
-            ] {
-                assert_eq!(aligned.carry_over_blank("\u{2007}", &style), aligned);
-            }
+                    leading_width: 4.0,
+                }
+            );
         }
     }
 }
@@ -2426,7 +2439,8 @@ fn task290_inline_center_uses_tabdef() {
         result,
         Some(super::paragraph_layout::PendingTab::Center {
             position: 200.0,
-            fill_type: 0
+            fill_type: 0,
+            leading_width: 0.0,
         }),
         "CENTER inline → TabDef 기반 위치, fill 없음"
     );
@@ -3062,6 +3076,7 @@ fn page_bg_color_and_image_present(
     };
 
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         page_number_char_style_id: None,
         style_char_shapes: Vec::new(),

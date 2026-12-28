@@ -85,7 +85,8 @@ stamp를 얻은 뒤 교체 승인을 받고, 게시 직전에 같은 stamp인지
   선택·캐럿·조합 장식은 별도 overlay이며 선택 이동만으로 타일 캐시를 지우지 않는다.
 - 문서별 Native raster cache 상한은 `setRasterCacheLimit`으로 32 MiB를 지정한다. 한 뷰 렌더가 끝나면
   `rasterCacheStats`를 조회하고 상태 영역에 화면 image와 Native 보유 바이트를 각각 표시한다. 이 수치는
-  문서 모델·폰트·리소스·Skia 중간 작업과 프로세스 전체 RSS를 포함하지 않는다.
+  문서 모델·폰트·리소스·Skia 중간 작업과 프로세스 전체 RSS를 포함하지 않는다. 쪽 기록도 빠지며, 기록은
+  최대 16 MiB를 더 쓸 수 있다(`pictureRetainedBytes`).
 - 새로운 뷰와 접수된 action은 이전 render request ID에 `workerCancel`을 보낸다. 실제 완료를 받을 때까지
   FIFO 슬롯을 유지하므로 편집 순서를 바꾸지 않는다. 취소·superseded skip은 오류로 표시하지 않는다.
   stale 문서·revision·font·view 결과는 CPU로 복사하지 않고 native buffer를 바로 해제한다.
@@ -137,6 +138,7 @@ state handoff는 [QPainter](https://doc.qt.io/qt-6/qpainter.html#beginNativePain
 - 본문과 표 셀 텍스트를 Native snapshot의 구조 순서로 연결하며 문단 사이에 명시적인 개행을 넣는다.
   Qt offset은 UTF-16 code unit, Native 주소는 Unicode scalar다. surrogate pair 중간 조회를 텍스트 조각이나
   Native 주소로 변환하지 않는다. bounded snapshot 밖의 cursor·선택은 `-1`로 알 수 없음을 표시한다.
+  이 예제는 문서 전체 조회를 쓰므로 쪽 조회에만 있는 제목 수준·머리말·각주·그림(`includeSemantics`)은 읽지 않는다.
   시각적 읽기 순서, 전체 문서 absolute offset, 표의 행·열 접근성 tree를 주장하지 않는다.
 - `complete`·`truncated`·Native limitations는 문서 Description에, node role·text-complete·geometry status는
   text attributes에 보존한다. 읽기 전용 접근성 adapter이며 접근성 API의 편집·선택 변경·자동 스크롤은 지원하지 않는다.
@@ -181,10 +183,11 @@ state handoff는 [QPainter](https://doc.qt.io/qt-6/qpainter.html#beginNativePain
   결과는 표시하지 않는다. GUI에서 레이아웃을 재계산하지 않는다.
   `rhwp_session_capabilities()`가 `pageSizes`를 제공하면 `maxPageSizes`(현재 256)쪽씩 조회한다.
   worker 요청 `{"op":"pageSizes","target":{"documentId":7,"revision":1},"firstPage":0,"pageCount":2}`는
-  0부터 시작하는 물리 쪽 순서로 `firstPage`와 `sizes` 배열을 반환한다. 배열의 각 원소는
-  `pageSize`와 같은 96 DPI 논리 좌표의 `width`와 `height`다. 동기 세션 요청은 `target`을 생략한다.
-  요청 범위 전체가 있어야 하며 0쪽 요청, 상한 초과, 범위 초과는 거절한다.
-  worker는 응답을 읽을 때까지 쪽당 16바이트를 예약한다. 이전 라이브러리에서는 `pageSize`로 한 쪽씩 읽는다.
+  0부터 시작하는 물리 쪽 순서로 `firstPage`와 `sizes` 배열을 반환한다. 배열의 각 원소에는
+  `pageSize`와 같이 96 DPI 논리 좌표의 `width`와 `height`, 구역 정보 `section`과 `sectionCount`가 들어간다.
+  동기 세션 요청은 `target`을 생략한다. 요청 범위 전체가 있어야 하며 0쪽 요청, 상한 초과, 범위 초과는 거절한다.
+  worker는 응답을 읽을 때까지 쪽당 24바이트를 예약한다. `pageSizes`가 없는 라이브러리에서는
+  `workerPageDimensions`가 있으면 `pageDimensions`로 한 번에 읽고, 없으면 `pageSize`로 한 쪽씩 읽는다.
   페이지 크기 조회 도중 문서 revision이 바뀌면 이전 조회를 버리고 새 정보로 다시 시작한다.
   한 revision의 전체 페이지 크기를 받은 뒤 뷰에 한 번에 게시하며, 준비 중인 geometry를 IME·overlay에 사용하지 않는다.
   문서·폰트·선택 상태가 바뀌면 이전 캐럿·선택·조합 범위의 geometry를 폐기한다.

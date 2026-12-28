@@ -49,6 +49,17 @@ use super::HwpxError;
 
 /// section*.xml을 파싱하여 Section 모델로 변환한다.
 pub fn parse_hwpx_section(xml: &str) -> Result<Section, HwpxError> {
+    Ok(parse_hwpx_section_while(xml, &|| true)?.expect("parse is never cancelled"))
+}
+
+/// Discard the private section when the open request stops between body paragraphs.
+pub(super) fn parse_hwpx_section_while(
+    xml: &str,
+    keep_opening: &dyn Fn() -> bool,
+) -> Result<Option<Section>, HwpxError> {
+    if !keep_opening() {
+        return Ok(None);
+    }
     let xml = &*super::namespaces::canonicalize_prefixes(xml);
     // A section fragment without secPr opens at Hancom's default A4 page
     // geometry. Explicit section attributes continue to replace the fallback.
@@ -75,6 +86,9 @@ pub fn parse_hwpx_section(xml: &str) -> Result<Section, HwpxError> {
                 let local = local_name(ename.as_ref());
                 match local {
                     b"p" => {
+                        if !keep_opening() {
+                            return Ok(None);
+                        }
                         // 최상위 문단
                         let (para, sec_def_opt) = parse_paragraph(e, &mut reader)?;
                         if let Some(sec_def) = sec_def_opt {
@@ -92,10 +106,13 @@ pub fn parse_hwpx_section(xml: &str) -> Result<Section, HwpxError> {
         buf.clear();
     }
 
+    if !keep_opening() {
+        return Ok(None);
+    }
     link_orphan_field_ends_recursive(&mut section.paragraphs);
     inherit_section_endnote_user_symbol(&mut section)?;
 
-    Ok(section)
+    Ok(Some(section))
 }
 
 /// 미주의 자동 번호에 사용자 문자가 비어 있으면 구역의 사용자 기호를 잇는다.
@@ -1993,7 +2010,7 @@ fn parse_visibility(e: &quick_xml::events::BytesStart, sec_def: &mut SectionDef)
             }
             b"border" => {
                 let v = attr_str(&attr);
-                sec_def.hide_border = v == "HIDE_ALL";
+                sec_def.hide_border = matches!(v.as_str(), "HIDE_FIRST" | "HIDE_ALL");
                 if sec_def.hide_border {
                     sec_def.flags |= 0x0008;
                 } else {
@@ -2009,7 +2026,7 @@ fn parse_visibility(e: &quick_xml::events::BytesStart, sec_def: &mut SectionDef)
             }
             b"fill" => {
                 let v = attr_str(&attr);
-                sec_def.hide_fill = v == "HIDE_ALL";
+                sec_def.hide_fill = matches!(v.as_str(), "HIDE_FIRST" | "HIDE_ALL");
                 if sec_def.hide_fill {
                     sec_def.flags |= 0x0010;
                 } else {
@@ -11210,6 +11227,27 @@ mod tests {
         let xml = r#"<?xml version="1.0"?><hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"/>"#;
         let section = parse_hwpx_section(xml).unwrap();
         assert!(section.paragraphs.is_empty());
+    }
+
+    #[test]
+    fn open_can_stop_between_body_paragraphs() {
+        let xml = r#"<hs:sec>
+            <hp:p><hp:run><hp:t>first</hp:t></hp:run></hp:p>
+            <hp:p><hp:run><hp:t>second</hp:t></hp:run></hp:p>
+        </hs:sec>"#;
+        let checkpoints = std::cell::Cell::new(0);
+        let section = parse_hwpx_section_while(xml, &|| {
+            let seen = checkpoints.get() + 1;
+            checkpoints.set(seen);
+            seen < 3
+        })
+        .unwrap();
+        assert!(section.is_none());
+        assert_eq!(checkpoints.get(), 3);
+
+        let complete = parse_hwpx_section(xml).unwrap();
+        assert_eq!(complete.paragraphs[0].text, "first");
+        assert_eq!(complete.paragraphs[1].text, "second");
     }
 
     /// #2916: `<hp:equation>`의 `<hp:script>` 본문이 CDATA 섹션으로 인코딩된 경우

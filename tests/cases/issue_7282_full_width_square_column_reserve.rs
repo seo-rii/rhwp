@@ -1,4 +1,13 @@
-//! #7282: KGS public three-page sample, full-width stored Square table.
+//! 관계형·고정형. #7282 전폭 표 뒤의 양단 흐름, 쪽 수, 편집 후 전체 조판과의 일치를 검사한다.
+//! 주석 갱신 2026-12-20T05:02:52+09:00. 직전 변경 4d7226c36ab, 2026-12-20T04:18:24+09:00.
+//! #10543에서 96dpi로 한컴 2020 인쇄와 대조한 raw 실루엣 값이다. 측정 시각은 별도 기록이
+//! 없어 증거 묶음 날짜(2026-12-19)와 병합일(2026-12-20)을 구분한다.
+//! KGS 3쪽의 Native는 99.76/98.16/100.00%, fresh WASM은 99.76/98.18/100.00%다.
+//! 최저는 각각 98.16/98.18%다. 스크립트를 제거해 인쇄한 원본과의 본문 동일성은
+//! mydocs/pr/assets/issues-oldest-batch04-20261219/issue7282-stream-identity.json에 있다.
+//! wide_paper_table_two_columns 2쪽은 두 경로 모두 100.00/100.00%, 최저 100.00%다.
+//! mydocs/pr/assets/issues-oldest-batch06-20261219/cases/{kgs,7282-wide}/{native,wasm}/silhouette.tsv
+//! 편집 후의 검사는 같은 입력의 조판 경로를 비교하며 위 인쇄 수치는 편집 전 기준이다.
 #![cfg(not(target_arch = "wasm32"))]
 
 use rhwp::wasm_api::HwpDocument;
@@ -113,4 +122,40 @@ fn paper_table_above_its_host_preserves_the_saved_host_line_advance() {
         (delta - 2.0 * pitch).abs() <= 1.0,
         "saved two-line advance: {delta}"
     );
+}
+
+#[test]
+fn editing_a_late_column_does_not_reuse_a_prefix_fitted_against_its_stored_lines() {
+    let source = include_bytes!("../../samples/issue7282/kgs-paper-template-dummy_no_scripts.hwp");
+    let mut full = rhwp::DocumentCore::from_bytes(source).unwrap();
+    let mut preview = rhwp::DocumentCore::from_bytes_for_viewport(source, None).unwrap();
+    let paras = &full.document().sections[0].paragraphs;
+    let target = paras
+        .iter()
+        .rposition(|p| p.controls.is_empty() && !p.text.is_empty())
+        .unwrap();
+    assert!(target > 30);
+    for _ in 0..=paras.len() {
+        if preview.advance_viewport_layout(u32::MAX, 1).complete {
+            break;
+        }
+    }
+    assert!(preview.viewport_progress().complete);
+    assert_eq!(preview.page_count(), 3);
+    for offset in 0..2 {
+        for doc in [&mut full, &mut preview] {
+            doc.insert_text_native(0, target, offset, "가").unwrap();
+        }
+        assert_eq!(preview.viewport_progress().resumed_at, 0);
+        preview.finish_viewport_layout();
+        assert_eq!(full.page_count(), preview.page_count());
+        for page in 0..full.page_count() {
+            assert!(
+                full.render_page_svg_native(page).unwrap()
+                    == preview.render_page_svg_native(page).unwrap(),
+                "edit {offset} changed page {page} after viewport restart",
+            );
+        }
+        assert!(full.export_hwp_native().unwrap() == preview.export_hwp_native().unwrap());
+    }
 }

@@ -5,7 +5,10 @@
 //! SelectAll selects the current body section or the current cell paragraph.
 //! Hosts must commit/cancel composition before issuing these commands.
 
-use std::ops::Range;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
@@ -13,35 +16,57 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::document_core::helpers::{color_ref_to_css, css_color_to_bgr};
 use crate::document_core::native_interaction::{
     legacy_cell_path, same_container, NativeCellPathEntry, NativeTextPosition, NativeTextSelection,
-    NativeVerticalDirection,
+    NativeVerticalDirection, NATIVE_CELL_PATH_MAX_DEPTH,
 };
 use crate::document_core::DocumentCore;
 use crate::error::HwpError;
 use crate::model::{
     color::opaque_rgb,
+    document::DocInfo,
     paragraph::Paragraph,
-    style::{Alignment, CharShape, CharShapeMods, UnderlineType},
+    style::{Alignment, CharShape, CharShapeMods, CharacterMetricChanges, UnderlineType},
     ColorRef,
 };
 
-#[path = "cell_appearance.rs"]
-mod cell_appearance;
-pub(crate) use cell_appearance::property_bytes;
-pub(super) use cell_appearance::with_batch;
-pub use cell_appearance::{NativeCellBorderScope, NativeTableCellAppearance};
-
-use super::editable_object::{NativeEquationPatch, NativeObjectAddress, NativeShapeSizePatch};
 use super::editor::{NativeEditOutcome, NativeEditor};
-use super::page_setup::NativePageSetupSettings;
-use super::picture_object::NativePictureObjectAddress;
+use super::equation_object::{
+    normalize_equation_script, validate_equation_font_size, NativeEquationAddress,
+    NativeEquationPatch,
+};
+use super::form_control::{NativeFormControlAddress, NativeFormControlChange};
+use super::header_footer_edit::NativeHeaderFooterTextEdit;
+use super::page_setup::{NativePageColumnSettings, NativePageSetupSettings};
+use super::picture_object::{
+    NativePictureObjectAddress, NativePicturePlacement, NativePictureTransform,
+};
 use super::table_object::{NativeTableObjectAddress, NativeTableObjectPropertyChanges};
+use super::typing_edit::NativeTextControl;
 use super::NativeHostError;
 
+#[path = "authored_page.rs"]
+pub mod authored_page;
+
+#[path = "body_paragraph_writing.rs"]
+mod body_paragraph_writing;
+pub use body_paragraph_writing::NativeBodyParagraphPlacement;
+
+#[path = "cell_appearance.rs"]
+pub(super) mod cell_appearance;
+pub(super) use cell_appearance::with_batch;
+#[path = "text_shape.rs"]
+pub(crate) mod text_shape;
+pub use cell_appearance::{NativeCellBorderScope, NativeTableCellAppearance};
 #[path = "cell_paragraph_commands.rs"]
 mod cell_paragraph_commands;
-pub(crate) use cell_paragraph_commands::check_structural_cell_paragraph;
+pub(super) use cell_paragraph_commands::check_structural_cell_paragraph;
+#[path = "table_grid.rs"]
+mod table_grid;
 #[path = "table_navigation.rs"]
 mod table_navigation;
+pub use table_grid::NativeTableGridAction;
+#[path = "addressed_table.rs"]
+pub mod addressed_table;
+use addressed_table::{NativeAddressedTableAction, NativeTablePlacement};
 
 pub const MAX_CREATE_TABLE_ROWS: u16 = 256;
 pub const MAX_CREATE_TABLE_COLUMNS: u16 = 256;
@@ -60,15 +85,69 @@ pub enum NativeSimpleShape {
     Rectangle,
     Ellipse,
     Line,
+    TextBox,
+    Triangle,
+    Diamond,
+    Pentagon,
+    Hexagon,
+    Arc,
+    ConnectorStraight,
+    ConnectorStraightArrow,
+    ConnectorStroke,
+    ConnectorStrokeArrow,
+    ConnectorArc,
+    ConnectorArcArrow,
 }
 
 impl NativeSimpleShape {
-    fn core_name(self) -> &'static str {
+    pub(super) fn core_name(self) -> &'static str {
         match self {
             Self::Rectangle => "rectangle",
             Self::Ellipse => "ellipse",
             Self::Line => "line",
+            Self::TextBox => "textbox",
+            Self::Triangle | Self::Diamond | Self::Pentagon | Self::Hexagon => "polygon",
+            Self::Arc => "arc",
+            Self::ConnectorStraight => "connector-straight",
+            Self::ConnectorStraightArrow => "connector-straight-arrow",
+            Self::ConnectorStroke => "connector-stroke",
+            Self::ConnectorStrokeArrow => "connector-stroke-arrow",
+            Self::ConnectorArc => "connector-arc",
+            Self::ConnectorArcArrow => "connector-arc-arrow",
         }
+    }
+
+    /// 다각형이면 그 크기에 맞춘 꼭짓점. 다른 도형은 비어 있다.
+    pub(super) fn points(self, width: u32, height: u32) -> Vec<crate::model::Point> {
+        // 틀의 너비와 높이를 1로 본 자리다. 오각형은 틀에 꼭 맞는 정오각형이다.
+        let corners: &[(f64, f64)] = match self {
+            Self::Triangle => &[(0.5, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            Self::Diamond => &[(0.5, 0.0), (1.0, 0.5), (0.5, 1.0), (0.0, 0.5)],
+            Self::Pentagon => &[
+                (0.5, 0.0),
+                (1.0, 0.382),
+                (0.809, 1.0),
+                (0.191, 1.0),
+                (0.0, 0.382),
+            ],
+            Self::Hexagon => &[
+                (0.25, 0.0),
+                (0.75, 0.0),
+                (1.0, 0.5),
+                (0.75, 1.0),
+                (0.25, 1.0),
+                (0.0, 0.5),
+            ],
+            _ => &[],
+        };
+        let at = |ratio: f64, size: u32| (ratio * f64::from(size)).round() as i32;
+        corners
+            .iter()
+            .map(|&(x, y)| crate::model::Point {
+                x: at(x, width),
+                y: at(y, height),
+            })
+            .collect()
     }
 }
 
@@ -148,6 +227,33 @@ impl<T: PartialEq> NativeFormattingValue<T> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeCharacterMetricsValue {
+    pub ratio: NativeFormattingValue<u8>,
+    pub spacing: NativeFormattingValue<i8>,
+    pub relative_size: NativeFormattingValue<u8>,
+    pub offset: NativeFormattingValue<i8>,
+}
+
+impl NativeCharacterMetricsValue {
+    fn from_shape(shape: &CharShape, index: usize) -> Self {
+        Self {
+            ratio: NativeFormattingValue::Uniform(shape.ratios[index]),
+            spacing: NativeFormattingValue::Uniform(shape.spacings[index]),
+            relative_size: NativeFormattingValue::Uniform(shape.relative_sizes[index]),
+            offset: NativeFormattingValue::Uniform(shape.char_offsets[index]),
+        }
+    }
+
+    fn include(&mut self, shape: &CharShape, index: usize) {
+        self.ratio.include(shape.ratios[index]);
+        self.spacing.include(shape.spacings[index]);
+        self.relative_size.include(shape.relative_sizes[index]);
+        self.offset.include(shape.char_offsets[index]);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeSelectionFormatting {
@@ -159,12 +265,16 @@ pub struct NativeSelectionFormatting {
     pub font_size: NativeFormattingValue<i32>,
     /// Names of the seven HWP language slots, in document order.
     pub font_names: [NativeFormattingValue<Option<String>>; 7],
+    pub paragraph_style_name: Option<String>,
+    pub metrics: [NativeCharacterMetricsValue; 7],
     /// An explicit RGB color as #RRGGBB. None is an automatic color.
     pub text_color: NativeFormattingValue<Option<String>>,
     /// The Studio highlight (character shade) color. White clears the shade.
     pub shade_color: NativeFormattingValue<Option<String>>,
-    /// Always uniform because the selection belongs to one editable paragraph.
+    /// Alignment of the first included paragraph. Mixed selections mark this below.
     pub alignment: NativeParagraphAlignment,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mixed_alignment: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -176,27 +286,110 @@ pub struct NativeCharacterFormatting {
     pub strikethrough: Option<bool>,
     pub font_size: Option<i32>,
     pub font_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_slot_names: Option<[Option<String>; 7]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metric_slots: Option<[CharacterMetricChanges; 7]>,
     pub text_color: Option<String>,
     pub shade_color: Option<String>,
 }
 
+/// Editor-owned state; its additional dialog effects never change the public character DTO.
+#[derive(Clone, Debug, Default)]
+pub(super) struct NativeTypingFormat {
+    basic: NativeCharacterFormatting,
+    effects: serde_json::Map<String, serde_json::Value>,
+}
+
+impl NativeTypingFormat {
+    pub(super) fn is_empty(&self) -> bool {
+        self.basic.is_empty() && self.effects.is_empty()
+    }
+    fn merge(&mut self, changes: NativeCharacterFormatting) {
+        if changes.underline.is_some() {
+            self.effects.remove("underlineType");
+        }
+        self.basic.merge(changes);
+    }
+}
+
 impl NativeCharacterFormatting {
-    /// Keep the previously requested properties when a toolbar changes one value.
-    fn overlay(&mut self, patch: Self) {
-        self.bold = patch.bold.or(self.bold);
-        self.italic = patch.italic.or(self.italic);
-        self.underline = patch.underline.or(self.underline);
-        self.strikethrough = patch.strikethrough.or(self.strikethrough);
-        self.font_size = patch.font_size.or(self.font_size);
-        self.font_name = patch.font_name.or_else(|| self.font_name.take());
-        self.text_color = patch.text_color.or_else(|| self.text_color.take());
-        self.shade_color = patch.shade_color.or_else(|| self.shade_color.take());
+    fn merge(&mut self, newer: Self) {
+        self.bold = newer.bold.or(self.bold);
+        self.italic = newer.italic.or(self.italic);
+        self.underline = newer.underline.or(self.underline);
+        self.strikethrough = newer.strikethrough.or(self.strikethrough);
+        self.font_size = newer.font_size.or(self.font_size);
+        if let Some(name) = newer.font_name {
+            self.font_name = Some(name);
+            self.font_slot_names = None;
+        }
+        if let Some(new_slots) = newer.font_slot_names {
+            let slots = self.font_slot_names.get_or_insert_with(Default::default);
+            for (current, replacement) in slots.iter_mut().zip(new_slots) {
+                if replacement.is_some() {
+                    *current = replacement;
+                }
+            }
+        }
+        if let Some(changes) = newer.metric_slots {
+            for (slot, change) in self
+                .metric_slots
+                .get_or_insert_with(Default::default)
+                .iter_mut()
+                .zip(changes)
+            {
+                slot.merge(change);
+            }
+        }
+        self.text_color = newer.text_color.or(self.text_color.take());
+        self.shade_color = newer.shade_color.or(self.shade_color.take());
     }
 
-    pub(super) fn properties(&self) -> Result<String, NativeHostError> {
-        serde_json::to_string(self).map_err(|error| {
-            NativeHostError::InvalidArgument(format!("invalid character formatting: {error}"))
-        })
+    fn overlay(&self, value: &mut NativeSelectionFormatting) {
+        fn apply<T>(change: Option<T>, value: &mut NativeFormattingValue<T>) {
+            if let Some(change) = change {
+                *value = NativeFormattingValue::Uniform(change);
+            }
+        }
+        apply(self.bold, &mut value.bold);
+        apply(self.italic, &mut value.italic);
+        apply(self.underline, &mut value.underline);
+        apply(self.strikethrough, &mut value.strikethrough);
+        apply(self.font_size, &mut value.font_size);
+        for (index, slot) in value.font_names.iter_mut().enumerate() {
+            if let Some(name) = self.font_at(index) {
+                *slot = NativeFormattingValue::Uniform(Some(name.to_owned()));
+            }
+        }
+        if let Some(changes) = self.metric_slots {
+            for (slot, change) in value.metrics.iter_mut().zip(changes) {
+                apply(change.ratio, &mut slot.ratio);
+                apply(change.spacing, &mut slot.spacing);
+                apply(change.relative_size, &mut slot.relative_size);
+                apply(change.offset, &mut slot.offset);
+            }
+        }
+        apply(self.text_color.clone().map(Some), &mut value.text_color);
+        apply(
+            self.shade_color.as_deref().map(|color| {
+                css_color_to_bgr(color)
+                    .and_then(highlight_color)
+                    .map(color_ref_to_css)
+            }),
+            &mut value.shade_color,
+        );
+    }
+
+    fn font_at(&self, language: usize) -> Option<&str> {
+        self.font_slot_names
+            .as_ref()
+            .and_then(|slots| slots[language].as_deref())
+            .or(self.font_name.as_deref())
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -234,6 +427,41 @@ pub enum NativeEditCommand {
         extend_selection: bool,
         preferred_x: Option<f64>,
     },
+    /// Move to the previous or next word boundary, crossing paragraph edges.
+    MoveWordLeft {
+        #[serde(default)]
+        extend_selection: bool,
+    },
+    MoveWordRight {
+        #[serde(default)]
+        extend_selection: bool,
+    },
+    /// Move to the start or end of the document. A header, footer or note is a text
+    /// of its own. Extending stays inside the section or cell of the selection.
+    MoveDocumentStart {
+        #[serde(default)]
+        extend_selection: bool,
+    },
+    MoveDocumentEnd {
+        #[serde(default)]
+        extend_selection: bool,
+    },
+    /// Delete the selection, or up to the previous or next word boundary.
+    DeleteWordBackward {},
+    DeleteWordForward {},
+    /// Insert a tab, a line break inside the paragraph, or a special space.
+    InsertTextControl {
+        control: NativeTextControl,
+    },
+    /// Replace as many characters after the caret as the text holds. Stops at
+    /// the paragraph end, tabs, objects and field edges, then inserts the rest.
+    OverwriteText {
+        text: String,
+    },
+    /// Hang the caret's paragraph so later lines start at the caret column.
+    SetHangingIndent {},
+    /// Move to the next cell. In the last cell, add a row below and enter it.
+    AdvanceTableCell {},
     /// Move within the innermost table without changing the document.
     NavigateTableCell {
         direction: NativeTableCellDirection,
@@ -246,11 +474,43 @@ pub enum NativeEditCommand {
     DeleteForward {},
     /// Replace the scalar selection with a paragraph boundary as one action.
     SplitParagraph {},
+    /// Append new page content after the document's last paragraph, independent of the caret.
+    AppendPage {
+        blocks: Vec<authored_page::NativePageBlock>,
+    },
+    /// Add real body paragraphs before or after their owning controls in one history entry.
+    InsertBodyParagraphs {
+        position: NativeBodyParagraphPlacement,
+        anchor: NativeTextPosition,
+        paragraphs: Vec<String>,
+        style: Option<String>,
+    },
+    /// Insert sibling paragraphs after an addressed table-cell paragraph in a single edit.
+    InsertCellParagraphs {
+        anchor: NativeTextPosition,
+        paragraphs: Vec<String>,
+        style: Option<String>,
+    },
+    /// Remove one complete plain body paragraph. Preserve controls in their owning paragraph.
+    DeleteBodyParagraph {
+        selection: NativeTextSelection,
+    },
     /// Insert a displayed HWP equation at a collapsed body caret. Font size
-    /// uses HWPUNIT (100 per point), with a default of 10 points.
+    /// uses HWPUNIT (100 per point), with a default of 10 points. Color
+    /// is a 24-bit COLORREF (0x00BBGGRR), with black as the default.
+    /// `inline` keeps the equation in the text of the caret's paragraph
+    /// instead of giving it a paragraph of its own.
     InsertEquation {
         script: String,
         font_size: Option<u32>,
+        color: Option<u32>,
+        #[serde(default)]
+        inline: bool,
+    },
+    /// Update an equation in a body paragraph. Unspecified fields keep their values.
+    UpdateEquationObject {
+        equation: NativeEquationAddress,
+        properties: NativeEquationPatch,
     },
     /// Insert a native drawing object in the body. Sizes are HWPUNIT.
     InsertShape {
@@ -258,21 +518,22 @@ pub enum NativeEditCommand {
         width: u32,
         height: u32,
     },
-    UpdateShapeObject {
-        shape: NativeObjectAddress,
-        properties: NativeShapeSizePatch,
-    },
-    UpdateEquationObject {
-        equation: NativeObjectAddress,
-        properties: NativeEquationPatch,
+    /// Check, choose, or fill a form control as a user would. The address is the
+    /// anchor of a `form` region in an accessibility page snapshot.
+    SetFormControl {
+        form: NativeFormControlAddress,
+        change: NativeFormControlChange,
     },
     DeletePictureObject {
         picture: NativePictureObjectAddress,
     },
+    /// Change the size and alternative text of a picture as one undo step.
+    /// An omitted or null field is kept; an empty description removes it.
     ResizePictureObject {
         picture: NativePictureObjectAddress,
         width: Option<u32>,
         height: Option<u32>,
+        description: Option<String>,
     },
     /// Join the focus paragraph into its predecessor. Requires a collapsed
     /// selection and places the caret at the join. Backspace/Delete instead
@@ -284,9 +545,20 @@ pub enum NativeEditCommand {
         unit: NativeTextUnit,
         position: NativeTextPosition,
     },
-    /// Format selected text in one paragraph or reserve the next input at a
-    /// body caret. Font size is in HWPUNIT (100 units per point).
+    /// Format selected text in one plain paragraph, or set the next typing
+    /// format at a caret. Font size is in HWPUNIT (100 units per point).
     FormatCharacters(NativeCharacterFormatting),
+    FormatTextShape {
+        selection: NativeTextSelection,
+        #[serde(default)]
+        cell_block: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
+        #[serde(default)]
+        paragraph: serde_json::Map<String, serde_json::Value>,
+        #[serde(default)]
+        character: serde_json::Map<String, serde_json::Value>,
+    },
     /// Align the paragraph that owns the selection. A collapsed caret is valid.
     SetParagraphAlignment {
         alignment: NativeParagraphAlignment,
@@ -295,18 +567,20 @@ pub enum NativeEditCommand {
     ApplyParagraphStyle {
         style_id: u8,
     },
-    /// Create a default table at a collapsed, editable body caret.
+    /// Create a table at a collapsed caret in the body or an editable table cell.
     CreateTable {
         rows: u16,
         columns: u16,
     },
-    /// Apply full paper settings to one explicit, zero-based section.
-    SetPageSetup {
-        section: u32,
-        settings: NativePageSetupSettings,
+    CreatePopulatedTable {
+        placement: NativeTablePlacement,
+        anchor: Option<NativeTextPosition>,
+        columns: u16,
+        cells: Vec<String>,
     },
-    DeleteTableObject {
+    EditAddressedTable {
         position: NativeTextPosition,
+        action: NativeAddressedTableAction,
     },
     FormatTableCells {
         selection: NativeTextSelection,
@@ -318,14 +592,137 @@ pub enum NativeEditCommand {
         border_scope: NativeCellBorderScope,
         properties: serde_json::Map<String, serde_json::Value>,
     },
+    FormatTableCellText {
+        selection: NativeTextSelection,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
+        characters: Option<NativeCharacterFormatting>,
+        alignment: Option<NativeParagraphAlignment>,
+        style_id: Option<u8>,
+    },
+    EditTableGrid {
+        selection: NativeTextSelection,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
+        action: NativeTableGridAction,
+    },
+    /// Apply full paper settings to one explicit, zero-based section.
+    SetPageSetup {
+        section: u32,
+        settings: NativePageSetupSettings,
+    },
+    /// Apply the same sparse Studio layout change to every document section in one undo step.
+    SetDocumentPageLayout {
+        change: super::page_layout::NativeDocumentPageLayout,
+    },
+    SetPageBorderFill {
+        section: u32,
+        properties: serde_json::Map<String, serde_json::Value>,
+    },
+    InsertLayoutBreak {
+        column: bool,
+    },
+    SetPageColumns {
+        section: u32,
+        columns: NativePageColumnSettings,
+    },
+    SetHeaderFooterText {
+        section: u32,
+        is_header: bool,
+        apply_to: u8,
+        paragraphs: Vec<NativeHeaderFooterTextEdit>,
+    },
+    /// Headers, footers, footnotes, endnotes and page hiding.
+    EditStory {
+        action: super::story_edit::NativeStoryAction,
+    },
+    /// Links, bookmarks and click-here fields.
+    EditReference {
+        action: super::reference_edit::NativeReferenceAction,
+    },
+    /// Split, join, equalize, transpose and calculate tables. The addressed
+    /// cells work like `EditTableGrid`: a rectangle, all cells or a list.
+    EditTableTools {
+        selection: NativeTextSelection,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
+        action: super::table_tools::NativeTableToolAction,
+    },
+    /// Group, order, caption and chart data. Grouping returns the new object
+    /// address as the moved picture.
+    ArrangeObjects {
+        action: super::object_arrange::NativeObjectArrangeAction,
+    },
+    /// Styles, numbering and bullet definitions.
+    EditStyle {
+        action: super::style_edit::NativeStyleAction,
+    },
+    EditMemo {
+        action: super::memo_edit::NativeMemoAction,
+    },
+    /// Section settings and footnote or endnote shapes.
+    EditSection {
+        action: super::section_edit::NativeSectionAction,
+    },
+    SetWatermark {
+        section: u32,
+        text: String,
+    },
     SetTableObjectProperties {
         table: NativeTableObjectAddress,
         properties: NativeTableObjectPropertyChanges,
+    },
+    DeleteTableObject {
+        position: NativeTextPosition,
+    },
+    DocumentObjectAction {
+        selection: NativeTextSelection,
+        action: super::agent_document::NativeDocumentObjectAction,
+    },
+    ResizeTableEdge {
+        page: u32,
+        font_generation: u64,
+        position: NativeTextPosition,
+        axis: super::table_resize::NativeTableAxis,
+        boundary: u16,
+        delta: i32,
     },
     ResizeTableObject {
         table: NativeTableObjectAddress,
         width: Option<u32>,
         height: Option<u32>,
+    },
+    UpdateShapeObject {
+        shape: NativePictureObjectAddress,
+        properties: serde_json::Map<String, serde_json::Value>,
+    },
+    EditShapeText {
+        shape: NativePictureObjectAddress,
+    },
+    MovePictureObject {
+        picture: NativePictureObjectAddress,
+        source_page: u32,
+        page: u32,
+        x: f64,
+        y: f64,
+        left: f64,
+        top: f64,
+    },
+    UpdatePictureObject {
+        picture: NativePictureObjectAddress,
+        width: Option<u32>,
+        height: Option<u32>,
+        placement: Option<NativePicturePlacement>,
+        caption_text: Option<String>,
+        caption_paragraph_edits: Option<BTreeMap<String, String>>,
+        transform: Option<NativePictureTransform>,
+        description: Option<String>,
     },
 }
 
@@ -338,47 +735,26 @@ pub struct NativeCommandOutcome {
     pub preferred_x: Option<f64>,
 }
 
-pub(super) fn normalize_equation_script(script: String) -> Result<String, NativeHostError> {
-    if script.len() > MAX_EQUATION_SCRIPT_BYTES {
-        return Err(NativeHostError::LimitExceeded(format!(
-            "equation script exceeds {MAX_EQUATION_SCRIPT_BYTES} UTF-8 bytes"
-        )));
-    }
-    if script.trim().is_empty()
-        || script.chars().any(|c| {
-            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-                || matches!(c, '\u{fffe}' | '\u{ffff}')
-        })
-    {
-        return Err(NativeHostError::InvalidArgument(
-            "equation script is empty or contains unsupported characters".into(),
-        ));
-    }
-    Ok(if script.contains('\r') {
-        script.replace("\r\n", "\n").replace('\r', "\n")
-    } else {
-        script
-    })
-}
-
-pub(super) fn validate_equation_font_size(font_size: u32) -> Result<(), NativeHostError> {
-    if !(MIN_EQUATION_FONT_SIZE..=MAX_EQUATION_FONT_SIZE).contains(&font_size) {
-        return Err(NativeHostError::InvalidArgument(format!(
-                "equation font size must be {MIN_EQUATION_FONT_SIZE}..={MAX_EQUATION_FONT_SIZE} HWPUNIT"
-            )));
-    }
-
-    Ok(())
-}
-
 impl NativeEditor {
     pub fn execute_command(
         &mut self,
         expected_revision: u64,
         command: NativeEditCommand,
     ) -> Result<NativeCommandOutcome, NativeHostError> {
+        self.execute_command_with_picture(expected_revision, command)
+            .map(|(result, _)| result)
+    }
+
+    /// Execute a command and return the new address when it relocated a picture.
+    /// Existing command consumers can continue using the scalar command outcome.
+    pub fn execute_command_with_picture(
+        &mut self,
+        expected_revision: u64,
+        command: NativeEditCommand,
+    ) -> Result<(NativeCommandOutcome, Option<NativePictureObjectAddress>), NativeHostError> {
         self.check_edit_ready(expected_revision)?;
         let mut preferred_x = None;
+        let mut moved_picture = None;
         let outcome = match command {
             NativeEditCommand::MoveLeft { extend_selection } => {
                 let target = self.horizontal_target(true, extend_selection)?;
@@ -422,6 +798,36 @@ impl NativeEditor {
                 preferred_x = Some(movement.preferred_x);
                 self.move_focus(expected_revision, movement.position, extend_selection)?
             }
+            NativeEditCommand::MoveWordLeft { extend_selection } => {
+                let target = self.word_target(true, extend_selection)?;
+                self.move_focus(expected_revision, target, extend_selection)?
+            }
+            NativeEditCommand::MoveWordRight { extend_selection } => {
+                let target = self.word_target(false, extend_selection)?;
+                self.move_focus(expected_revision, target, extend_selection)?
+            }
+            NativeEditCommand::MoveDocumentStart { extend_selection } => {
+                let target = self.document_edge(false, extend_selection)?;
+                self.move_focus(expected_revision, target, extend_selection)?
+            }
+            NativeEditCommand::MoveDocumentEnd { extend_selection } => {
+                let target = self.document_edge(true, extend_selection)?;
+                self.move_focus(expected_revision, target, extend_selection)?
+            }
+            NativeEditCommand::DeleteWordBackward {} => {
+                self.delete_word(expected_revision, true)?
+            }
+            NativeEditCommand::DeleteWordForward {} => {
+                self.delete_word(expected_revision, false)?
+            }
+            NativeEditCommand::InsertTextControl { control } => {
+                self.insert_text_control(expected_revision, control)?
+            }
+            NativeEditCommand::OverwriteText { text } => {
+                self.overwrite_text(expected_revision, &text)?
+            }
+            NativeEditCommand::SetHangingIndent {} => self.set_hanging_indent(expected_revision)?,
+            NativeEditCommand::AdvanceTableCell {} => self.advance_table_cell(expected_revision)?,
             NativeEditCommand::NavigateTableCell { direction } => {
                 let selection = self.table_cell_selection(direction)?;
                 self.set_selection(expected_revision, selection)?
@@ -433,21 +839,52 @@ impl NativeEditor {
                 self.delete_grapheme(expected_revision, false)?
             }
             NativeEditCommand::SplitParagraph {} => self.split_selection(expected_revision)?,
-            NativeEditCommand::InsertEquation { script, font_size } => {
-                self.insert_equation(expected_revision, script, font_size)?
+            NativeEditCommand::AppendPage { blocks } => {
+                self.append_page(expected_revision, &blocks)?
             }
+            NativeEditCommand::InsertBodyParagraphs {
+                position,
+                anchor,
+                paragraphs,
+                style,
+            } => self.insert_body_paragraphs(
+                expected_revision,
+                &anchor,
+                position,
+                &paragraphs,
+                style.as_deref(),
+            )?,
+            NativeEditCommand::InsertCellParagraphs {
+                anchor,
+                paragraphs,
+                style,
+            } => self.insert_cell_paragraphs(
+                expected_revision,
+                &anchor,
+                &paragraphs,
+                style.as_deref(),
+            )?,
+            NativeEditCommand::DeleteBodyParagraph { selection } => {
+                self.delete_body_paragraph(expected_revision, &selection)?
+            }
+            NativeEditCommand::InsertEquation {
+                script,
+                font_size,
+                color,
+                inline,
+            } => self.insert_equation(expected_revision, script, font_size, color, inline)?,
+            NativeEditCommand::UpdateEquationObject {
+                equation,
+                properties,
+            } => self.update_equation_object(expected_revision, equation, properties)?,
             NativeEditCommand::InsertShape {
                 shape,
                 width,
                 height,
             } => self.insert_shape(expected_revision, shape, width, height)?,
-            NativeEditCommand::UpdateShapeObject { shape, properties } => {
-                self.update_shape_object(expected_revision, shape, properties)?
+            NativeEditCommand::SetFormControl { form, change } => {
+                self.set_form_control(expected_revision, &form, &change)?
             }
-            NativeEditCommand::UpdateEquationObject {
-                equation,
-                properties,
-            } => self.update_equation_object(expected_revision, equation, properties)?,
             NativeEditCommand::DeletePictureObject { picture } => {
                 self.delete_picture_object(expected_revision, picture)?
             }
@@ -455,7 +892,14 @@ impl NativeEditor {
                 picture,
                 width,
                 height,
-            } => self.resize_picture_object(expected_revision, picture, width, height)?,
+                description,
+            } => self.resize_picture_object(
+                expected_revision,
+                picture,
+                width,
+                height,
+                description.as_deref(),
+            )?,
             NativeEditCommand::JoinPreviousParagraph {} => {
                 if self.selection().anchor != self.selection().focus {
                     return Err(NativeHostError::InvalidArgument(
@@ -468,6 +912,20 @@ impl NativeEditor {
                     self.join_previous_cell_paragraph(expected_revision)?
                 }
             }
+            NativeEditCommand::FormatTextShape {
+                selection,
+                cell_block,
+                cells,
+                paragraph,
+                character,
+            } => self.format_text_shape(
+                expected_revision,
+                selection,
+                cell_block,
+                paragraph,
+                character,
+                &cells,
+            )?,
             NativeEditCommand::FormatCharacters(formatting) => {
                 self.format_characters(expected_revision, formatting)?
             }
@@ -480,11 +938,16 @@ impl NativeEditor {
             NativeEditCommand::CreateTable { rows, columns } => {
                 self.create_table(expected_revision, rows, columns)?
             }
-            NativeEditCommand::SetPageSetup { section, settings } => {
-                self.set_page_setup(expected_revision, section, settings)?
+            NativeEditCommand::CreatePopulatedTable {
+                placement,
+                anchor,
+                columns,
+                cells,
+            } => {
+                self.create_populated_table(expected_revision, placement, anchor, columns, cells)?
             }
-            NativeEditCommand::DeleteTableObject { position } => {
-                self.delete_table_object(expected_revision, position)?
+            NativeEditCommand::EditAddressedTable { position, action } => {
+                self.edit_addressed_table(expected_revision, position, action)?
             }
             NativeEditCommand::FormatTableCells {
                 selection,
@@ -500,9 +963,151 @@ impl NativeEditor {
                 properties,
                 &cells,
             )?,
+            NativeEditCommand::FormatTableCellText {
+                selection,
+                all,
+                cells,
+                characters,
+                alignment,
+                style_id,
+            } => self.format_table_cell_text(
+                expected_revision,
+                selection,
+                all,
+                characters,
+                alignment,
+                style_id,
+                &cells,
+            )?,
+            NativeEditCommand::EditTableGrid {
+                selection,
+                all,
+                cells,
+                action,
+            } => self.edit_table_grid(expected_revision, selection, all, action, &cells)?,
+            NativeEditCommand::SetDocumentPageLayout { change } => {
+                self.set_document_page_layout(expected_revision, change)?
+            }
+            NativeEditCommand::SetPageSetup { section, settings } => {
+                self.set_page_setup(expected_revision, section, settings)?
+            }
+            NativeEditCommand::UpdateShapeObject { shape, properties } => {
+                self.update_shape_object(expected_revision, shape, properties)?
+            }
+            NativeEditCommand::EditShapeText { shape } => {
+                self.edit_shape_text(expected_revision, shape)?
+            }
+            NativeEditCommand::MovePictureObject {
+                picture,
+                source_page,
+                page,
+                x,
+                y,
+                left,
+                top,
+            } => {
+                let (edit, address) = self.move_picture_object(
+                    expected_revision,
+                    picture,
+                    source_page,
+                    page,
+                    (x, y),
+                    (left, top),
+                )?;
+                moved_picture = Some(address);
+                edit
+            }
+            NativeEditCommand::SetPageBorderFill {
+                section,
+                properties,
+            } => self.set_page_border_fill(expected_revision, section, properties)?,
+            NativeEditCommand::UpdatePictureObject {
+                picture,
+                width,
+                height,
+                placement,
+                caption_text,
+                caption_paragraph_edits,
+                transform,
+                description,
+            } => self.update_picture_object(
+                expected_revision,
+                picture,
+                (width, height),
+                placement,
+                (caption_text, caption_paragraph_edits),
+                transform,
+                description.as_deref(),
+            )?,
+            NativeEditCommand::InsertLayoutBreak { column } => {
+                self.insert_layout_break(expected_revision, column)?
+            }
+            NativeEditCommand::SetPageColumns { section, columns } => {
+                self.set_page_columns(expected_revision, section, columns)?
+            }
+            NativeEditCommand::SetHeaderFooterText {
+                section,
+                is_header,
+                apply_to,
+                paragraphs,
+            } => self.set_header_footer_text(
+                expected_revision,
+                section,
+                is_header,
+                apply_to,
+                paragraphs,
+            )?,
+            NativeEditCommand::EditStory { action } => {
+                self.edit_story(expected_revision, action)?
+            }
+            NativeEditCommand::EditReference { action } => {
+                self.edit_reference(expected_revision, action)?
+            }
+            NativeEditCommand::EditTableTools {
+                selection,
+                all,
+                cells,
+                action,
+            } => self.edit_table_tools(expected_revision, selection, all, &cells, action)?,
+            NativeEditCommand::ArrangeObjects { action } => {
+                let (outcome, moved) = self.arrange_objects(expected_revision, action)?;
+                moved_picture = moved;
+                outcome
+            }
+            NativeEditCommand::EditStyle { action } => {
+                self.edit_style(expected_revision, action)?
+            }
+            NativeEditCommand::EditMemo { action } => self.edit_memo(expected_revision, action)?,
+            NativeEditCommand::EditSection { action } => {
+                self.edit_section(expected_revision, action)?
+            }
+            NativeEditCommand::SetWatermark { section, text } => {
+                self.set_watermark(expected_revision, section, &text)?
+            }
             NativeEditCommand::SetTableObjectProperties { table, properties } => {
                 self.set_table_object_properties(expected_revision, table, properties)?
             }
+            NativeEditCommand::DeleteTableObject { position } => {
+                self.delete_table_object(expected_revision, position)?
+            }
+            NativeEditCommand::DocumentObjectAction { selection, action } => {
+                self.document_object_action(expected_revision, selection, action)?
+            }
+            NativeEditCommand::ResizeTableEdge {
+                page,
+                font_generation,
+                position,
+                axis,
+                boundary,
+                delta,
+            } => self.resize_table_edge(
+                expected_revision,
+                (page, font_generation),
+                position,
+                axis,
+                boundary,
+                delta,
+            )?,
             NativeEditCommand::ResizeTableObject {
                 table,
                 width,
@@ -513,10 +1118,13 @@ impl NativeEditor {
                 self.select_text_unit(expected_revision, unit, position)?
             }
         };
-        Ok(NativeCommandOutcome {
-            outcome,
-            preferred_x,
-        })
+        Ok((
+            NativeCommandOutcome {
+                outcome,
+                preferred_x,
+            },
+            moved_picture,
+        ))
     }
 
     fn create_table(
@@ -525,12 +1133,11 @@ impl NativeEditor {
         rows: u16,
         columns: u16,
     ) -> Result<NativeEditOutcome, NativeHostError> {
-        self.require_body_selection("createTable")?;
-        let selection = self.selection();
-        if selection.anchor != selection.focus {
-            return Err(NativeHostError::InvalidArgument(
-                "createTable requires a collapsed body caret".into(),
-            ));
+        let caret = self.object_insertion_caret("createTable")?;
+        if caret.cell_path.len() >= NATIVE_CELL_PATH_MAX_DEPTH {
+            return Err(NativeHostError::LimitExceeded(format!(
+                "createTable supports nesting up to {NATIVE_CELL_PATH_MAX_DEPTH} tables"
+            )));
         }
         if !(1..=MAX_CREATE_TABLE_ROWS).contains(&rows)
             || !(1..=MAX_CREATE_TABLE_COLUMNS).contains(&columns)
@@ -545,44 +1152,62 @@ impl NativeEditor {
             )));
         }
 
-        Self::check_editable_text_span(self.session().document(), selection)?;
-        let caret = selection.focus.clone();
         self.edit_explicit_ranges_transaction(revision, |core| {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct TableLocation {
-                para_idx: u32,
-                control_idx: u32,
-            }
-
-            // With semantic controls excluded, the scalar caret is also the
-            // logical caret used by the existing table constructor.
-            let created = core.create_table_native(
-                caret.section as usize,
-                caret.paragraph as usize,
-                caret.scalar_offset as usize,
-                rows,
-                columns,
-            )?;
-            let location: TableLocation = serde_json::from_str(&created).map_err(|error| {
-                crate::HwpError::RenderError(format!("invalid table creation location: {error}"))
-            })?;
-            let first_cell = NativeTextPosition {
-                section: caret.section,
-                paragraph: location.para_idx,
-                scalar_offset: 0,
-                inline_affinity: 0,
-                cell_path: vec![NativeCellPathEntry {
-                    control: location.control_idx,
-                    cell: 0,
-                    paragraph: 0,
-                }],
-            };
+            let first_cell = Self::create_table_at(core, caret, rows, columns)?;
             Ok(NativeTextSelection {
                 anchor: first_cell.clone(),
                 focus: first_cell,
             })
         })
+    }
+
+    fn create_table_at(
+        core: &mut DocumentCore,
+        caret: NativeTextPosition,
+        rows: u16,
+        columns: u16,
+    ) -> Result<NativeTextPosition, NativeHostError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TableLocation {
+            #[serde(rename = "paraIdx", alias = "cellParaIdx")]
+            paragraph: u32,
+            control_idx: u32,
+        }
+
+        // With semantic controls excluded, the scalar caret is also the
+        // logical caret used by both core table constructors.
+        let section = caret.section as usize;
+        let paragraph = caret.paragraph as usize;
+        let offset = caret.scalar_offset as usize;
+        let created = if caret.cell_path.is_empty() {
+            core.create_editor_block_table(section, paragraph, offset, rows, columns)?
+        } else {
+            core.create_table_in_cell_by_path_native(
+                section,
+                paragraph,
+                &legacy_cell_path(&caret.cell_path),
+                offset,
+                rows,
+                columns,
+                None,
+                None,
+                true,
+            )?
+        };
+        let location: TableLocation = serde_json::from_str(&created).map_err(|error| {
+            HwpError::RenderError(format!("invalid table creation location: {error}"))
+        })?;
+        let mut first_cell = caret;
+        first_cell.set_leaf_paragraph(location.paragraph);
+        first_cell.scalar_offset = 0;
+        first_cell.inline_affinity = 0;
+        first_cell.cell_path.push(NativeCellPathEntry {
+            control: location.control_idx,
+            cell: 0,
+            paragraph: 0,
+        });
+        Ok(first_cell)
     }
 
     pub(super) fn formatting_paragraph(&self) -> Result<&Paragraph, NativeHostError> {
@@ -597,7 +1222,22 @@ impl NativeEditor {
         Ok(core.native_text_paragraph(&selection.focus)?)
     }
 
-    /// Read the current editable leaf without changing selection or history.
+    fn character_format_spans(&self) -> Result<Vec<text_shape::Span>, NativeHostError> {
+        let core = self.session().document();
+        let selection = self.selection();
+        let (start, end) = selection.ordered();
+        if !same_container(start, end)
+            || (start.leaf_paragraph() != end.leaf_paragraph() && core.native_is_shape_text(start))
+        {
+            return Err(NativeHostError::Unsupported(
+                "character formatting requires one body or table-cell text container".into(),
+            ));
+        }
+        Self::check_editable_text_span(core, selection)?;
+        text_shape::scalar_spans(core, selection)
+    }
+
+    /// Read the selected runs without changing selection or history.
     pub fn selection_formatting(
         &self,
         revision: u64,
@@ -613,57 +1253,56 @@ impl NativeEditor {
         if selection != self.selection() {
             return Err(NativeHostError::InvalidArgument("stale selection".into()));
         }
-
-        let paragraph = self.formatting_paragraph()?;
-        let doc_info = &self.session().document().document().doc_info;
-        let (from, to) = selection.ordered();
-        let start = from.scalar_offset as usize;
-        let end = to.scalar_offset as usize;
-        if end > paragraph.char_offsets.len() {
-            return Err(NativeHostError::InvalidArgument(
-                "invalid character format range".into(),
-            ));
+        let core = self.session().document();
+        let doc_info = &core.document().doc_info;
+        if selection.anchor == selection.focus {
+            let paragraph = self.formatting_paragraph()?;
+            let id = caret_char_shape_id(paragraph, &selection.focus);
+            let mut result = shape_formatting(doc_info, paragraph, [id])?;
+            self.typing_format.basic.overlay(&mut result);
+            return Ok(result);
         }
-
-        // Typing inherits the preceding character's shape. At the start of a
-        // nonempty paragraph the first character supplies it instead.
-        let ids = if start == end {
-            vec![paragraph
-                .char_shape_id_at(start.saturating_sub(1))
-                .unwrap_or(0)]
-        } else {
-            paragraph
-                .char_shape_runs(start, end)
-                .into_iter()
-                .map(|run| run.char_shape_id)
-                .collect()
-        };
-        let mut result = shape_formatting(doc_info, paragraph, ids)?;
-        if let Some(patch) = &self.pending_character {
-            use NativeFormattingValue::Uniform;
-            for (value, property) in [
-                (patch.bold, &mut result.bold),
-                (patch.italic, &mut result.italic),
-                (patch.underline, &mut result.underline),
-                (patch.strikethrough, &mut result.strikethrough),
-            ] {
-                if let Some(value) = value {
-                    *property = Uniform(value);
+        let (first, _) = selection.ordered();
+        let first_paragraph = core.native_text_paragraph(first)?;
+        let mut base = None;
+        let mut ids = BTreeSet::new();
+        let mut mixed_style = false;
+        let mut mixed_alignment = false;
+        for span in self.character_format_spans()? {
+            let paragraph = core.native_text_paragraph(&span.position)?;
+            if span.range.is_empty() {
+                if !paragraph.text.is_empty() {
+                    continue;
                 }
+                ids.insert(paragraph.char_shape_id_at(span.range.start).unwrap_or(0));
+            } else {
+                ids.extend(paragraph.char_shape_ids_in_range(span.range.start, span.range.end));
             }
-            if let Some(size) = patch.font_size {
-                result.font_size = Uniform(size);
-            }
-            if let Some(name) = &patch.font_name {
-                result.font_names.fill(Uniform(Some(name.clone())));
-            }
-            if let Some(rgb) = patch.text_color.as_deref().and_then(css_color_to_bgr) {
-                result.text_color = Uniform(Some(color_ref_to_css(rgb)));
-            }
-            if let Some(rgb) = patch.shade_color.as_deref().and_then(css_color_to_bgr) {
-                result.shade_color = Uniform(highlight_color(rgb).map(color_ref_to_css));
-            }
+            let alignment = doc_info
+                .para_shapes
+                .get(paragraph.para_shape_id as usize)
+                .ok_or_else(|| {
+                    NativeHostError::InvalidArgument("unknown paragraph shape in selection".into())
+                })?
+                .alignment;
+            let (first, initial_alignment) = base.get_or_insert((paragraph, alignment));
+            mixed_style |= first.style_id != paragraph.style_id;
+            mixed_alignment |= *initial_alignment != alignment;
         }
+        // A selection consisting only of a paragraph separator has no character run.
+        let paragraph = base.map_or(first_paragraph, |(paragraph, _)| paragraph);
+        if ids.is_empty() {
+            ids.insert(
+                paragraph
+                    .char_shape_id_at(first.scalar_offset as usize)
+                    .unwrap_or(0),
+            );
+        }
+        let mut result = shape_formatting(doc_info, paragraph, ids)?;
+        if mixed_style {
+            result.paragraph_style_name = None;
+        }
+        result.mixed_alignment = mixed_alignment;
         Ok(result)
     }
 
@@ -672,105 +1311,48 @@ impl NativeEditor {
         revision: u64,
         mut formatting: NativeCharacterFormatting,
     ) -> Result<NativeEditOutcome, NativeHostError> {
-        if formatting == NativeCharacterFormatting::default() {
-            return Err(NativeHostError::InvalidArgument(
-                "formatCharacters requires at least one character property".into(),
-            ));
+        validate_character_formatting(&mut formatting)?;
+        let selection = self.selection().clone();
+        if selection.anchor == selection.focus {
+            self.formatting_paragraph()?;
+            self.typing_format.merge(formatting);
+            return Ok(self.outcome(false, false));
         }
-        // The model stores its base size as HWPUNIT, with 100 units per point
-        // and an upper bound of 4096 points.
-        if formatting
-            .font_size
-            .is_some_and(|size| !(1..=409_600).contains(&size))
-        {
-            return Err(NativeHostError::InvalidArgument(
-                "fontSize must be within 1..=409600 HWPUNIT".into(),
-            ));
-        }
-        if let Some(name) = &mut formatting.font_name {
-            let trimmed = name.trim();
-            if trimmed.is_empty()
-                || trimmed.chars().count() > 64
-                || name.chars().any(char::is_control)
+        let core = self.session().document();
+        let mut changed = Vec::new();
+        for span in self.character_format_spans()? {
+            let paragraph = core.native_text_paragraph(&span.position)?;
+            if (!span.range.is_empty() || paragraph.text.is_empty())
+                && changes_character_runs(
+                    paragraph,
+                    &core.document().doc_info,
+                    &span.range,
+                    &formatting,
+                )?
             {
-                return Err(NativeHostError::InvalidArgument(
-                    "fontName must contain 1 to 64 non-control characters".into(),
-                ));
-            }
-            if trimmed.len() != name.len() {
-                *name = trimmed.to_owned();
+                changed.push(span);
             }
         }
-        let requested_family = formatting.font_name.as_deref().map(str::to_lowercase);
-        let parse_color = |value: Option<&str>, property| {
-            value
-                .map(|value| {
-                    if value.bytes().skip(1).all(|byte| byte.is_ascii_hexdigit()) {
-                        if let Some(color) = css_color_to_bgr(value) {
-                            return Ok(color);
-                        }
-                    }
-                    Err(NativeHostError::InvalidArgument(format!(
-                        "{property} must be #RRGGBB"
-                    )))
-                })
-                .transpose()
-        };
-        let text_color = parse_color(formatting.text_color.as_deref(), "textColor")?;
-        let shade_color = parse_color(formatting.shade_color.as_deref(), "shadeColor")?;
-        let mods = CharShapeMods {
-            bold: formatting.bold,
-            italic: formatting.italic,
-            underline: formatting.underline,
-            strikethrough: formatting.strikethrough,
-            base_size: formatting.font_size,
-            text_color,
-            ..Default::default()
-        };
-        let paragraph = self.formatting_paragraph()?;
-        let (start, end) = self.selection().ordered();
-        let range = start.scalar_offset as usize..end.scalar_offset as usize;
-        if start == end && start.cell_path.is_empty() {
-            self.pending_character
-                .get_or_insert_with(Default::default)
-                .overlay(formatting);
+        if changed.is_empty() {
             return Ok(self.outcome(false, false));
         }
-        if range.is_empty() {
-            return Err(NativeHostError::InvalidArgument(
-                "formatCharacters requires a nonempty cell selection".into(),
-            ));
-        }
-        let doc_info = &self.session().document().document().doc_info;
-        let ids = paragraph.char_shape_ids_in_range(range.start, range.end);
-        if ids.is_empty() {
-            return Err(NativeHostError::InvalidArgument(
-                "invalid character format range".into(),
-            ));
-        }
-        let mut changes_style = false;
-        for id in ids {
-            let shape = doc_info.char_shapes.get(id as usize).ok_or_else(|| {
-                NativeHostError::InvalidArgument("unknown character shape in selection".into())
-            })?;
-            changes_style |= mods.apply_to(shape) != *shape
-                || shade_color.is_some_and(|color| {
-                    highlight_color(shape.shade_color) != highlight_color(color)
-                })
-                || requested_family.as_deref().is_some_and(|requested| {
-                    (0..7).any(|language| {
-                        doc_info
-                            .font_faces
-                            .get(language)
-                            .and_then(|fonts| fonts.get(shape.font_ids[language] as usize))
-                            .is_none_or(|font| font.name.to_lowercase() != requested)
-                    })
-                });
-        }
-        if !changes_style {
-            return Ok(self.outcome(false, false));
-        }
-        self.apply_format(revision, Some(range), &formatting.properties()?)
+        let properties = serde_json::to_string(&formatting)
+            .map_err(|e| NativeHostError::InvalidArgument(e.to_string()))?;
+        let batch = changed.len() > 1;
+        self.edit_explicit_ranges_transaction(revision, move |core| {
+            let apply = |core: &mut DocumentCore| {
+                for span in changed {
+                    apply_character_run_properties(core, &span.position, span.range, &properties)?;
+                }
+                Ok(())
+            };
+            if batch {
+                cell_appearance::with_batch(core, apply)?;
+            } else {
+                apply(core)?;
+            }
+            Ok(selection)
+        })
     }
 
     fn set_paragraph_alignment(
@@ -789,42 +1371,18 @@ impl NativeEditor {
             return Ok(self.outcome(false, false));
         }
         let properties = serde_json::json!({"alignment": alignment});
-        self.apply_format(revision, None, &properties.to_string())
-    }
-
-    fn apply_format(
-        &mut self,
-        revision: u64,
-        characters: Option<Range<usize>>,
-        properties: &str,
-    ) -> Result<NativeEditOutcome, NativeHostError> {
         let selection = self.selection().clone();
         let position = &selection.focus;
         let section = position.section as usize;
         let paragraph = position.paragraph as usize;
         let path = legacy_cell_path(&position.cell_path);
-        self.edit_transaction(revision, move |core| {
-            match (path.is_empty(), characters) {
-                (true, Some(range)) => core.apply_char_format_native(
-                    section,
-                    paragraph,
-                    range.start,
-                    range.end,
-                    properties,
-                ),
-                (false, Some(range)) => core.apply_char_format_in_cell_by_path(
-                    section,
-                    paragraph,
-                    &path,
-                    range.start,
-                    range.end,
-                    properties,
-                ),
-                (true, None) => core.apply_para_format_native(section, paragraph, properties),
-                (false, None) => {
-                    core.apply_para_format_in_cell_by_path(section, paragraph, &path, properties)
-                }
-            }?;
+        let properties = properties.to_string();
+        self.edit_transaction(revision, |core| {
+            if path.is_empty() {
+                core.apply_para_format_native(section, paragraph, &properties)?;
+            } else {
+                core.apply_para_format_in_cell_by_path(section, paragraph, &path, &properties)?;
+            }
             Ok(selection)
         })
     }
@@ -869,6 +1427,19 @@ impl NativeEditor {
             })?;
             end.scalar_offset = 0;
             end.inline_affinity = 0;
+        } else if self.session().document().native_is_story_text(&start) {
+            // A header, footer or note is one text of its own, like the body.
+            let last = self
+                .session()
+                .document()
+                .native_text_container(&start)?
+                .len()
+                - 1;
+            start.set_leaf_paragraph(0);
+            start.scalar_offset = self.session().document().native_story_text_start(&start);
+            end.set_leaf_paragraph(u32::try_from(last).map_err(|_| {
+                NativeHostError::LimitExceeded("paragraph address range exhausted".into())
+            })?);
         }
         end.scalar_offset = scalar_len(self.command_text(&end)?)?;
         end.inline_affinity = self.session().document().native_inline_slots(&end)?;
@@ -920,7 +1491,7 @@ impl NativeEditor {
         self.set_selection(revision, NativeTextSelection { anchor, focus })
     }
 
-    fn horizontal_target(
+    pub(super) fn horizontal_target(
         &self,
         backward: bool,
         extend: bool,
@@ -974,7 +1545,7 @@ impl NativeEditor {
         Ok(target)
     }
 
-    fn delete_grapheme(
+    pub(super) fn delete_grapheme(
         &mut self,
         revision: u64,
         backward: bool,
@@ -1002,6 +1573,12 @@ impl NativeEditor {
         }
         let text = self.command_text(&focus)?;
         let length = scalar_len(text)?;
+        if backward
+            && focus.scalar_offset > 0
+            && focus.scalar_offset <= self.session().document().native_story_text_start(&focus)
+        {
+            return self.set_selection(revision, self.selection().clone());
+        }
         if backward && focus.scalar_offset == 0 {
             return if focus.cell_path.is_empty() {
                 self.join_at(revision, focus.paragraph)
@@ -1010,6 +1587,9 @@ impl NativeEditor {
             };
         }
         if !backward && focus.scalar_offset == length {
+            if self.session().document().native_is_story_text(&focus) {
+                return self.join_next_story_paragraph(revision, focus);
+            }
             let count = self.session().document().document().sections[focus.section as usize]
                 .paragraphs
                 .len();
@@ -1043,12 +1623,49 @@ impl NativeEditor {
         revision: u64,
         script: String,
         font_size: Option<u32>,
+        color: Option<u32>,
+        inline: bool,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         let script = normalize_equation_script(script)?;
         let font_size = font_size.unwrap_or(DEFAULT_EQUATION_FONT_SIZE);
         validate_equation_font_size(font_size)?;
-        self.insert_display_object(revision, "insertEquation", |core, section, paragraph| {
-            core.insert_equation_native(section, paragraph, 0, &script, font_size, 0)?;
+        let color = color.unwrap_or_default();
+        if color > 0x00ff_ffff {
+            return Err(NativeHostError::InvalidArgument(
+                "equation color must be a 24-bit COLORREF".into(),
+            ));
+        }
+
+        self.require_body_selection("insertEquation")?;
+        if inline {
+            let caret = self.object_insertion_caret("insertEquation")?;
+            let offset = self.session().document().native_layout_offset(&caret)?;
+            let mut after = caret.clone();
+            after.inline_affinity += 1;
+            return self.edit_explicit_ranges_transaction(revision, |core| {
+                core.insert_equation_native(
+                    caret.section as usize,
+                    caret.paragraph as usize,
+                    offset,
+                    &script,
+                    font_size,
+                    color,
+                )?;
+                Ok(NativeTextSelection {
+                    anchor: after.clone(),
+                    focus: after,
+                })
+            });
+        }
+        self.insert_display_object(revision, "insertEquation", |core, position| {
+            core.insert_equation_native(
+                position.section as usize,
+                position.paragraph as usize,
+                0,
+                &script,
+                font_size,
+                color,
+            )?;
             Ok(())
         })
     }
@@ -1066,10 +1683,11 @@ impl NativeEditor {
                 "shape dimensions must be {MIN_SHAPE_SIZE}..={MAX_SHAPE_SIZE} HWPUNIT"
             )));
         }
-        self.insert_display_object(revision, "insertShape", |core, section, paragraph| {
-            core.create_shape_control_native(
-                section,
-                paragraph,
+        self.require_body_selection("insertShape")?;
+        self.insert_object_paragraph(revision, "insertShape", |core, position| {
+            let created = core.create_shape_control_native(
+                position.section as usize,
+                position.paragraph as usize,
                 0,
                 width,
                 height,
@@ -1080,30 +1698,47 @@ impl NativeEditor {
                 shape.core_name(),
                 false,
                 false,
-                &[],
+                &shape.points(width, height),
             )?;
-            Ok(())
+            if shape != NativeSimpleShape::TextBox {
+                return Ok(None);
+            }
+            // 글상자는 글을 쓰려고 넣으므로 커서를 그 안에 둔다.
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Created {
+                control_idx: u32,
+            }
+            let created: Created = serde_json::from_str(&created)
+                .map_err(|error| HwpError::RenderError(error.to_string()))?;
+            let mut inside = position.clone();
+            inside.cell_path.push(NativeCellPathEntry {
+                control: created.control_idx,
+                cell: 0,
+                paragraph: 0,
+            });
+            Ok(Some(inside))
         })
     }
 
-    pub(super) fn insert_display_object(
-        &mut self,
-        revision: u64,
-        command: &str,
-        insert: impl FnOnce(&mut DocumentCore, usize, usize) -> Result<(), HwpError>,
-    ) -> Result<NativeEditOutcome, NativeHostError> {
-        self.require_body_selection(command)?;
+    fn object_insertion_caret(&self, command: &str) -> Result<NativeTextPosition, NativeHostError> {
         let selection = self.selection();
         if selection.anchor != selection.focus {
             return Err(NativeHostError::InvalidArgument(format!(
-                "{command} requires a collapsed body caret"
+                "{command} requires a collapsed caret"
             )));
         }
 
         let core = self.session().document();
         Self::check_editable_text_span(core, selection)?;
         let caret = selection.focus.clone();
-        let text = &core.native_text_paragraph(&caret)?.text;
+        let paragraph = core.native_text_paragraph(&caret)?;
+        if !paragraph.field_ranges.is_empty() || !paragraph.orphan_field_ends.is_empty() {
+            return Err(NativeHostError::Unsupported(format!(
+                "{command} cannot split a paragraph with field boundaries"
+            )));
+        }
+        let text = &paragraph.text;
         if caret.scalar_offset < scalar_len(text)?
             && grapheme_span(text, caret.scalar_offset, false).0 != caret.scalar_offset
         {
@@ -1111,31 +1746,103 @@ impl NativeEditor {
                 "{command} requires a grapheme boundary"
             )));
         }
+        Ok(caret)
+    }
+
+    pub(super) fn insert_display_object(
+        &mut self,
+        revision: u64,
+        command: &str,
+        insert: impl FnOnce(&mut DocumentCore, &NativeTextPosition) -> Result<(), HwpError>,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.insert_object_paragraph(revision, command, |core, position| {
+            insert(core, position).map(|()| None)
+        })
+    }
+
+    /// 개체만 든 문단을 넣는다. `insert`가 자리를 돌려주면 그곳에, 아니면 개체 뒤에 커서를 둔다.
+    fn insert_object_paragraph(
+        &mut self,
+        revision: u64,
+        command: &str,
+        insert: impl FnOnce(
+            &mut DocumentCore,
+            &NativeTextPosition,
+        ) -> Result<Option<NativeTextPosition>, HwpError>,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        let caret = self.object_insertion_caret(command)?;
         let paragraphs_added =
             1 + u32::from(self.session().document().native_layout_offset(&caret)? != 0);
         let after_paragraph = caret
-            .paragraph
+            .leaf_paragraph()
             .checked_add(paragraphs_added)
             .ok_or_else(|| {
                 NativeHostError::LimitExceeded("paragraph address range exhausted".into())
             })?;
         let mut object = caret.clone();
-        object.paragraph = after_paragraph - 1;
+        object.set_leaf_paragraph(after_paragraph - 1);
         object.scalar_offset = 0;
         object.inline_affinity = 0;
         let mut after = object.clone();
-        after.paragraph = after_paragraph;
-        let section = caret.section as usize;
+        after.set_leaf_paragraph(after_paragraph);
         self.edit_explicit_ranges_transaction(revision, |core| {
             // The addressable caret continues in the text tail after the object.
             split_at_position(core, &caret)?;
-            if caret.paragraph != object.paragraph {
+            if caret.leaf_paragraph() != object.leaf_paragraph() {
                 split_at_position(core, &object)?;
             }
-            insert(core, section, object.paragraph as usize)?;
+            let caret = insert(core, &object)?.unwrap_or(after);
             Ok(NativeTextSelection {
-                anchor: after.clone(),
-                focus: after,
+                anchor: caret.clone(),
+                focus: caret,
+            })
+        })
+    }
+
+    fn delete_body_paragraph(
+        &mut self,
+        revision: u64,
+        selection: &NativeTextSelection,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.check_edit_ready(revision)?;
+        Self::validate_selection(self.session().document(), selection)?;
+        let (start, end) = selection.ordered();
+        if start.section != end.section
+            || start.paragraph != end.paragraph
+            || !start.cell_path.is_empty()
+            || !end.cell_path.is_empty()
+            || start.scalar_offset != 0
+        {
+            return Err(NativeHostError::InvalidArgument(
+                "expected a complete body paragraph".into(),
+            ));
+        }
+        let s = start.section as usize;
+        let p = start.paragraph as usize;
+        let paragraphs = &self.session().document().document().sections[s].paragraphs;
+        let item = &paragraphs[p];
+        if end.scalar_offset as usize != item.text.chars().count() || paragraphs.len() <= 1 {
+            return Err(NativeHostError::InvalidArgument(
+                "expected a complete paragraph in a section with at least two paragraphs".into(),
+            ));
+        }
+        // A section definition, table, footnote or header/footer belongs to its paragraph.
+        // The scalar replacement adapter checks inline controls and preserves their structures.
+        Self::check_editable_text_span(self.session().document(), selection)?;
+        if !item.controls.is_empty()
+            || !item.field_ranges.is_empty()
+            || !item.orphan_field_ends.is_empty()
+        {
+            return self.replace_range(revision, selection, "");
+        }
+        let survivor = p.min(paragraphs.len() - 2);
+        let mut caret = start.clone();
+        caret.paragraph = survivor as u32;
+        self.edit_explicit_ranges_transaction(revision, move |core| {
+            core.delete_paragraph_native(s, p)?;
+            Ok(NativeTextSelection {
+                anchor: caret.clone(),
+                focus: caret,
             })
         })
     }
@@ -1186,9 +1893,6 @@ impl NativeEditor {
             focus: next.clone(),
         };
         Self::validate_selection(self.session().document(), &span)?;
-        // The current caret alone does not cover the adjacent paragraph whose
-        // text and controls this join would move.
-        Self::check_body_text_span(self.session().document(), &span)?;
         self.edit_transaction(revision, |core| {
             core.merge_paragraph_native(next.section as usize, paragraph as usize)?;
             Ok(NativeTextSelection {
@@ -1199,22 +1903,425 @@ impl NativeEditor {
     }
 }
 
-/// Split at the caret on the axis that also counts inline objects.
 fn split_at_position(
     core: &mut DocumentCore,
     position: &NativeTextPosition,
 ) -> Result<(), NativeHostError> {
+    let section = position.section as usize;
+    let paragraph = position.paragraph as usize;
     let offset = core.native_layout_offset(position)?;
-    core.split_paragraph_native(
-        position.section as usize,
-        position.paragraph as usize,
-        offset,
-        None,
-    )?;
+    if position.cell_path.is_empty() {
+        core.split_paragraph_native(section, paragraph, offset, None)?;
+    } else {
+        core.split_paragraph_in_cell_by_path(
+            section,
+            paragraph,
+            &legacy_cell_path(&position.cell_path),
+            offset,
+            None,
+        )?;
+    }
     Ok(())
 }
 
-fn scalar_len(text: &str) -> Result<u32, NativeHostError> {
+fn validate_character_formatting(
+    formatting: &mut NativeCharacterFormatting,
+) -> Result<(), NativeHostError> {
+    if formatting.is_empty() {
+        return Err(NativeHostError::InvalidArgument(
+            "formatCharacters requires at least one character property".into(),
+        ));
+    }
+    // The model stores its base size as HWPUNIT, with 100 units per point
+    // and an upper bound of 4096 points.
+    if formatting
+        .font_size
+        .is_some_and(|size| !(1..=409_600).contains(&size))
+    {
+        return Err(NativeHostError::InvalidArgument(
+            "fontSize must be within 1..=409600 HWPUNIT".into(),
+        ));
+    }
+    if let Some(name) = &mut formatting.font_name {
+        normalize_font_name(name)?;
+    }
+    if let Some(slots) = &mut formatting.font_slot_names {
+        if slots.iter().all(Option::is_none) {
+            return Err(NativeHostError::InvalidArgument(
+                "fontSlotNames must name at least one font".into(),
+            ));
+        }
+        for name in slots.iter_mut().flatten() {
+            normalize_font_name(name)?;
+        }
+    }
+    if let Some(slots) = &formatting.metric_slots {
+        if slots
+            .iter()
+            .all(|slot| *slot == CharacterMetricChanges::default())
+            || slots.iter().any(|slot| {
+                slot.ratio.is_some_and(|value| !(50..=200).contains(&value))
+                    || slot
+                        .spacing
+                        .is_some_and(|value| !(-50..=50).contains(&value))
+                    || slot
+                        .relative_size
+                        .is_some_and(|value| !(10..=250).contains(&value))
+                    || slot
+                        .offset
+                        .is_some_and(|value| !(-100..=100).contains(&value))
+            })
+        {
+            return Err(NativeHostError::InvalidArgument(
+                "metricSlots requires a valid ratio, spacing, relative size or offset".into(),
+            ));
+        }
+    }
+    for (value, property) in [
+        (&mut formatting.text_color, "textColor"),
+        (&mut formatting.shade_color, "shadeColor"),
+    ] {
+        if let Some(value) = value {
+            if !value.bytes().skip(1).all(|byte| byte.is_ascii_hexdigit())
+                || css_color_to_bgr(value).is_none()
+            {
+                return Err(NativeHostError::InvalidArgument(format!(
+                    "{property} must be #RRGGBB"
+                )));
+            }
+            value.make_ascii_lowercase();
+        }
+    }
+    Ok(())
+}
+
+/// At a normal run boundary typing inherits the preceding character. At a
+/// hyperlink end it uses the restored shape after FIELD_END, including when
+/// there is no following scalar. At an adjacent FIELD_BEGIN the run at the
+/// insertion point moves with the next link (Paragraph::insert_text_at_caret).
+fn caret_char_shape_id(para: &Paragraph, position: &NativeTextPosition) -> u32 {
+    use crate::model::control::{Control, FieldType, CTRL_CHAR_CODE_UNITS};
+
+    let offset = position.scalar_offset as usize;
+    let preceding = || para.char_shape_id_at(offset.saturating_sub(1)).unwrap_or(0);
+    if offset == 0 || position.inline_affinity != 0 {
+        return preceding();
+    }
+
+    // Only interpret a single closing link and an optional opening link.
+    // Other fields and inline slots can have their own boundary rules.
+    let mut closes = false;
+    let mut opens = false;
+    for range in &para.field_ranges {
+        let start = range.start_char_idx == offset;
+        let end = range.end_char_idx == offset;
+        if !start && !end {
+            continue;
+        }
+        if range.start_char_idx >= range.end_char_idx
+            || (start && opens)
+            || (end && closes)
+            || !matches!(para.controls.get(range.control_idx),
+                Some(Control::Field(field)) if field.field_type == FieldType::Hyperlink)
+        {
+            return preceding();
+        }
+        opens |= start;
+        closes |= end;
+    }
+    if !closes
+        || para
+            .orphan_field_ends
+            .iter()
+            .any(|end| end.char_idx == offset)
+    {
+        return preceding();
+    }
+
+    let Some((&previous, ch)) = para
+        .char_offsets
+        .get(offset - 1)
+        .zip(para.text.chars().nth(offset - 1))
+    else {
+        return preceding();
+    };
+    let Some(after_end) =
+        previous.checked_add(Paragraph::char_stream_len(ch) + CTRL_CHAR_CODE_UNITS)
+    else {
+        return preceding();
+    };
+    let next = para.char_offsets.get(offset).copied();
+    if opens {
+        if next.is_none() || next != after_end.checked_add(CTRL_CHAR_CODE_UNITS) {
+            return preceding();
+        }
+    } else if next.is_some_and(|pos| pos != after_end) {
+        return preceding();
+    }
+    para.char_shapes
+        .iter()
+        .rev()
+        .find(|shape| shape.start_pos < after_end || (!opens && shape.start_pos == after_end))
+        .map_or_else(preceding, |shape| shape.char_shape_id)
+}
+
+fn shape_formatting(
+    doc_info: &DocInfo,
+    paragraph: &Paragraph,
+    ids: impl IntoIterator<Item = u32>,
+) -> Result<NativeSelectionFormatting, NativeHostError> {
+    let shape_for = |id: u32| {
+        doc_info.char_shapes.get(id as usize).ok_or_else(|| {
+            NativeHostError::InvalidArgument("unknown character shape in selection".into())
+        })
+    };
+    let font_name = |shape: &CharShape, language: usize| {
+        doc_info
+            .font_faces
+            .get(language)
+            .and_then(|fonts| fonts.get(shape.font_ids[language] as usize))
+            .map(|font| font.name.as_str())
+    };
+    let mut ids = ids.into_iter();
+    let first = ids
+        .next()
+        .ok_or_else(|| NativeHostError::InvalidArgument("invalid character format range".into()))?;
+    let first = shape_for(first)?;
+    let mut bold = NativeFormattingValue::Uniform(first.bold);
+    let mut italic = NativeFormattingValue::Uniform(first.italic);
+    let mut underline = NativeFormattingValue::Uniform(first.underline_type != UnderlineType::None);
+    let mut strikethrough = NativeFormattingValue::Uniform(first.strikethrough);
+    let mut font_size = NativeFormattingValue::Uniform(first.base_size);
+    let mut font_names =
+        std::array::from_fn(|language| NativeFormattingValue::Uniform(font_name(first, language)));
+    let mut metrics =
+        std::array::from_fn(|language| NativeCharacterMetricsValue::from_shape(first, language));
+    let mut text_color = NativeFormattingValue::Uniform(opaque_rgb(first.text_color));
+    let mut shade_color = NativeFormattingValue::Uniform(highlight_color(first.shade_color));
+    for id in ids {
+        let shape = shape_for(id)?;
+        bold.include(shape.bold);
+        italic.include(shape.italic);
+        underline.include(shape.underline_type != UnderlineType::None);
+        strikethrough.include(shape.strikethrough);
+        font_size.include(shape.base_size);
+        for (language, name) in font_names.iter_mut().enumerate() {
+            name.include(font_name(shape, language));
+            metrics[language].include(shape, language);
+        }
+        text_color.include(opaque_rgb(shape.text_color));
+        shade_color.include(highlight_color(shape.shade_color));
+    }
+    let alignment = doc_info
+        .para_shapes
+        .get(paragraph.para_shape_id as usize)
+        .ok_or_else(|| {
+            NativeHostError::InvalidArgument("unknown paragraph shape in selection".into())
+        })?
+        .alignment
+        .into();
+    Ok(NativeSelectionFormatting {
+        bold,
+        italic,
+        underline,
+        strikethrough,
+        font_size,
+        metrics,
+        font_names: font_names.map(|name| match name {
+            NativeFormattingValue::Uniform(name) => {
+                NativeFormattingValue::Uniform(name.map(str::to_owned))
+            }
+            NativeFormattingValue::Mixed => NativeFormattingValue::Mixed,
+        }),
+        paragraph_style_name: doc_info
+            .styles
+            .get(paragraph.style_id as usize)
+            .map(|style| {
+                if style.local_name.trim().is_empty() {
+                    style.english_name.clone()
+                } else {
+                    style.local_name.clone()
+                }
+            }),
+        text_color: match text_color {
+            NativeFormattingValue::Uniform(color) => {
+                NativeFormattingValue::Uniform(color.map(color_ref_to_css))
+            }
+            NativeFormattingValue::Mixed => NativeFormattingValue::Mixed,
+        },
+        shade_color: match shade_color {
+            NativeFormattingValue::Uniform(color) => {
+                NativeFormattingValue::Uniform(color.map(color_ref_to_css))
+            }
+            NativeFormattingValue::Mixed => NativeFormattingValue::Mixed,
+        },
+        alignment,
+        mixed_alignment: false,
+    })
+}
+
+fn changes_character_runs(
+    paragraph: &Paragraph,
+    doc_info: &DocInfo,
+    range: &Range<usize>,
+    formatting: &NativeCharacterFormatting,
+) -> Result<bool, NativeHostError> {
+    let ids = if range.start == 0 && range.is_empty() && paragraph.text.is_empty() {
+        vec![paragraph.char_shape_id_at(0).unwrap_or(0)]
+    } else {
+        paragraph.char_shape_ids_in_range(range.start, range.end)
+    };
+    if ids.is_empty() {
+        return Err(NativeHostError::InvalidArgument(
+            "invalid character format range".into(),
+        ));
+    }
+    let requested_families: [Option<String>; 7] =
+        std::array::from_fn(|language| formatting.font_at(language).map(str::to_lowercase));
+    let shade_color = formatting.shade_color.as_deref().and_then(css_color_to_bgr);
+    let mods = CharShapeMods {
+        metric_slots: formatting.metric_slots,
+        bold: formatting.bold,
+        italic: formatting.italic,
+        underline: formatting.underline,
+        strikethrough: formatting.strikethrough,
+        base_size: formatting.font_size,
+        text_color: formatting.text_color.as_deref().and_then(css_color_to_bgr),
+        ..Default::default()
+    };
+    let mut changes_style = false;
+    for id in ids {
+        let shape = doc_info.char_shapes.get(id as usize).ok_or_else(|| {
+            NativeHostError::InvalidArgument("unknown character shape in selection".into())
+        })?;
+        changes_style |= mods.apply_to(shape) != *shape
+            || shade_color
+                .is_some_and(|color| highlight_color(shape.shade_color) != highlight_color(color))
+            || requested_families
+                .iter()
+                .enumerate()
+                .any(|(language, requested)| {
+                    requested.as_ref().is_some_and(|requested| {
+                        doc_info
+                            .font_faces
+                            .get(language)
+                            .and_then(|fonts| fonts.get(shape.font_ids[language] as usize))
+                            .is_none_or(|font| font.name.to_lowercase() != *requested)
+                    })
+                });
+    }
+    Ok(changes_style)
+}
+
+fn normalize_font_name(name: &mut String) -> Result<(), NativeHostError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(NativeHostError::InvalidArgument(
+            "font names must contain 1 to 64 non-control characters".into(),
+        ));
+    }
+    if trimmed.len() != name.len() {
+        *name = trimmed.to_owned();
+    }
+    Ok(())
+}
+
+fn apply_character_runs(
+    core: &mut DocumentCore,
+    position: &NativeTextPosition,
+    range: Range<usize>,
+    formatting: &NativeCharacterFormatting,
+) -> Result<(), NativeHostError> {
+    let properties = serde_json::to_string(formatting).map_err(|error| {
+        NativeHostError::InvalidArgument(format!("invalid character formatting: {error}"))
+    })?;
+    apply_character_run_properties(core, position, range, &properties)
+}
+
+fn apply_character_run_properties(
+    core: &mut DocumentCore,
+    position: &NativeTextPosition,
+    range: Range<usize>,
+    properties: &str,
+) -> Result<(), NativeHostError> {
+    let section = position.section as usize;
+    let paragraph = position.paragraph as usize;
+    let path = legacy_cell_path(&position.cell_path);
+    if range.is_empty() {
+        let para = core.native_text_paragraph(position)?;
+        if range.start != 0 || !para.text.is_empty() {
+            return Ok(());
+        }
+        // An empty paragraph has a persisted default run for the first inserted
+        // character. A scalar range alone cannot reach this run. Preserve other
+        // entries, including those belonging to non-text controls.
+        let base = para.char_shape_id_at(0).unwrap_or(0);
+        let mut mods = crate::document_core::parse_char_shape_mods(properties);
+        core.resolve_font_name_mods(&mut mods)?;
+        if crate::document_core::json_has_border_keys(properties) {
+            mods.border_fill_id = Some(core.create_border_fill_from_json(properties));
+        }
+        let id = core.document.find_or_create_char_shape(base, &mods);
+        let para = if path.is_empty() {
+            &mut core.document.sections[section].paragraphs[paragraph]
+        } else {
+            core.get_cell_paragraph_mut_by_path(section, paragraph, &path)?
+        };
+        if let Some(mark) = para.char_shapes.iter_mut().rfind(|r| r.start_pos == 0) {
+            mark.char_shape_id = id;
+        } else {
+            para.char_shapes.insert(
+                0,
+                crate::model::paragraph::CharShapeRef {
+                    start_pos: 0,
+                    char_shape_id: id,
+                },
+            );
+        }
+    }
+    // The regular setter invalidates the raw section and rendering and emits
+    // the same change notification for both paragraph marks and visible text.
+    if path.is_empty() {
+        core.apply_char_format_native(section, paragraph, range.start, range.end, properties)?;
+    } else {
+        core.apply_char_format_in_cell_by_path(
+            section,
+            paragraph,
+            &path,
+            range.start,
+            range.end,
+            properties,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn format_inserted_text(
+    core: &mut DocumentCore,
+    position: &NativeTextPosition,
+    text: &str,
+    formatting: &NativeTypingFormat,
+) -> Result<(), NativeHostError> {
+    if text.is_empty() || (formatting.effects.is_empty() && formatting.basic.is_empty()) {
+        return Ok(());
+    }
+    let start = position.scalar_offset as usize;
+    let end = start.checked_add(text.chars().count()).ok_or_else(|| {
+        NativeHostError::LimitExceeded("inserted text exceeds the scalar address range".into())
+    })?;
+    let range = start..end;
+    if !formatting.effects.is_empty() {
+        return text_shape::apply_typing_effects(core, position, range, formatting);
+    }
+    let paragraph = core.native_text_paragraph(position)?;
+    let doc_info = &core.document().doc_info;
+    if changes_character_runs(paragraph, doc_info, &range, &formatting.basic)? {
+        apply_character_runs(core, position, range, &formatting.basic)?;
+    }
+    Ok(())
+}
+
+pub(super) fn scalar_len(text: &str) -> Result<u32, NativeHostError> {
     u32::try_from(text.chars().count()).map_err(|_| {
         NativeHostError::LimitExceeded("paragraph exceeds the scalar address range".into())
     })
@@ -1244,7 +2351,7 @@ fn text_segment_at<'a>(segments: impl Iterator<Item = &'a str>, offset: u32) -> 
 }
 
 /// Called only after scalar_len proved that the paragraph fits the public range.
-fn grapheme_span(text: &str, offset: u32, backward: bool) -> (u32, u32) {
+pub(super) fn grapheme_span(text: &str, offset: u32, backward: bool) -> (u32, u32) {
     let mut start = 0;
     for grapheme in text.graphemes(true) {
         let end = start + grapheme.chars().count() as u32;
@@ -1387,84 +2494,4 @@ impl NativeEditor {
             selection_truncated: truncated || anchor_scalar.is_none(),
         })
     }
-}
-
-fn shape_formatting(
-    doc_info: &crate::model::document::DocInfo,
-    paragraph: &Paragraph,
-    ids: impl IntoIterator<Item = u32>,
-) -> Result<NativeSelectionFormatting, NativeHostError> {
-    let shape_for = |id: u32| {
-        doc_info.char_shapes.get(id as usize).ok_or_else(|| {
-            NativeHostError::InvalidArgument("unknown character shape in selection".into())
-        })
-    };
-    let font_name = |shape: &CharShape, language: usize| {
-        doc_info
-            .font_faces
-            .get(language)
-            .and_then(|fonts| fonts.get(shape.font_ids[language] as usize))
-            .map(|font| font.name.as_str())
-    };
-    let mut ids = ids.into_iter();
-    let first = ids
-        .next()
-        .ok_or_else(|| NativeHostError::InvalidArgument("invalid character format range".into()))?;
-    let first = shape_for(first)?;
-    let mut bold = NativeFormattingValue::Uniform(first.bold);
-    let mut italic = NativeFormattingValue::Uniform(first.italic);
-    let mut underline = NativeFormattingValue::Uniform(first.underline_type != UnderlineType::None);
-    let mut strikethrough = NativeFormattingValue::Uniform(first.strikethrough);
-    let mut font_size = NativeFormattingValue::Uniform(first.base_size);
-    let mut font_names =
-        std::array::from_fn(|language| NativeFormattingValue::Uniform(font_name(first, language)));
-    let mut text_color = NativeFormattingValue::Uniform(opaque_rgb(first.text_color));
-    let mut shade_color = NativeFormattingValue::Uniform(highlight_color(first.shade_color));
-    for id in ids {
-        let shape = shape_for(id)?;
-        bold.include(shape.bold);
-        italic.include(shape.italic);
-        underline.include(shape.underline_type != UnderlineType::None);
-        strikethrough.include(shape.strikethrough);
-        font_size.include(shape.base_size);
-        for (language, name) in font_names.iter_mut().enumerate() {
-            name.include(font_name(shape, language));
-        }
-        text_color.include(opaque_rgb(shape.text_color));
-        shade_color.include(highlight_color(shape.shade_color));
-    }
-    let alignment = doc_info
-        .para_shapes
-        .get(paragraph.para_shape_id as usize)
-        .ok_or_else(|| {
-            NativeHostError::InvalidArgument("unknown paragraph shape in selection".into())
-        })?
-        .alignment
-        .into();
-    Ok(NativeSelectionFormatting {
-        bold,
-        italic,
-        underline,
-        strikethrough,
-        font_size,
-        font_names: font_names.map(|name| match name {
-            NativeFormattingValue::Uniform(name) => {
-                NativeFormattingValue::Uniform(name.map(str::to_owned))
-            }
-            NativeFormattingValue::Mixed => NativeFormattingValue::Mixed,
-        }),
-        text_color: match text_color {
-            NativeFormattingValue::Uniform(color) => {
-                NativeFormattingValue::Uniform(color.map(color_ref_to_css))
-            }
-            NativeFormattingValue::Mixed => NativeFormattingValue::Mixed,
-        },
-        shade_color: match shade_color {
-            NativeFormattingValue::Uniform(color) => {
-                NativeFormattingValue::Uniform(color.map(color_ref_to_css))
-            }
-            NativeFormattingValue::Mixed => NativeFormattingValue::Mixed,
-        },
-        alignment,
-    })
 }

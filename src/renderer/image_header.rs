@@ -181,7 +181,11 @@ fn parse_bmp_header(bytes: &[u8]) -> Option<CanvasKitEncodedImageHeader> {
 }
 
 fn parse_jpeg_header(bytes: &[u8]) -> Option<CanvasKitEncodedImageHeader> {
-    let range = find_jpeg_segment(bytes, |marker, _| {
+    jpeg_frame(bytes).map(|(_, _, header)| header)
+}
+
+fn jpeg_frame(bytes: &[u8]) -> Option<(u8, &[u8], CanvasKitEncodedImageHeader)> {
+    let (marker, range) = find_jpeg_segment(bytes, |marker, _| {
         (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc)
     })?;
     let frame = &bytes[range];
@@ -194,18 +198,90 @@ fn parse_jpeg_header(bytes: &[u8]) -> Option<CanvasKitEncodedImageHeader> {
     if width == 0 || height == 0 {
         return None;
     }
-    Some(CanvasKitEncodedImageHeader {
+    let header = CanvasKitEncodedImageHeader {
         format: CanvasKitEncodedImageFormat::Jpeg,
         width,
         height,
+    };
+    Some((marker, frame, header))
+}
+
+/// Skia can validate a single sequential JPEG scan a few rows at a time and embed
+/// the original compressed image in a PDF. Even SOF0 needs full coefficient
+/// buffers when its components are split across scans.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub(crate) fn is_large_print_jpeg(bytes: &[u8]) -> bool {
+    jpeg_frame(bytes).is_some_and(|(marker, frame, h)| {
+        marker == 0xc0
+            && frame[0] == 8
+            && matches!(frame[5], 1 | 3)
+            && h.width <= CANVASKIT_MAX_IMAGE_DIMENSION
+            && h.height <= CANVASKIT_MAX_IMAGE_DIMENSION
+            && u64::from(h.width) * u64::from(h.height) > CANVASKIT_MAX_IMAGE_PIXELS
+            && has_single_sequential_scan(bytes, frame)
     })
 }
 
-/// 압축 영상(SOS) 앞에서 조건에 맞는 첫 JPEG 세그먼트의 payload 범위를 구한다.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+fn has_single_sequential_scan(bytes: &[u8], frame: &[u8]) -> bool {
+    let Some((_, range)) = find_jpeg_segment(bytes, |marker, _| marker == 0xda) else {
+        return false;
+    };
+    let scan = &bytes[range.clone()];
+    let components = usize::from(frame[5]);
+    if scan.len() != 4 + 2 * components
+        || scan[0] != frame[5]
+        || scan[1 + 2 * components..] != [0, 63, 0]
+    {
+        return false;
+    }
+    let mut seen = 0u8;
+    for selector in scan[1..1 + 2 * components].chunks_exact(2) {
+        let Some(index) = frame[6..].chunks_exact(3).position(|c| c[0] == selector[0]) else {
+            return false;
+        };
+        let bit = 1 << index;
+        if seen & bit != 0 {
+            return false;
+        }
+        seen |= bit;
+    }
+
+    // A stuffed FF is image data. Restart markers and fill can occur throughout
+    // the scan. Trailing table or metadata segments can contain arbitrary bytes.
+    let mut offset = range.end;
+    while let Some(index) = bytes[offset..].iter().position(|&b| b == 0xff) {
+        offset += index + 1;
+        while bytes.get(offset) == Some(&0xff) {
+            offset += 1;
+        }
+        let Some(&marker) = bytes.get(offset) else {
+            return false;
+        };
+        offset += 1;
+        match marker {
+            0x00 | 0xd0..=0xd7 => {}
+            0xd9 => return true,
+            0xc4 | 0xcc | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => {
+                let Some(len) = read_be_u16(bytes, offset) else {
+                    return false;
+                };
+                offset += usize::from(len);
+                if len < 2 || bytes.get(offset) != Some(&0xff) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// SOS 헤더까지 읽어 조건에 맞는 첫 JPEG 세그먼트의 마커와 payload 범위를 구한다.
 pub(super) fn find_jpeg_segment(
     bytes: &[u8],
     matches: impl Fn(u8, &[u8]) -> bool,
-) -> Option<std::ops::Range<usize>> {
+) -> Option<(u8, std::ops::Range<usize>)> {
     if bytes.len() < 4 || !bytes.starts_with(b"\xff\xd8") {
         return None;
     }
@@ -221,7 +297,7 @@ pub(super) fn find_jpeg_segment(
         let marker = *bytes.get(offset)?;
         offset += 1;
 
-        if marker == 0x00 || matches!(marker, 0xd8..=0xda) {
+        if marker == 0x00 || matches!(marker, 0xd8 | 0xd9) {
             return None;
         }
         if marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
@@ -239,7 +315,10 @@ pub(super) fn find_jpeg_segment(
 
         let payload = offset + 2..segment_end;
         if matches(marker, &bytes[payload.clone()]) {
-            return Some(payload);
+            return Some((marker, payload));
+        }
+        if marker == 0xda {
+            return None;
         }
         offset = segment_end;
     }

@@ -79,6 +79,17 @@ foreach ($document in $documents) {
             throw "First-page rendering or document text was unavailable for $fileName. Status: $observedStatus"
         }
         Write-Output "Opened and rendered $fileName; first-page text exposed to UI Automation."
+
+        if (-not $app.CloseMainWindow()) {
+            throw "Could not close the WinUI window for $fileName."
+        }
+        if (-not $app.WaitForExit(15000)) {
+            throw "WinUI process $($app.Id) remained running after closing $fileName."
+        }
+        if ($app.ExitCode -ne 0) {
+            throw "WinUI exited with code $($app.ExitCode) after closing $fileName."
+        }
+        Write-Output "Closed $fileName; WinUI process $($app.Id) exited normally."
     }
     finally {
         if (-not $app.HasExited) {

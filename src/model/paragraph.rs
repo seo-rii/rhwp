@@ -1410,6 +1410,43 @@ impl Paragraph {
         self.shift_position_metadata_for_stream_insertion(insert_pos, 8);
     }
 
+    /// Keep the section's initial layout definitions on its first paragraph when
+    /// inserting before it. Other controls and later column changes belong to
+    /// their original paragraph. Preserve both stream slots and CTRL_DATA.
+    pub(crate) fn move_initial_definitions_to(&mut self, first: &mut Self) {
+        let mut section = None;
+        let mut column = None;
+        for (index, (control, position)) in self
+            .controls
+            .iter()
+            .zip(self.control_text_positions())
+            .enumerate()
+        {
+            if position == 0 {
+                match control {
+                    Control::SectionDef(_) if section.is_none() => section = Some(index),
+                    Control::ColumnDef(_) if column.is_none() => column = Some(index),
+                    _ => {}
+                }
+            }
+        }
+        // Remove indices from back to front and prepend each definition to retain
+        // both their order and unrelated field ownership in the displaced paragraph.
+        let mut indices = [section, column];
+        indices.sort_unstable();
+        for index in indices.into_iter().rev().flatten() {
+            let record = self.ctrl_data_records.get_mut(index).and_then(Option::take);
+            let control = self.remove_control_slot_like_hwpx_export(index);
+            first
+                .insert_leading_definition(0, control, &crate::storage::Unbounded)
+                .unwrap_or_else(|never| match never {});
+            first.ctrl_data_records[0] = record;
+            first.char_count = first.char_count.saturating_add(CTRL_CHAR_CODE_UNITS);
+        }
+        first.control_mask =
+            Self::compute_control_mask_for(&first.text, &first.controls, &first.field_ranges);
+    }
+
     /// 구역·단 정의를 보강할 때 기존 선행 컨트롤의 슬롯과 소유 인덱스를 보존한다.
     pub(crate) fn insert_leading_definition<S: crate::storage::Storage>(
         &mut self,
@@ -1913,6 +1950,30 @@ impl Paragraph {
         self.insert_text_at_caret(char_offset, new_text, false)
     }
 
+    pub(crate) fn insert_header_footer_field_marker_at(
+        &mut self,
+        char_offset: usize,
+        marker: &str,
+    ) -> usize {
+        // A single empty leading filename field occupies a BEGIN/END pair
+        // before the first character. Insert the new field before both slots,
+        // so saving cannot turn the existing empty field into a text range.
+        let pair_width = 2 * CTRL_CHAR_CODE_UNITS;
+        let before_empty_path = char_offset == 0
+            && (self.char_offsets.first() == Some(&pair_width)
+                || (self.text.is_empty()
+                    && self.controls.len() == 1
+                    && self.char_count == pair_width + 1))
+            && matches!(self.controls.first(), Some(Control::Field(field)) if field.field_type == FieldType::Path)
+            && self.field_ranges.iter().any(|range| {
+                range.control_idx == 0
+                    && range.start_char_idx == 0
+                    && range.end_char_idx == 0
+                    && range.inner_slot_count == 0
+            });
+        self.insert_text_at_stream_offset(char_offset, marker, false, before_empty_path, None)
+    }
+
     /// 문단에서 복사한 텍스트는 개별 묶음 빈칸의 표기도 함께 옮긴다.
     pub(crate) fn insert_text_from_paragraph(
         &mut self,
@@ -2000,7 +2061,7 @@ impl Paragraph {
         new_text: &str,
         after_inline_control: bool,
     ) -> usize {
-        self.insert_text_at_stream_offset(char_offset, new_text, after_inline_control, None)
+        self.insert_text_at_stream_offset(char_offset, new_text, after_inline_control, false, None)
     }
 
     fn insert_text_at_stream_offset(
@@ -2008,6 +2069,7 @@ impl Paragraph {
         char_offset: usize,
         new_text: &str,
         after_inline_control: bool,
+        before_empty_path: bool,
         replacement_start: Option<u32>,
     ) -> usize {
         if new_text.is_empty() {
@@ -2284,12 +2346,13 @@ impl Paragraph {
             utf16_insert_pos
         };
         let begin_units = (outside_starts + absorbing_ends) * 8;
-        let utf16_insert_pos =
-            if begin_units > 0 && utf16_insert_pos >= preceding_text_end + begin_units {
-                utf16_insert_pos - begin_units
-            } else {
-                utf16_insert_pos
-            };
+        let utf16_insert_pos = if before_empty_path {
+            0
+        } else if begin_units > 0 && utf16_insert_pos >= preceding_text_end + begin_units {
+            utf16_insert_pos - begin_units
+        } else {
+            utf16_insert_pos
+        };
 
         // 값을 바꿀 때는 삭제 전 첫 글자의 위치가 시작·끝 슬롯 사이의 정확한 원점이다.
         // 삭제 뒤 같은 글자 위치에 모인 슬롯들로 다시 추론하면 앞이나 뒤에 놓일 수 있다.
@@ -2448,6 +2511,15 @@ impl Paragraph {
         // 5-1. field_ranges: 삽입 지점 이후의 char 인덱스 시프트
         let inserted_len = new_chars.len();
         for fr in &mut self.field_ranges {
+            if before_empty_path
+                && fr.control_idx == 0
+                && fr.start_char_idx == 0
+                && fr.end_char_idx == 0
+            {
+                fr.start_char_idx = inserted_len;
+                fr.end_char_idx = inserted_len;
+                continue;
+            }
             // 글을 모두 지운 코드는 누름틀 문단의 첫 빈 필드 규칙처럼 친 글자를 품는다.
             let outside = keeps_boundary_text_outside(self.controls.get(fr.control_idx))
                 && (fr.start_char_idx < fr.end_char_idx
@@ -2856,6 +2928,10 @@ impl Paragraph {
             .map(|(ci, ctrl)| {
                 ((Self::is_split_movable_control(ctrl)
                     && control_positions.get(ci).copied().unwrap_or(usize::MAX) >= char_offset)
+                    // A point bookmark has no caret slot. Typing at its position is
+                    // after the mark, so Enter there leaves it at the end of the prefix.
+                    || (matches!(ctrl, Control::Bookmark(_))
+                        && text_positions.get(ci).is_some_and(|&at| at > split_pos))
                     || self
                         .field_ranges
                         .iter()
@@ -4042,7 +4118,13 @@ impl Paragraph {
             self.delete_text_at(at, deleted);
         }
         if inserted > 0 {
-            self.insert_text_at_stream_offset(at, text, after_inline_control, replacement_start);
+            self.insert_text_at_stream_offset(
+                at,
+                text,
+                after_inline_control,
+                false,
+                replacement_start,
+            );
         }
         if let Some((_, shapes)) = replacement {
             self.char_shapes = shapes;

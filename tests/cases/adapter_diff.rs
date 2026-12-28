@@ -60,6 +60,7 @@ fn page_background_op() -> PaintOp {
         bbox(0.0, 0.0, PAGE_W, PAGE_H),
         PageBackgroundNode {
             background_color: None,
+            pattern: None,
             border_color: None,
             border_width: 0.0,
             gradient: None,
