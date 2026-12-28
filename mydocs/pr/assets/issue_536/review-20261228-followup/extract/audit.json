@@ -1,0 +1,138 @@
+{
+  "schemaVersion": "1.0",
+  "statusCounts": {
+    "verified": 4
+  },
+  "pairs": [
+    {
+      "sample": "111-a4-s2-page2.hwpx",
+      "pdf": "111-a4-s2-page2-hwpx-2020.pdf",
+      "resolverCandidate": false,
+      "status": "verified",
+      "print": {
+        "kind": "MCP Print",
+        "jobId": "15269c00-2941-46f4-99fd-e90067fc9cf3",
+        "result": {
+          "engine": "2020",
+          "hancom_version": "11.0.0.9172",
+          "pdf_print_method": 0,
+          "pdf_output_mode": "hancom2020_pdf_driver_one_up",
+          "pdf_page_count": 1,
+          "input_preprocess": "none",
+          "bytes": 9454,
+          "job_id": "15269c00-2941-46f4-99fd-e90067fc9cf3"
+        }
+      },
+      "sampleHash": {
+        "state": "match",
+        "recordedSha256": "306a307d5923f158b2273f25b0ce632f8e43b0c4a623eb4c830fd04bbb6ec2ad",
+        "actualSha256": "306a307d5923f158b2273f25b0ce632f8e43b0c4a623eb4c830fd04bbb6ec2ad",
+        "actualBytes": 8028
+      },
+      "pdfHash": {
+        "state": "match",
+        "recordedSha256": "8d712d19540cdfddf173198a3361bce4b55141cbc2cf2b66501f77af7a99005a",
+        "actualSha256": "8d712d19540cdfddf173198a3361bce4b55141cbc2cf2b66501f77af7a99005a",
+        "actualBytes": 9454
+      }
+    },
+    {
+      "sample": "111-a4-s2.hwpx",
+      "pdf": "111-a4-s2-hwpx-2020.pdf",
+      "resolverCandidate": false,
+      "status": "verified",
+      "print": {
+        "kind": "MCP Print",
+        "jobId": "ea474716-7795-4ec3-bf87-4698d6d14147",
+        "result": {
+          "engine": "2020",
+          "hancom_version": "11.0.0.9172",
+          "pdf_print_method": 0,
+          "pdf_output_mode": "hancom2020_pdf_driver_one_up",
+          "pdf_page_count": 2,
+          "input_preprocess": "none",
+          "bytes": 9881,
+          "job_id": "ea474716-7795-4ec3-bf87-4698d6d14147"
+        }
+      },
+      "sampleHash": {
+        "state": "match",
+        "recordedSha256": "6edadbeae4b0735608ae1d757b50a78d9f46896c9af9fbeacb94de4eb7d568f5",
+        "actualSha256": "6edadbeae4b0735608ae1d757b50a78d9f46896c9af9fbeacb94de4eb7d568f5",
+        "actualBytes": 9366
+      },
+      "pdfHash": {
+        "state": "match",
+        "recordedSha256": "d1cabfe3ad939c2be4f7e872a9027daa6d52830ad0e8df4931db503da01fd312",
+        "actualSha256": "d1cabfe3ad939c2be4f7e872a9027daa6d52830ad0e8df4931db503da01fd312",
+        "actualBytes": 9881
+      }
+    },
+    {
+      "sample": "111-a4-s3-cut.hwpx",
+      "pdf": "111-a4-s3-cut-hwpx-2020.pdf",
+      "resolverCandidate": false,
+      "status": "verified",
+      "print": {
+        "kind": "MCP Print",
+        "jobId": "c2872052-bc7e-4ccf-8374-a1a07327b319",
+        "result": {
+          "engine": "2020",
+          "hancom_version": "11.0.0.9172",
+          "pdf_print_method": 0,
+          "pdf_output_mode": "hancom2020_pdf_driver_one_up",
+          "pdf_page_count": 1,
+          "input_preprocess": "none",
+          "bytes": 9625,
+          "job_id": "c2872052-bc7e-4ccf-8374-a1a07327b319"
+        }
+      },
+      "sampleHash": {
+        "state": "match",
+        "recordedSha256": "87032c9a96455074ad7a3298fedcb76b53de5f82b7aa797c67e8c7ea00208ddb",
+        "actualSha256": "87032c9a96455074ad7a3298fedcb76b53de5f82b7aa797c67e8c7ea00208ddb",
+        "actualBytes": 8033
+      },
+      "pdfHash": {
+        "state": "match",
+        "recordedSha256": "5402cc2318ff95ffcb6e4c1c83721b09288a3535c584f9443d9145d297b1182c",
+        "actualSha256": "5402cc2318ff95ffcb6e4c1c83721b09288a3535c584f9443d9145d297b1182c",
+        "actualBytes": 9625
+      }
+    },
+    {
+      "sample": "111-a4-s3.hwpx",
+      "pdf": "111-a4-s3-hwpx-2020.pdf",
+      "resolverCandidate": false,
+      "status": "verified",
+      "print": {
+        "kind": "MCP Print",
+        "jobId": "f9a0dc63-8301-44b1-beca-72e250ea0352",
+        "result": {
+          "engine": "2020",
+          "hancom_version": "11.0.0.9172",
+          "pdf_print_method": 0,
+          "pdf_output_mode": "hancom2020_pdf_driver_one_up",
+          "pdf_page_count": 3,
+          "input_preprocess": "none",
+          "bytes": 11022,
+          "job_id": "f9a0dc63-8301-44b1-beca-72e250ea0352"
+        }
+      },
+      "sampleHash": {
+        "state": "match",
+        "recordedSha256": "976944c0ea885842bb9b9de5676f2650f8ea6cac488dc43f14d7d443cc512207",
+        "actualSha256": "976944c0ea885842bb9b9de5676f2650f8ea6cac488dc43f14d7d443cc512207",
+        "actualBytes": 10716
+      },
+      "pdfHash": {
+        "state": "match",
+        "recordedSha256": "f3d7d10ab7839c9398d8cd9f4fd20b86ae805ccf3225dd087621df3f16b8db6b",
+        "actualSha256": "f3d7d10ab7839c9398d8cd9f4fd20b86ae805ccf3225dd087621df3f16b8db6b",
+        "actualBytes": 11022
+      }
+    }
+  ],
+  "resolverUnmatched": [],
+  "receiptSha256": "e067c4d9b897e2dd4dadc2b8869254cf1e2b675ea499d74b522095249776ef96"
+}
