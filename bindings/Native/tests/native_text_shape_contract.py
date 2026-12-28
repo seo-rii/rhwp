@@ -88,6 +88,19 @@ def run(library):
         edit("cancelComposition", compositionId=composition["compositionId"])
         first = block(point(0, 0), point(0, 1))
         edit("setSelection", selection=first)
+        no_fill = {"fillType": "none", "fillColor": "#112233", "patternType": 1}
+        before_fill = get(first)
+        assert not apply(first, paragraph=no_fill, character=no_fill)["documentChanged"]
+        assert get(first) == before_fill
+        for key in ("paragraph", "character"):
+            assert apply(first, **{key: {"fillColor": "#112233"}})["historyChanged"]
+            assert get(first)[key]["fillType"] == "solid"
+            assert apply(first, **{key: no_fill})["historyChanged"]
+            assert get(first)[key]["fillType"] == "none"
+            edit("undo")
+            assert get(first)[key]["fillType"] == "solid"
+            edit("undo")
+            assert get(first) == before_fill
         committed = get(first)["character"]
         assert {k: committed[k] for k in style} == style, committed
         assert committed["ratios"][:2] == [121, 97] and committed["spacings"][0] == -3
