@@ -10,6 +10,7 @@ use crate::document_core::native_interaction::{
     NativeCaretRect, NativeInteractionError, NativeTextPosition,
 };
 use crate::document_core::DocumentCore;
+use crate::model::control::Control;
 use crate::paint::RenderProfile;
 
 use super::{median, ms_since};
@@ -195,9 +196,9 @@ fn first_body_caret(
 ) -> BenchResult<Option<(NativeTextPosition, NativeCaretRect)>> {
     for (section, body) in core.document().sections.iter().enumerate() {
         for (paragraph, para) in body.paragraphs.iter().enumerate() {
-            // An object boundary is a legal desktop caret, but does not
-            // exercise the text-only body path measured by this benchmark.
-            if para.text.is_empty() && para.controls.iter().any(|c| c.is_logical_inline()) {
+            // #10231은 글자 위치만으로 편집할 수 있는 문단을 측정한다.
+            // 편집기가 인라인 개체 앞뒤를 구분해도 벤치의 비교 대상은 유지한다.
+            if para.controls.iter().any(Control::is_logical_inline) {
                 continue;
             }
             let position = NativeTextPosition {
