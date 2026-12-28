@@ -1107,6 +1107,7 @@ mod tests {
             font_name: "HYhwpEQ".to_string(),
             version_info: "Equation Version 60".to_string(),
             implicit_legacy_font: false,
+            unnamed_legacy_font: false,
             align_equation_rows_independently: true,
             raw_ctrl_data: Vec::new(),
             raw_ctrl_seal: None,
