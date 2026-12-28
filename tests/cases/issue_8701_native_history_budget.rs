@@ -1,5 +1,6 @@
+//! 문서 비교에서는 개체 앵커·글상자 방향·글머리표 글자 모양을 구분한다. 한글 3.0의 조합 취소는 저장 줄과 공백 보정을 원문과 대조한다.
 //! 관계형·고정형 검사. 바이트 상한과 실행 취소 가능 여부를 대조하고 한글·이모지 편집을 왕복한다.
-//! 주석 갱신 2026-12-01T03:31:37+09:00. 직전 파일 변경 2026-11-30T18:48:39+09:00 (57472ecf9734625a1d9a7f312bb0753a11e43fdf).
+//! 주석 갱신 2026-12-28 11:11 KST. 직전 변경 e2221a16c1c (2026-12-28 10:59 KST).
 //! 합성 문서의 별도 8 MiB 스트림을 유지하면서 한 글자를 입력하면 이력이 512 KiB 미만이어야 한다.
 //! Undo·Redo의 문단, 원시 스트림과 선택을 편집 전후 상태와 비교하고 HWP·HWPX로 두 번 저장해 다시 연다.
 //! 근거는 `src/native_host/history.rs`와 `bindings/README.md`의 본문 편집·Undo 계약이다.
@@ -252,4 +253,41 @@ fn document_history_separates_anchor_direction_and_bullet_style_changes() {
     assert_eq!(original.0, snapshot(0, 8, 0, 1100).0);
     assert_ne!(original.1, snapshot(0, 0, 0, 1300).1);
     assert_ne!(original.1, snapshot(0, 0, u32::MAX, 1100).1);
+}
+
+#[test]
+fn cancelled_preedit_restores_hwp3_saved_lines_and_space_corrections() {
+    let core = DocumentCore::from_bytes(include_bytes!("../../samples/hwp3-sample10.hwp")).unwrap();
+    // Same paragraph and saved correction slots as issue_8371_hwp3_stored_space_correction.
+    let p = &core.document().sections[0].paragraphs[7414];
+    assert!(p
+        .hwp3_saved_space_corrections
+        .iter()
+        .any(|&(_, correction)| correction != 0));
+    let before = (
+        p.text.clone(),
+        p.hwp3_saved_space_corrections.clone(),
+        serde_json::to_value(&p.line_segs).unwrap(),
+    );
+    let caret = NativeTextPosition {
+        section: 0,
+        paragraph: 7414,
+        scalar_offset: 1,
+        inline_affinity: 0,
+        cell_path: vec![],
+    };
+    let selection = NativeTextSelection {
+        anchor: caret.clone(),
+        focus: caret,
+    };
+    let mut editor =
+        NativeEditor::new(NativeDocumentSession::from_core(core), selection.clone()).unwrap();
+    let id = editor.begin_composition(0).unwrap().composition_id.unwrap();
+    let rev = editor.update_composition(0, id, "ㅎ").unwrap().revision;
+    editor.cancel_composition(rev, id).unwrap();
+    let p = &editor.session().document().document().sections[0].paragraphs[7414];
+    assert_eq!(editor.selection(), &selection);
+    assert_eq!(p.text, before.0);
+    assert_eq!(p.hwp3_saved_space_corrections, before.1);
+    assert_eq!(serde_json::to_value(&p.line_segs).unwrap(), before.2);
 }
