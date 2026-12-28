@@ -2244,24 +2244,12 @@ export class CanvasKitLayerRenderer {
   }
 
   private renderPageBackground(canvas: SkCanvas, op: LayerPageBackgroundOp): void {
-    // PageBackgroundNode::render와 같이 이미지가 gradient/solid보다 우선한다.
+    // Native Skia와 같이 도형 채우기 위에 배경 이미지와 테두리를 차례로 그린다.
+    this.drawStyledShape(canvas, op.bbox,
+      { fillColor: op.backgroundColor, pattern: op.pattern },
+      (paint) => canvas.drawRect(this.rect(op.bbox), paint), op.gradient);
     if (op.image) {
       this.renderImage(canvas, this.pageBackgroundImageOp(op));
-    } else if (op.backgroundColor && !op.gradient) {
-      const paint = this.makeFillPaint(op.backgroundColor);
-      canvas.drawRect(this.rect(op.bbox), paint);
-      paint.delete?.();
-    }
-    const gradientShader = op.image ? null : this.makeShapeGradientShader(op.gradient, op.bbox);
-    if (gradientShader) {
-      const paint = this.makeFillPaint('#000000');
-      try {
-        (paint as unknown as { setShader: (shader: unknown) => void }).setShader(gradientShader);
-        canvas.drawRect(this.rect(op.bbox), paint);
-      } finally {
-        (gradientShader as { delete?: () => void }).delete?.();
-        paint.delete?.();
-      }
     }
     if (op.borderColor && (op.borderWidth ?? 0) > 0) {
       const paint = this.makeStrokePaint(op.borderColor, op.borderWidth ?? 1);

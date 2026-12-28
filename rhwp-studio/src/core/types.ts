@@ -1230,6 +1230,7 @@ export interface LayerPageBackgroundOp {
   type: 'pageBackground';
   bbox: LayerBounds;
   backgroundColor?: string;
+  pattern?: LayerPatternFill;
   borderColor?: string;
   borderWidth?: number;
   gradient?: LayerGradientFill;
