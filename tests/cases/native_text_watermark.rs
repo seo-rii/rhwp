@@ -154,6 +154,7 @@ fn native_reapplying_the_same_text_repairs_partial_master_coverage_once() {
     assert_eq!(core.text_watermark(0).unwrap(), "DRAFT");
     assert!(!visible(&core));
     let caret = NativeTextPosition {
+        inline_affinity: 0,
         section: 0,
         paragraph: 0,
         scalar_offset: 0,
