@@ -1,0 +1,13 @@
+{
+  "artifact": {
+    "sha": "3f9fb219ce1a14f48aefd79ac144ec3d21f85751",
+    "run": "52236060347",
+    "branch": "task/10555-reopen-1228",
+    "artifact": 18027990666,
+    "archive": "sha256:1325cccb706748d63ce2e4de85abad4180fcd14257ea0e597278a7436f7edd8f",
+    "wasm": "80c3069aa9aaaca15617c14a629e9443c9c0d77acd8de61513f72251c2f021b7",
+    "js": "c933b48a4d48d422388873e349fea34c64889f9d3671495afe5ebf0792526184"
+  },
+  "native": "5e5813d606b65f9f6a0af266226415fb615660e80e53ff9eb4ee6aef76382489",
+  "visual_sweep": "26962f7db215d076a0c82c4bb7cf393876c9901fd17df9167ba94c181ec330fb"
+}
