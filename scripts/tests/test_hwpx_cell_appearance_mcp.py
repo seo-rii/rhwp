@@ -1,4 +1,13 @@
-"""Exercise the shipped file MCP through its public stdio protocol."""
+"""관계형. 중첩 표의 셀 모양 복사 MCP를 표준 입출력으로 호출하는 API 계약 검사.
+
+주석 갱신 2026-12-28T10:53:08+09:00.
+직전 변경 c96495a92a1f8dc27ce87222bf04e1077737339e (2026-12-04T02:55:36+09:00).
+save_fixture는 samples/hwpx/basic-table-01.hwpx의 첫 표를 첫 셀에 복제하고
+안쪽 셀의 borderFillIDRef를 1로 바꾼다. scripts/hwpx_cell_appearance_mcp.py의
+hwp_copy_nested_cell_appearance 계약에 따라 지정한 두 참조만 바뀌고 보호된 셀과
+범위 밖 요청은 파일을 만들지 않아야 한다. HWP5 왕복은 HWPX의 각 부분을 대조한다.
+XML과 저장 바이트를 검사하므로 테두리·채우기 출력의 Native/fresh WASM 시각 측정은 비대상이다.
+"""
 import json
 import os
 from pathlib import Path
