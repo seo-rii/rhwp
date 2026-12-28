@@ -2813,8 +2813,8 @@ fn para_text_is_picture_only_host(para: &crate::model::paragraph::Paragraph) -> 
     })
 }
 
-/// 원본의 다음 줄 원점이 닫는 안내 줄 슬롯. 문단 전체 그림 높이를
-/// 앞 안내 줄의 소유로 취급하지 않는다. 같은 text_start의 그림 줄과
+/// 원본의 다음 줄 원점이 닫는 안내 줄 슬롯. 다음 줄 그림·도형의 높이를
+/// 앞 안내 줄의 소유로 취급하지 않는다. 같은 text_start의 개체 줄과
 /// 재조판 줄은 이 계약으로 축소하지 않는다.
 pub(crate) fn stored_picture_guide_line_height_px(
     para: &crate::model::paragraph::Paragraph,
@@ -2822,11 +2822,21 @@ pub(crate) fn stored_picture_guide_line_height_px(
     line_index: usize,
     dpi: f64,
 ) -> Option<f64> {
+    picture_guide_height_for_lines(para, composed.lines.len(), line_index, dpi)
+}
+
+// 높이 측정과 강제 쪽 경계가 같은 저장 줄과 개체의 소유 관계를 판정한다.
+fn picture_guide_height_for_lines(
+    para: &crate::model::paragraph::Paragraph,
+    line_count: usize,
+    line_index: usize,
+    dpi: f64,
+) -> Option<f64> {
     use crate::model::{control::Control, paragraph::LineSeg};
 
     if para.stored_text_partition_is_dirty()
         || para.cell_format_vpos_dirty
-        || composed.lines.len() != para.line_segs.len()
+        || line_count != para.line_segs.len()
     {
         return None;
     }
@@ -2846,26 +2856,30 @@ pub(crate) fn stored_picture_guide_line_height_px(
     {
         return None;
     }
-    let mut next_picture_owns_height = false;
+    if next.line_height != line.line_height {
+        return None;
+    }
+    let mut next_owns_height = false;
     for (index, control) in para.controls.iter().enumerate() {
-        let owner = layout::control_line_seg_index(para, index);
-        let inline = match control {
-            Control::Picture(picture) => picture.common.treat_as_char,
-            Control::Shape(shape) => shape.common().treat_as_char,
-            Control::Table(table) => table.common.treat_as_char,
-            _ => false,
+        // 전면 개체의 쪽 분할과 마찬가지로 그림과 글상자 등 도형을 함께 본다.
+        let common = match control {
+            Control::Picture(picture) => &picture.common,
+            Control::Shape(shape) => shape.common(),
+            Control::Table(table) => &table.common,
+            _ => continue,
         };
-        if inline && owner == Some(line_index) {
+        if !common.treat_as_char {
+            continue;
+        }
+        let owner = layout::control_line_seg_index(para, index);
+        if owner == Some(line_index) {
             return None;
         }
-        if let Control::Picture(picture) = control {
-            next_picture_owns_height |= picture.common.treat_as_char
-                && owner == Some(line_index + 1)
-                && i64::from(picture.common.height) == i64::from(line.line_height)
-                && next.line_height == line.line_height;
-        }
+        next_owns_height |= owner == Some(line_index + 1)
+            && !matches!(control, Control::Table(_))
+            && i64::from(common.height) == i64::from(line.line_height);
     }
-    next_picture_owns_height.then(|| hwpunit_to_px(line.text_height, dpi))
+    next_owns_height.then(|| hwpunit_to_px(line.text_height, dpi))
 }
 
 /// 쪽 분할 칸의 그림-only 문단에서, 합성 줄이 담은 TAC 그림의 흐름 높이.
@@ -3561,6 +3575,8 @@ pub(crate) fn declared_column_type_at(
 
 #[derive(Clone, Copy)]
 pub(crate) enum InlineHeadingBoundary {
+    /// 한 단을 차지하는 자리차지 표의 물리 높이와 바깥 여백(HU).
+    BlockTable(i32),
     Heading,
     Notice,
     /// 일반 다단 구역이 다단 나누기로 다음 일반 다단 구역에 이어진다. 구역 정의의
@@ -3587,6 +3603,41 @@ pub(crate) fn inline_heading_boundary(
     let previous = paragraphs[..next]
         .iter()
         .rposition(|para| column_count(para).is_some())?;
+    let host = &paragraphs[previous];
+    if next_count > 1
+        && next == previous + 1
+        && column_count(host) == Some(1)
+        && host.text.trim().is_empty()
+        && crate::renderer::para_has_no_stored_line_segs(host)
+        && host.controls.iter().all(|c| {
+            matches!(
+                c,
+                Control::SectionDef(_) | Control::ColumnDef(_) | Control::Table(_)
+            )
+        })
+    {
+        let mut tables = host.controls.iter().filter_map(|control| match control {
+            Control::Table(t) => Some(t),
+            _ => None,
+        });
+        if let (Some(t), None) = (tables.next(), tables.next()) {
+            let c = &t.common;
+            if !c.treat_as_char
+                && c.text_wrap == TextWrap::TopAndBottom
+                && c.vert_rel_to == crate::model::shape::VertRelTo::Para
+                && c.vert_align == crate::model::shape::VertAlign::Top
+                && c.vertical_offset == 0
+                && t.caption.is_none()
+                && c.height > 0
+            {
+                let height = i32::try_from(c.height)
+                    .ok()?
+                    .saturating_add(i32::from(t.outer_margin_top))
+                    .saturating_add(i32::from(t.outer_margin_bottom));
+                return Some(InlineHeadingBoundary::BlockTable(height));
+            }
+        }
+    }
     let is_heading = |index: usize| {
         let host = &paragraphs[index];
         column_count(host).is_some_and(|count| count > 1)

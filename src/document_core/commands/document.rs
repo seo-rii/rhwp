@@ -46,6 +46,7 @@ mod reparsed_split_cache;
 mod stored_body_frames;
 mod stored_table_tail;
 mod tac_cache_repair;
+mod tac_host_line_table_heights;
 
 /// HWP 내보내기 + 자기 재로드 검증 결과 (#178 Stage 6).
 ///
@@ -619,6 +620,7 @@ impl DocumentCore {
 
         tac_cache_repair::repair(&mut doc.document, &doc.styles, DEFAULT_DPI);
         doc.refresh_stale_table_heights();
+        doc.refresh_tac_heights_from_host_line();
         doc.rebuild_embedded_exact_font_sources();
         doc.repair_reparsed_split_cell_cache();
         if viewport {
@@ -983,7 +985,7 @@ impl DocumentCore {
             let section_sized = Self::section_has_sized_lineseg(section);
             let unpositioned_body = include_empty
                 && super::source_line_ladder::body_ladder_is_unpositioned(&section.paragraphs);
-            let retain_declared_equation_frames = include_empty
+            let retain_declared_equation_frames = (include_empty || profile.hwp5_container())
                 && !profile.session_edited()
                 && ((unpositioned_body
                     && super::source_line_ladder::body_ladder_has_original_source(
@@ -1055,7 +1057,10 @@ impl DocumentCore {
             };
             for (pi, para) in section.paragraphs.iter_mut().enumerate() {
                 if retain_declared_equation_frames {
-                    super::source_line_ladder::retain_declared_equation_frames(para);
+                    super::source_line_ladder::retain_declared_equation_frames(
+                        para,
+                        profile.hwp5_container(),
+                    );
                 }
                 if unpositioned_body {
                     // 미계산 원점의 캐시를 일부만 재사용하면 낡은 높이·간격이 새
@@ -1139,6 +1144,8 @@ impl DocumentCore {
                         };
                 let para_style = styles.para_styles.get(para.para_shape_id as usize);
                 let paragraph_box = ParagraphBox::body_for_style(col_width, para_style, dpi);
+                // 글자처럼 취급한 표가 든 문단의 줄을 새로 만들면 그 전의 줄 기록을 남긴다.
+                let mut lines_before_rebuild = None;
                 if source_table_frames
                     && current_single_column
                     && !stored_for_other_width
@@ -1170,6 +1177,13 @@ impl DocumentCore {
                     if stored_for_other_width {
                         // 줄 나눔·쪽 경계가 모두 옛 폭의 것이므로 저장 줄을 버린다.
                         para.replace_line_segs(Vec::new());
+                    }
+                    if cell_grid.is_none()
+                        && para.controls.iter().any(|control| {
+                            matches!(control, Control::Table(table) if table.common.treat_as_char)
+                        })
+                    {
+                        lines_before_rebuild = Some(para.line_segs.clone());
                     }
                     // 본문: 열 상자를 그대로 넘긴다 — 렌더가 깎는 상자와 같아야 한다.
                     // 개체 여백은 공통으로 계상하고, 저장 구역의 간격 호환은 전용 진입점에 둔다.
@@ -1375,6 +1389,18 @@ impl DocumentCore {
                                 Self::fit_hwpx_rowbreak_synthetic_cell_lines(cell, styles, dpi);
                             }
                         }
+                    }
+                }
+
+                // 위에서 새로 만든 본문 줄은 칸의 빈 문단에 줄이 생기기 전의 표 높이를 실었다.
+                // 칸 줄이 채워져 표가 자랐을 수 있으므로 그 문단만 같은 출발점에서 다시 짠다.
+                if let Some(lines) = lines_before_rebuild {
+                    para.line_segs = lines;
+                    let paragraph_box = ParagraphBox::body_for_style(col_width, para_style, dpi);
+                    if section_sized {
+                        reflow_line_segs_in_stored_section(para, paragraph_box, styles, dpi);
+                    } else {
+                        reflow_line_segs(para, paragraph_box, styles, dpi);
                     }
                 }
             }
@@ -1818,6 +1844,18 @@ impl DocumentCore {
                         .collect();
                     let owns_float_bands = !was_reflowed
                         && crate::renderer::float_placement::owns_embedded_float_bands(para, dpi);
+                    // 앞 TAC 줄 다음 줄을 밀어낸 도형의 상자는 저장 줄 사이 간격에만 남아 있다.
+                    let owns_pushed_shape_line = !was_reflowed
+                        && para.controls.iter().enumerate().any(|(index, control)| {
+                            matches!(control, Control::Shape(shape) if matches!(
+                                crate::renderer::layout::tac_next_line_shape_origin_hu(
+                                    para,
+                                    shape.common(),
+                                    index,
+                                ),
+                                Some(crate::renderer::layout::TacNextLineShapeOrigin::PushedLine(_))
+                            ))
+                        });
                     let preserve_source_frames = !was_reflowed
                         && (text_only_controls || source_tac_frames[pi].is_some())
                         && !para.stored_text_partition_dirty
@@ -1851,7 +1889,7 @@ impl DocumentCore {
                     let mut row: Option<(i32, i32, i32)> = None; // (저장 vpos, 새 vpos, 전진)
                     for (line_index, seg) in para.line_segs.iter_mut().enumerate() {
                         let source_vpos = source_positions[line_index];
-                        if owns_float_bands {
+                        if owns_float_bands || owns_pushed_shape_line {
                             inner_vpos = running_vpos
                                 .saturating_add(source_vpos.saturating_sub(source_positions[0]));
                         }

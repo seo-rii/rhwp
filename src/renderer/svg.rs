@@ -740,9 +740,21 @@ impl SvgRenderer {
                 image,
                 resolved,
             } => {
+                // Screen 레이어는 CanvasKit과 SVG가 공유한다. 단일 비트맵 메타파일의
+                // 화면용 PNG 대신 원본을 다시 풀어 SVG의 viewBox와 변환을 보존한다.
+                let resolved = resolved.as_deref().filter(|payload| {
+                    !(self.profile == crate::paint::RenderProfile::Screen
+                        && payload.kind == crate::paint::ResolvedImageKind::OutputDevice
+                        && payload.mime == "image/png"
+                        && image.data.as_deref().is_some_and(|data| {
+                            matches!(
+                                crate::renderer::image_resolver::detect_image_mime_type(data),
+                                "image/x-wmf" | "image/x-emf"
+                            )
+                        }))
+                });
                 let image = crate::renderer::image_resolver::image_node_with_resolved_payload(
-                    image,
-                    resolved.as_deref(),
+                    image, resolved,
                 );
                 self.render_layer_payload_node(node_id, RenderNodeType::Image(image), *bbox, false);
             }
@@ -3835,10 +3847,11 @@ impl Renderer for SvgRenderer {
                 super::measured_glyph_supplier::family(style, cluster_str).map(|family| {
                     super::render_font_family_chain_for_weight(family, style.is_visually_bold())
                 });
-            let cluster_font_family = if source_coverage
-                .glyph(&style.font_family, cluster_str)
-                .is_none()
+            let cluster_font_family = if measured_family.is_none()
                 && super::contains_old_hangul_jamo(&glyph)
+                && source_coverage
+                    .glyph(&style.font_family, cluster_str)
+                    .is_none()
             {
                 &old_hangul_font_family
             } else {

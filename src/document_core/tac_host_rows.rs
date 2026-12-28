@@ -86,7 +86,13 @@ impl DocumentCore {
             let Some(section) = self.document.sections.get(section_idx) else {
                 continue;
             };
-            for para_idx in result.pages.iter().skip(1).filter_map(page_start_paragraph) {
+            for pair in result.pages.windows(2) {
+                // 글줄은 앞 쪽에 남고 자기 표만 넘어온 문단은 이 쪽에서 시작하지 않는다.
+                let Some(para_idx) = page_start_paragraph(&pair[1])
+                    .filter(|&index| !holds_paragraph(&pair[0], index))
+                else {
+                    continue;
+                };
                 if section
                     .paragraphs
                     .get(para_idx)
@@ -373,11 +379,15 @@ fn shift_following(
     delta: i32,
 ) -> Vec<usize> {
     let mut shifted = Vec::new();
+    let mut previous_empty_box = None;
     for (index, next) in paragraphs.iter_mut().enumerate().skip(from) {
+        let empty_box = next.stored_empty_line_box();
+        let shared_origin = empty_box.is_some() && empty_box == previous_empty_box;
+        previous_empty_box = empty_box;
         let Some(first) = next.line_segs.first() else {
             continue;
         };
-        if previous_end.is_some_and(|end| first.vertical_pos < end) {
+        if !shared_origin && previous_end.is_some_and(|end| first.vertical_pos < end) {
             break;
         }
         previous_end = paragraph_flow_end(next);
@@ -407,6 +417,14 @@ fn page_start_paragraph(page: &PageContent) -> Option<usize> {
         } => Some(*para_index),
         _ => None,
     }
+}
+
+/// 쪽에 그 문단의 글이나 개체가 놓였는가.
+fn holds_paragraph(page: &PageContent, para_idx: usize) -> bool {
+    page.column_contents
+        .iter()
+        .flat_map(|column| &column.items)
+        .any(|item| item.para_index() == para_idx)
 }
 
 /// 저장 줄이 앞 문단 흐름에 이어 있으면 (첫 줄 vpos, 앞 문단 끝).

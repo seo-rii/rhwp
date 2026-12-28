@@ -7,6 +7,7 @@ mod source_rop_pair;
 mod ternary_raster_operator;
 mod text_advances;
 mod util;
+mod xor_mask;
 
 use crate::wmf::{
     converter::{
@@ -34,9 +35,11 @@ pub struct SVGPlayer {
     /// SaveDC 안에서 명시한 창을 가득 채운 단일 비트맵의 출력 범위.
     bitmap_window: Option<device_context::Window>,
     object_selected: SelectedGraphicsObject,
-    current_clip_id: Option<String>,
-    clip_bounds: BTreeMap<String, Vec<clipping::DeviceClipBounds>>,
+    current_clip: Option<std::rc::Rc<clipping::DeviceClip>>,
+    /// 출력에 정의를 실은 클립만 담는다.
+    clip_bounds: BTreeMap<String, std::rc::Rc<clipping::DeviceClip>>,
     clip_rect_count: usize,
+    clip_work: usize,
     source_contract: Option<source_contract::SourceContract>,
     fixed_window: bool,
     destination_extent: Option<(f64, f64)>,
@@ -103,8 +106,8 @@ impl SVGPlayer {
             element = element.set("id", format!("elem{record_number}"));
         }
 
-        if let Some(ref clip_id) = self.current_clip_id {
-            element = element.set("clip-path", format!("url(#{clip_id})"));
+        if let Some(reference) = self.reference_current_clip() {
+            element = element.set("clip-path", reference);
         }
 
         // RestoreDC는 이후 그리기의 좌표계를 복원한다. 이미 그린 비트맵의
@@ -127,6 +130,30 @@ impl SVGPlayer {
             self.bitmap_window = Some(window.clone());
         }
         self.elements.push(element);
+    }
+
+    /// 펜과 브러시로 그리는 레코드는 현재 `META_SETROP2` 연산을 따른다.
+    fn push_vector(&mut self, record_number: usize, element: Node) {
+        let mode = self.context_current.draw_mode;
+        if !xor_mask::draws_nothing(mode) {
+            self.push_element(record_number, xor_mask::tag(element, mode));
+        }
+    }
+
+    /// 두 단색 XOR 사이에서 흑백 브러시로 그린 도형을 마스크로 알린다.
+    /// 도형이 한 다각형인지 여러 다각형인지는 이 연산과 무관하다.
+    fn observe_shape_mask(&mut self, shape: &Node, bounds: [i32; 4]) {
+        self.brush_only_rop_sequence.observe_vector_mask(
+            shape,
+            &self.object_selected.brush,
+            self.context_current.draw_mode,
+            bounds,
+            (
+                self.current_clip.as_ref().map(|clip| clip.id()),
+                self.context_current.clipping_region.as_ref(),
+            ),
+            self.elements.len(),
+        );
     }
 
     fn selected_brush(&self) -> &Brush {
@@ -179,14 +206,19 @@ impl crate::wmf::converter::Player for SVGPlayer {
             definitions,
             brush_only_rop_sequence,
             elements,
-            clip_bounds,
+            mut clip_bounds,
+            clip_rect_count,
             source_contract,
             fixed_window,
             destination_extent,
             ..
         } = self;
 
-        let (definitions, elements) = brush_only_rop_sequence.finish(definitions, elements);
+        Self::check_emitted_clip_budget(clip_rect_count)?;
+        // 목적 크기를 받은 재생은 OLE 표시 레코드를 출력 장치에 직접 그리는 경로다.
+        let (definitions, elements) =
+            brush_only_rop_sequence.finish(definitions, elements, destination_extent.is_some());
+        let (definitions, elements) = xor_mask::finish(definitions, elements, &mut clip_bounds);
 
         // [Task #860] WMF binary 의 SetWindowExt 가 actual element 의 bbox 보다 작은 경우
         // (예: HWP3 sample14 의 WMF 가 1189 인데 image y+height=2304) viewBox 가 element
@@ -337,7 +369,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
 
         let Some(elem) = operator
             .clip(
-                self.current_clip_id.as_deref(),
+                self.current_clip.as_ref().map(|clip| clip.id()),
                 self.context_current.clipping_region.as_ref(),
             )
             .run(
@@ -415,7 +447,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
 
         let Some(elem) = operator
             .clip(
-                self.current_clip_id.as_deref(),
+                self.current_clip.as_ref().map(|clip| clip.id()),
                 self.context_current.clipping_region.as_ref(),
             )
             .run(
@@ -532,7 +564,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
 
         let Some(elem) = operator
             .clip(
-                self.current_clip_id.as_deref(),
+                self.current_clip.as_ref().map(|clip| clip.id()),
                 self.context_current.clipping_region.as_ref(),
             )
             .run(
@@ -624,7 +656,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
 
         let Some(elem) = operator
             .clip(
-                self.current_clip_id.as_deref(),
+                self.current_clip.as_ref().map(|clip| clip.id()),
                 self.context_current.clipping_region.as_ref(),
             )
             .run(
@@ -696,7 +728,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
 
         let Some(elem) = operator
             .clip(
-                self.current_clip_id.as_deref(),
+                self.current_clip.as_ref().map(|clip| clip.id()),
                 self.context_current.clipping_region.as_ref(),
             )
             .run(
@@ -835,7 +867,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
         let path = stroke.set_props(path);
 
         self.context_current = self.context_current.drawing_position(end);
-        self.push_element(record_number, path);
+        self.push_vector(record_number, path);
 
         Ok(self)
     }
@@ -906,7 +938,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             .set("d", data);
         let path = stroke.set_props(path);
 
-        self.push_element(record_number, path);
+        self.push_vector(record_number, path);
 
         Ok(self)
     }
@@ -960,7 +992,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             .set("ry", self.device_len(ry, true));
         let ellipse = stroke.set_props(ellipse);
 
-        self.push_element(record_number, ellipse);
+        self.push_vector(record_number, ellipse);
 
         Ok(self)
     }
@@ -1324,7 +1356,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
         let path = stroke.set_props(path);
 
         self.context_current = self.context_current.drawing_position(point);
-        self.push_element(record_number, path);
+        self.push_vector(record_number, path);
 
         Ok(self)
     }
@@ -1460,8 +1492,8 @@ impl crate::wmf::converter::Player for SVGPlayer {
         let path = stroke.set_props(path);
 
         self.context_current = self.context_current.drawing_position(p2);
-        self.push_element(record_number, ellipse);
-        self.push_element(record_number, path);
+        self.push_vector(record_number, ellipse);
+        self.push_vector(record_number, path);
 
         Ok(self)
     }
@@ -1507,7 +1539,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
         let path = stroke.set_props(path);
 
         self.context_current = self.context_current.drawing_position(coordinate);
-        self.push_element(record_number, path);
+        self.push_vector(record_number, path);
 
         Ok(self)
     }
@@ -1535,6 +1567,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
         let fill_rule = self.context_current.poly_fill_rule();
 
         let mut points = Vec::with_capacity(record.number_of_points as usize);
+        let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
 
         for i in 0..record.number_of_points {
             let Some(point) = record.a_points.get(i as usize) else {
@@ -1550,6 +1583,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             };
 
             points.push(as_point_string(&point));
+            extend_bounds(&mut bounds, &point);
         }
 
         let polygon = Node::new("polygon")
@@ -1568,7 +1602,8 @@ impl crate::wmf::converter::Player for SVGPlayer {
             polygon = polygon.set("data-rhwp-wmf-cosmetic", "1");
         }
 
-        self.push_element(record_number, polygon);
+        self.observe_shape_mask(&polygon, bounds);
+        self.push_vector(record_number, polygon);
 
         Ok(self)
     }
@@ -1630,10 +1665,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
                 };
 
                 points.push(as_point_string(&point));
-                bounds[0] = bounds[0].min(i32::from(point.x));
-                bounds[1] = bounds[1].min(i32::from(point.y));
-                bounds[2] = bounds[2].max(i32::from(point.x));
-                bounds[3] = bounds[3].max(i32::from(point.y));
+                extend_bounds(&mut bounds, &point);
                 current_point_index += 1;
             }
 
@@ -1654,19 +1686,9 @@ impl crate::wmf::converter::Player for SVGPlayer {
                 .set("d", subpaths.join(" "));
             let path = stroke.set_props(path);
 
-            self.brush_only_rop_sequence.observe_vector_mask(
-                &path,
-                &self.object_selected.brush,
-                self.context_current.draw_mode,
-                bounds,
-                (
-                    self.current_clip_id.as_deref(),
-                    self.context_current.clipping_region.as_ref(),
-                ),
-                self.elements.len(),
-            );
+            self.observe_shape_mask(&path, bounds);
 
-            self.push_element(record_number, path);
+            self.push_vector(record_number, path);
         }
 
         Ok(self)
@@ -1720,7 +1742,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             .set("width", br.x.saturating_sub(tl.x));
         let rect = stroke.set_props(rect);
 
-        self.push_element(record_number, rect);
+        self.push_vector(record_number, rect);
 
         Ok(self)
     }
@@ -1780,7 +1802,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             .set("ry", self.device_len(record.height, true));
         let rect = stroke.set_props(rect);
 
-        self.push_element(record_number, rect);
+        self.push_vector(record_number, rect);
 
         Ok(self)
     }
@@ -2018,7 +2040,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             self.context_current.clipping_region = Some(rectangle.clone());
             self.install_device_clip(record_number, &rectangle, false)?;
         } else {
-            self.current_clip_id = None;
+            self.current_clip = None;
             self.context_current.clipping_region = None;
         }
 
@@ -2629,8 +2651,19 @@ fn element_max_x(elem: &Node) -> Option<i32> {
     }
 }
 
+/// 점을 포함하도록 [왼쪽, 위, 오른쪽, 아래] 범위를 넓힌다.
+fn extend_bounds(bounds: &mut [i32; 4], point: &PointS) {
+    let (x, y) = (i32::from(point.x), i32::from(point.y));
+    *bounds = [
+        bounds[0].min(x),
+        bounds[1].min(y),
+        bounds[2].max(x),
+        bounds[3].max(y),
+    ];
+}
+
 /// [Task #860] Node 의 y+height attribute 합산 (viewBox 자동 확장용).
-/// [Task #864] text 는 height 미보유 → font-size 사용.
+/// [Task #864] text 는 height 미보유 → 기준선과 font-size 사용.
 fn element_max_y(elem: &Node) -> Option<i32> {
     let s = elem.to_string();
     let y = parse_attr_i32(&s, "y").unwrap_or(0);
@@ -2638,10 +2671,17 @@ fn element_max_y(elem: &Node) -> Option<i32> {
     if h > 0 {
         return Some(y.saturating_add(h));
     }
-    // text element: y + font-size (approx)
+    // `ext_text_out` 은 글자를 기준선(em 상자 위 0.8, 아래 0.2)으로 놓는다. 기준선 아래로는
+    // 0.2em 만 내려가므로, em 전체를 더하면 창 안의 글도 넘친 것으로 보고 창을 늘려
+    // 그림 전체를 줄인다(문서 #885 20쪽: 창 2318 을 2350 으로 늘려 그림이 1.4% 납작했다).
     if s.starts_with("<text ") {
         if let Some(fs) = parse_attr_i32(&s, "font-size") {
-            return Some(y.saturating_add(fs));
+            let below = if s.contains(" dominant-baseline=\"central\"") {
+                fs / 2
+            } else {
+                fs / 5
+            };
+            return Some(y.saturating_add(below));
         }
     }
     None
