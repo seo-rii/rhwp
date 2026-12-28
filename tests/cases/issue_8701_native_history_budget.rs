@@ -216,7 +216,7 @@ fn document_history_separates_anchor_direction_and_bullet_style_changes() {
         let mut core = DocumentCore::new_empty();
         core.create_blank_document_native().unwrap();
         core.insert_text_native(0, 0, 0, "가나").unwrap();
-        let doc = core.document_mut();
+        let mut doc = core.document().clone();
         let info = &mut doc.doc_info;
         let mut bullet_style = info.char_shapes[0].clone();
         bullet_style.base_size = size;
@@ -242,6 +242,8 @@ fn document_history_separates_anchor_direction_and_bullet_style_changes() {
         for offset in &mut p.char_offsets[anchor..] {
             *offset += 8;
         }
+        // Resolve the newly added character style just as loading the document would.
+        core.set_document(doc);
         let session = NativeDocumentSession::from_core(core);
         let mut chunk = session.document_history(session.revision(), 0, 0).unwrap();
         let row = chunk.paragraphs.remove(0);
