@@ -227,8 +227,26 @@ def process(data, args, read=False, binary=False):
             if re.fullmatch(r'Contents/masterpage[^/]*\.xml', path, re.I):
                 xml = XmlPart(z.read(path))
                 masters[item.attrs['id']] = (item, xml, managed(xml))
+        watermarks = [{"master": key, **mark[2]} for key, (_, _, marks) in masters.items() for mark in marks]
+        if read and not binary:
+            return None, {"watermarks": watermarks}
+        prior_ids = {mark['imageId'] for mark in watermarks if 'imageId' in mark}
+        assets = {}
+        for ident in prior_ids:
+            item = one((i for i in items if i.attrs.get('id') == ident), 'watermark image manifest item')
+            path = item.attrs['href']
+            if not re.fullmatch(r'BinData/[^/]+\.(?:png|jpe?g)', path, re.I) or path not in z.namelist():
+                raise ValueError("Invalid embedded watermark image")
+            assets[ident] = item
         if read:
-            return None, {"watermarks": [{"master": key, **mark[2]} for key, (_, _, marks) in masters.items() for mark in marks]}
+            # HWP5 numbers image references by manifest order. An image moved
+            # from image2 to image1 after replacement must keep the same bytes.
+            digests = {key: hashlib.sha256(z.read(item.attrs['href'])).digest()
+                       for key, item in assets.items()}
+            for mark in watermarks:
+                if 'imageId' in mark:
+                    mark['imageSha256'] = digests[mark.pop('imageId')]
+            return None, {"watermarks": watermarks}
         set_mark = args['action'] == 'set'
         if not set_mark and args['action'] != 'clear':
             raise ValueError("Unknown watermark action")
@@ -247,14 +265,6 @@ def process(data, args, read=False, binary=False):
         manifest_edits = []
         drop = set()
         getbox = None
-        prior_ids = {mark[2]['imageId'] for _, _, marks in masters.values() for mark in marks if 'imageId' in mark[2]}
-        assets = {}
-        for ident in prior_ids:
-            item = one((i for i in items if i.attrs.get('id') == ident), 'watermark image manifest item')
-            path = item.attrs['href']
-            if not re.fullmatch(r'BinData/[^/]+\.(?:png|jpe?g)', path, re.I) or path not in z.namelist():
-                raise ValueError("Invalid embedded watermark image")
-            assets[ident] = item
         current_id = None
         if set_mark and has_image:
             mm = args.get('widthMm', 75)
@@ -412,7 +422,7 @@ def binary_watermark(data, args, read):
                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             return process(load_file(projection),args,True)
         def signature(source, path):
-            marks = process(source,{},True)[1]
+            marks = process(source, {}, read=True, binary=True)[1]
             with tempfile.TemporaryDirectory(dir=work) as output:
                 subprocess.run([runtime,'export-svg',path,'-o',output],check=True,timeout=60,
                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)

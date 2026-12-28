@@ -113,7 +113,15 @@ class Watermark(unittest.TestCase):
             for page in pages:
                 node=next(e for e in ElementTree.parse(page['path']).iter() if e.tag.endswith('}image'))
                 self.assertEqual(base64.b64decode(node.get('href').split(',')[1]),png.read_bytes())
-            self.assertEqual(edit(image,cleared,action='clear'),1)
+            # The only image was image2 before native manifest renumbering.
+            updated = work/'updated.hwp'
+            png.write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAABQAAAAKCAIAAAA7N+mxAAAAFUlEQVR4nGMQUDImGzGMah7VTAgBAO7lTun7zlRSAAAAAElFTkSuQmCC'))
+            self.assertEqual(edit(image,updated,action='set',image=str(png),widthMm=40),1)
+            marks = tool('hwp_get_watermark',updated)['structuredContent']['watermarks']
+            self.assertEqual([mark['imageId'] for mark in marks], ['image1'])
+            run('export-hwpx',updated,work/'updated.hwpx')
+            self.assertIn(png.read_bytes(),parts(work/'updated.hwpx').values())
+            self.assertEqual(edit(updated,cleared,action='clear'),1)
             self.assertEqual(tool('hwp_get_watermark',cleared)['structuredContent']['watermarks'],[])
 
     def test_embedded_images_across_pages_and_shared_resources(self):
