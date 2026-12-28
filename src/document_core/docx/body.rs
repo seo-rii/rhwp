@@ -471,8 +471,22 @@ impl<'doc, F: FnMut() -> bool> Body<'doc, '_, F> {
             let (line, rule) = match s.line_spacing_type {
                 LineSpacingType::Percent => ((s.line_spacing * 2.4).round() as i32, "auto"),
                 LineSpacingType::Fixed => (px_twips(s.line_spacing), "exact"),
-                LineSpacingType::SpaceOnly | LineSpacingType::Minimum => {
-                    (px_twips(s.line_spacing), "atLeast")
+                LineSpacingType::Minimum => (px_twips(s.line_spacing), "atLeast"),
+                // Word에는 여백만 지정하는 단위가 없다. 가장 큰 글자 높이에 여백을 더한다.
+                LineSpacingType::SpaceOnly => {
+                    let em = p
+                        .char_shapes
+                        .iter()
+                        .filter_map(|span| {
+                            self.core
+                                .styles
+                                .char_styles
+                                .get(span.char_shape_id as usize)
+                        })
+                        .map(|style| style.font_size)
+                        .reduce(f64::max)
+                        .unwrap_or(self.core.dpi * 10.0 / 72.0);
+                    (px_twips(em + s.line_spacing), "atLeast")
                 }
             };
             write!(
@@ -662,9 +676,17 @@ impl<'doc, F: FnMut() -> bool> Body<'doc, '_, F> {
             write!(self.xml, r#"<w:gridCol w:w="{}"/>"#, twips(w))?;
         }
         self.xml.markup("</w:tblGrid>")?;
+        let heights = t.get_row_heights();
         for row in 0..t.row_count {
             check_cancelled(self.cancelled)?;
             self.xml.markup("<w:tr>")?;
+            if let Some(height) = heights.get(usize::from(row)).copied().filter(|h| *h > 0) {
+                write!(
+                    self.xml,
+                    r#"<w:trPr><w:trHeight w:val="{}" w:hRule="atLeast"/></w:trPr>"#,
+                    twips(height)
+                )?;
+            }
             let mut col = 0;
             while col < t.col_count {
                 let Some(cell) = t.cell_at(row, col) else {
@@ -769,6 +791,7 @@ impl<'doc, F: FnMut() -> bool> Body<'doc, '_, F> {
         if p.caption.as_ref().is_some_and(|c| !c.paragraphs.is_empty()) {
             return Err(unsupported("그림 캡션"));
         }
+        let crop = picture_crop(p)?;
         let image = p.image_attr.bin_data_id;
         if image == 0 {
             return Err(unsupported("연결 또는 누락된 그림"));
@@ -785,9 +808,28 @@ impl<'doc, F: FnMut() -> bool> Body<'doc, '_, F> {
         self.xml.escaped(&p.common.description)?;
         write!(
             self.xml,
-            r#""/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{id}" name="Picture {id}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="image{image}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+            r#""/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{id}" name="Picture {id}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="image{image}"/>{crop}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
         )
     }
+}
+
+// DrawingML의 srcRect는 원본 각 변에서 잘라 낸 비율을 1/1000 %로 저장한다.
+fn picture_crop(p: &Picture) -> io::Result<String> {
+    let Some((left, top, right, bottom)) = p.render_crop_rect() else {
+        return Ok(String::new());
+    };
+    let (width, height) = p
+        .crop_reference_size()
+        .ok_or_else(|| unsupported("원본 크기를 모르는 그림 자르기"))?;
+    if bottom <= top || width == 0 || height == 0 {
+        return Err(unsupported("빈 그림 자르기"));
+    }
+    let percent = |n: i64, size: u32| (n as f64 * 100_000.0 / f64::from(size)).round() as i64;
+    let l = percent(left.into(), width);
+    let t = percent(top.into(), height);
+    let r = percent(i64::from(width) - i64::from(right), width);
+    let b = percent(i64::from(height) - i64::from(bottom), height);
+    Ok(format!(r#"<a:srcRect l="{l}" t="{t}" r="{r}" b="{b}"/>"#))
 }
 
 fn rgb(color: u32) -> Option<u32> {
@@ -817,5 +859,27 @@ fn control_label(c: &Control) -> &'static str {
         | Control::PageNumCtrl(_) => "번호 설정",
         Control::PageHide(_) => "감추기",
         _ => "한글 문서 제어 요소",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_insets_use_original_coordinates_and_do_not_disclose_a_missing_crop() {
+        let mut picture = Picture::default();
+        assert_eq!(picture_crop(&picture).unwrap(), "");
+        picture.img_dim = (2000, 500);
+        picture.crop.left = 100;
+        picture.crop.right = 1800;
+        picture.crop.top = 100;
+        picture.crop.bottom = 350;
+        assert_eq!(
+            picture_crop(&picture).unwrap(),
+            r#"<a:srcRect l="5000" t="20000" r="10000" b="30000"/>"#
+        );
+        picture.crop.bottom = 100;
+        assert!(picture_crop(&picture).is_err());
     }
 }
