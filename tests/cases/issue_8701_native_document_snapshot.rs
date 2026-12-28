@@ -175,6 +175,7 @@ fn two_worker_edits_commit_once_keep_save_ownership_and_survive_source_close() {
             Command::CaretRect {
                 target: fork_target,
                 position: caret().focus,
+                page: Some(0),
             },
         )
         .unwrap()
