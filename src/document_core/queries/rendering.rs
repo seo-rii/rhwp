@@ -6314,15 +6314,48 @@ impl DocumentCore {
             return false;
         }
         if measurement_changed {
-            // Raw HWP5 streams enable stored equation and table geometry.
-            // The first edit (or restoring the last stream) switches the whole
-            // document, including untouched sections and their projections.
+            // The first edit can switch stored equation and table geometry
+            // anywhere in the document. On return to the original HWP5 streams,
+            // only an already clean prefix of plain, unsplit text is independent
+            // of that switch. Never carry a viewport or a changed page policy.
+            let plain_prefix = if !edited
+                && !tolerance_changed
+                && profile.native_hwp5_layout()
+                && self.viewport_layout.is_none()
+            {
+                self.document
+                    .sections
+                    .iter()
+                    .zip(&self.dirty_sections)
+                    .zip(&self.pagination)
+                    .take(self.measured_sections.len())
+                    .take_while(|((section, dirty), layout)| {
+                        !**dirty
+                            && layout.pages.len() == 1
+                            && section.trailing_lists.is_none()
+                            && !section.paragraphs.is_empty()
+                            && section.paragraphs.iter().all(|p| {
+                                !p.text.is_empty()
+                                    && p.line_segs.len() == 1
+                                    && p.controls.iter().all(|control| {
+                                        matches!(
+                                            control,
+                                            Control::SectionDef(_) | Control::ColumnDef(_)
+                                        )
+                                    })
+                            })
+                    })
+                    .count()
+            } else {
+                0
+            };
             self.mark_all_sections_dirty();
+            self.dirty_sections[..plain_prefix].fill(false);
             // None in dirty_paragraphs forces every paragraph and table to be
             // measured again. On entry to edit mode the previous measurements
             // still own the loaded row floors, including before a host-row retry.
             if !edited {
-                self.measured_sections.clear();
+                self.measured_sections.truncate(plain_prefix);
             }
             self.measured_tables.clear();
             self.dirty_paragraphs.clear();
