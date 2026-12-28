@@ -31,6 +31,7 @@ fn layout(parts: &[&str]) -> PageRenderTree {
         auto_tab_right: true,
         tabs: vec![TabItem {
             position: 45000, // HWP5 탭 위치는 2배 단위이므로 96 dpi에서 300 px
+            hwpx_case_position_char: false,
             tab_type: 2,
             fill_type: 3,
         }],
