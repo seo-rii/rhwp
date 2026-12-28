@@ -204,3 +204,52 @@ fn full_format_snapshots_and_local_text_journals_share_one_ordered_history() {
         Err(NativeHostError::StaleRevision { .. })
     ));
 }
+
+#[test]
+fn document_history_separates_anchor_direction_and_bullet_style_changes() {
+    use rhwp::model::control::Control;
+    use rhwp::model::shape::{RectangleShape, ShapeObject, TextBox};
+    use rhwp::model::style::{Bullet, HeadType};
+
+    let snapshot = |anchor: usize, direction: u32, reference: u32, size: i32| {
+        let mut core = DocumentCore::new_empty();
+        core.create_blank_document_native().unwrap();
+        core.insert_text_native(0, 0, 0, "가나").unwrap();
+        let doc = core.document_mut();
+        let info = &mut doc.doc_info;
+        let mut bullet_style = info.char_shapes[0].clone();
+        bullet_style.base_size = size;
+        info.char_shapes.push(bullet_style);
+        let id = (info.char_shapes.len() - 1) as u32;
+        info.bullets.push(Bullet {
+            bullet_char: '●',
+            char_shape_id: if reference == 0 { id } else { reference },
+            ..Bullet::default()
+        });
+        let p = &mut doc.sections[0].paragraphs[0];
+        let ps = &mut info.para_shapes[p.para_shape_id as usize];
+        ps.head_type = HeadType::Bullet;
+        ps.numbering_id = info.bullets.len() as u16;
+        let mut rect = RectangleShape::default();
+        rect.common.treat_as_char = true;
+        rect.drawing.text_box = Some(TextBox {
+            list_attr: direction,
+            ..TextBox::default()
+        });
+        p.controls
+            .push(Control::Shape(Box::new(ShapeObject::Rectangle(rect))));
+        for offset in &mut p.char_offsets[anchor..] {
+            *offset += 8;
+        }
+        let session = NativeDocumentSession::from_core(core);
+        let mut chunk = session.document_history(session.revision(), 0, 0).unwrap();
+        let row = chunk.paragraphs.remove(0);
+        (row.controls.last().unwrap().hash.clone(), row.format_hash)
+    };
+    let original = snapshot(0, 0, 0, 1100);
+    assert_ne!(original.0, snapshot(1, 0, 0, 1100).0);
+    assert_ne!(original.0, snapshot(0, 1, 0, 1100).0);
+    assert_eq!(original.0, snapshot(0, 8, 0, 1100).0);
+    assert_ne!(original.1, snapshot(0, 0, 0, 1300).1);
+    assert_ne!(original.1, snapshot(0, 0, u32::MAX, 1100).1);
+}

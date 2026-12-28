@@ -155,6 +155,7 @@ impl NativeDocumentSession {
                 .map(|n| n.to_string())
                 .unwrap_or_default();
             let mut controls = Vec::new();
+            let anchors = para.control_scalar_positions();
             for (slot, control) in para.controls.iter().enumerate() {
                 if let Some((kind, preview)) = control_preview(control) {
                     snapshot.controls = snapshot
@@ -162,6 +163,7 @@ impl NativeDocumentSession {
                         .checked_sub(1)
                         .ok_or_else(|| limit("control count"))?;
                     let mut h = Hasher::new();
+                    snapshot.item(&mut h, &anchors[slot])?;
                     snapshot.control(&mut h, control, 1)?;
                     let kind = match control {
                         Control::Shape(shape) if matches!(shape.as_ref(),ShapeObject::Ole(ole) if u16::try_from(ole.bin_data_id).is_ok_and(|id|snapshot.ole_charts.contains(&id))) => {
@@ -361,8 +363,13 @@ impl Snapshot<'_> {
                                     b.text_distance,
                                     b.bullet_char,
                                     b.check_bullet_char,
+                                    b.char_shape_id,
                                 ),
                             )?;
+                            // The sentinel and dangling references have no resolved text style.
+                            if (b.char_shape_id as usize) < info.char_shapes.len() {
+                                h.update(self.style(b.char_shape_id, true)?.as_bytes());
+                            }
                         }
                     }
                     _ => {}
@@ -566,9 +573,10 @@ impl Snapshot<'_> {
             self.node(depth)?;
             h.update(self.text(&p.text, 0)?.0.as_bytes());
             h.update(self.format(p)?.as_bytes());
+            let anchors = p.control_scalar_positions();
             for (slot, c) in p.controls.iter().enumerate() {
                 if kind(c).is_some() {
-                    self.item(h, &slot)?;
+                    self.item(h, &(slot, anchors[slot]))?;
                     self.control(h, c, depth + 1)?;
                 }
             }
@@ -725,6 +733,7 @@ impl Snapshot<'_> {
                 self.item(
                     h,
                     &(
+                        t.list_attr & 0b111,
                         t.vertical_all,
                         t.vertical_align,
                         t.margin_left,
