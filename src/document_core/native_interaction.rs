@@ -726,19 +726,27 @@ impl DocumentCore {
                 "no text caret on the drop page",
             ));
         }
+        if hit.position.is_text_box {
+            return Err(NativeInteractionError::Unsupported(
+                "cannot move a picture into a text box",
+            ));
+        }
         let logical = hit.position.char_offset as usize;
         let position = self.decode_position_with_affinity(hit.position, true)?;
-        if self.is_in_caption(&position)? {
+        if self.unsupported_picture_owner(&position)? {
             return Err(NativeInteractionError::Unsupported(
-                "a caption cannot hold a picture",
+                "cannot move a picture into a caption or text box",
             ));
         }
         Ok((position, logical))
     }
 
-    /// 표·도형·그림의 캡션 안인지 본다. 캡션 안 표의 칸도 캡션 안이다.
+    /// 그림 주소로 읽을 수 없는 캡션과 글상자 안의 중첩 셀도 이동 전에 거절한다.
     #[cfg(not(target_arch = "wasm32"))]
-    fn is_in_caption(&self, position: &NativeTextPosition) -> Result<bool, NativeInteractionError> {
+    fn unsupported_picture_owner(
+        &self,
+        position: &NativeTextPosition,
+    ) -> Result<bool, NativeInteractionError> {
         for (depth, step) in position.cell_path.iter().enumerate() {
             if step.cell as usize == TABLE_CAPTION_CELL_SENTINEL {
                 return Ok(true);
@@ -752,7 +760,7 @@ impl DocumentCore {
             let host = self.native_text_paragraph(&host)?;
             if matches!(
                 host.controls.get(step.control as usize),
-                Some(Control::Picture(_))
+                Some(Control::Picture(_) | Control::Shape(_))
             ) {
                 return Ok(true);
             }
