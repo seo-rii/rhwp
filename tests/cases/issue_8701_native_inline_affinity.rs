@@ -1,9 +1,8 @@
-//! 관계형 검사. 글자처럼 취급한 표의 앞·뒤, 연속한 두 표 사이의 입력 위치를 키 이동 및 IME와 대조한다.
-//! 주석 갱신 2026-12-01T03:31:37+09:00. 직전 파일 변경 2026-11-30T19:16:48+09:00 (b71997ae8108a0d9ab7f07adcbb1d2faf4d58e9e).
-//! 본문과 바깥 표 셀에 만든 표에서 ㅎ→하→한 조합·취소와 Undo 후의 본문 및 위치를 비교한다.
-//! 같은 스칼라 오프셋에서 객체를 하나씩 지나갈 때 inline affinity만 바뀌어야 한다.
-//! 근거는 `src/document_core/native_interaction.rs`의 위치 표현 및 `bindings/README.md`의 IME 문맥이다.
-//! 문자열과 논리 위치의 대응을 검사하므로 독립 한컴 Print PDF의 페이지 픽셀 일치율은 비해당이다.
+//! 관계형. 글자처럼 취급한 개체의 앞뒤 위치를 이동·입력·조합·지우기·실행 취소가 같은 좌표로
+//! 다루는지, 개체 앞과 뒤에 넣은 글이 두 번 저장하고 열어도 제자리에 있는지 검사한다.
+//! 주석 갱신 2026-12-27 16:34 KST · 직전 변경 fb38aa042176 2026-12-27 12:38:16 +0900
+//! 합성 문서의 글과 컨트롤 순서만 본다. 절대 좌표·쪽수를 고정하지 않으므로 한컴 PDF 대비
+//! Native·fresh WASM raw 시각 측정은 비해당이다.
 #![cfg(not(target_arch = "wasm32"))]
 
 use rhwp::document_core::native_interaction::{
@@ -12,6 +11,7 @@ use rhwp::document_core::native_interaction::{
 use rhwp::model::control::Control;
 use rhwp::native_host::commands::NativeEditCommand;
 use rhwp::native_host::editor::NativeEditor;
+use rhwp::native_host::save::NativeSaveFormat;
 use rhwp::native_host::{NativeDocumentSession, NativeHostError};
 use rhwp::DocumentCore;
 
@@ -73,6 +73,11 @@ fn fixture(nested: bool, adjacent: bool) -> NativeEditor {
     for control in &mut host.controls {
         if let Control::Table(table) = control {
             table.common.treat_as_char = true;
+            // HWP로 저장할 때는 원본 속성 바이트를 쓰므로 같은 비트를 켠다.
+            table.common.attr |= 1;
+            if let Some(byte) = table.raw_ctrl_data.first_mut() {
+                *byte |= 1;
+            }
         }
     }
     if adjacent {
@@ -123,6 +128,24 @@ fn text(editor: &NativeEditor) -> String {
         .text
 }
 
+/// 저장하고 다시 열기를 두 번 되풀이한 뒤 `start`에 커서를 둔 편집기.
+fn reopened(
+    editor: &mut NativeEditor,
+    format: NativeSaveFormat,
+    start: &NativeTextPosition,
+) -> NativeEditor {
+    let again = |editor: &mut NativeEditor| {
+        let saved = editor.prepare_save(format).unwrap();
+        let core = DocumentCore::from_bytes(saved.bytes()).unwrap();
+        let selection = NativeTextSelection {
+            anchor: start.clone(),
+            focus: start.clone(),
+        };
+        NativeEditor::new(NativeDocumentSession::from_core(core), selection).unwrap()
+    };
+    again(&mut again(editor))
+}
+
 #[test]
 fn body_and_nested_cell_typing_ime_and_delete_preserve_the_same_object_boundary() {
     for nested in [false, true] {
@@ -159,6 +182,15 @@ fn body_and_nested_cell_typing_ime_and_delete_preserve_the_same_object_boundary(
             .replace_selection(editor.session().revision(), "😀나")
             .unwrap();
         assert_eq!(text(&editor), "😀나");
+        let mut start = after_object.focus.clone();
+        (start.scalar_offset, start.inline_affinity) = (0, 0);
+        for format in [NativeSaveFormat::Hwp, NativeSaveFormat::Hwpx] {
+            let mut saved = reopened(&mut editor, format, &start);
+            assert_eq!(text(&saved), "앞", "{format:?}");
+            right(&mut saved);
+            right(&mut saved);
+            assert_eq!(text(&saved), "😀나", "{format:?}");
+        }
         left(&mut editor);
         left(&mut editor);
         assert_eq!(editor.selection().focus.scalar_offset, 1);
@@ -200,10 +232,41 @@ fn adjacent_inline_slots_keep_a_distinct_gap_for_text_and_selection() {
     assert_eq!(editor.selection().focus.inline_affinity, 1);
 }
 
+/// 텍스트 클립보드에 담지 못하는 표는 잘라내기에서도 보존한다.
+#[test]
+fn cutting_inline_table_alone_or_with_text_cannot_lose_it() {
+    for prefix in ["", "앞"] {
+        let mut editor = fixture(false, false);
+        let anchor = editor.selection().anchor.clone();
+        if !prefix.is_empty() {
+            editor.replace_selection(0, prefix).unwrap();
+        }
+        right(&mut editor);
+        let revision = editor.session().revision();
+        let focus = editor.selection().focus.clone();
+        assert_eq!(focus.inline_affinity, 1);
+        let selection = NativeTextSelection { anchor, focus };
+        editor.set_selection(revision, selection.clone()).unwrap();
+        assert!(matches!(
+            editor.copy_selection(revision),
+            Err(NativeHostError::Unsupported(_))
+        ));
+        assert!(matches!(
+            editor.cut_selection(revision),
+            Err(NativeHostError::Unsupported(_))
+        ));
+        assert_eq!(editor.session().revision(), revision);
+        assert_eq!(editor.selection(), &selection);
+        let para = &editor.session().document().document().sections[0].paragraphs
+            [selection.anchor.paragraph as usize];
+        assert_eq!(para.text, prefix);
+        assert!(para.controls.iter().any(|c| matches!(c, Control::Table(_))));
+    }
+}
+
 #[test]
 fn hwp_save_preserves_all_three_caret_positions_around_adjacent_inline_tables() {
     use rhwp::model::control::CTRL_CHAR_CODE_UNITS;
-    use rhwp::native_host::save::NativeSaveFormat;
 
     let mut editor = fixture(false, true);
     let paragraph = editor.selection().focus.paragraph;
