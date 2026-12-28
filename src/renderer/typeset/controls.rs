@@ -671,13 +671,25 @@ pub(super) fn place_table_host_shape_with_storage<S: crate::storage::Storage>(
         flow.tac_separate_line_h = None;
     }
     // [#8462] 문단 위끝에서 용지 밖에 놓인 비-TAC 개체는 이 쪽 본문 흐름을 밀지 않는다.
-    let offpage_top = (matches!(ctrl, Control::Shape(_)) && flow.non_tac_pushdown_h.is_some())
+    let unpushed_top = (matches!(ctrl, Control::Shape(_)) && flow.non_tac_pushdown_h.is_some())
         .then(|| shape_flow::para_offset_top_px(ctrl, dpi))
         .flatten()
-        .filter(|top| para_start_height + top >= st.available_height());
+        .filter(|top| para_start_height + top >= st.available_height())
+        // 겹침을 허용한 개체가 앞 표의 띠 안에 있을 때도 원점은 문단 위끝이고 흐름은 그대로다.
+        .or_else(|| {
+            shape_flow::overlapped_by_placed_table_top_px(
+                ctrl,
+                para_idx,
+                para,
+                ctrl_idx,
+                &st.current_items,
+                flow.non_tac_pushdown_h?,
+                dpi,
+            )
+        });
     // [#8491] 자기 저장 줄들 아래에서 시작하는 개체는 자기 줄을 밀지 않고
     // 개체 띠를 뒤 문단의 배제 영역으로 남긴다.
-    let below_own_lines = if offpage_top.is_none() {
+    let below_own_lines = if unpushed_top.is_none() {
         flow.non_tac_pushdown_h
             .and_then(|height| {
                 shape_flow::below_own_lines_top_px(ctrl, para, dpi).map(|top| (top, height))
@@ -686,7 +698,7 @@ pub(super) fn place_table_host_shape_with_storage<S: crate::storage::Storage>(
     } else {
         None
     };
-    if offpage_top.is_some() || below_own_lines.is_some() {
+    if unpushed_top.is_some() || below_own_lines.is_some() {
         flow.non_tac_pushdown_h = None;
     }
     if st.defer_table_host_ole_to_next_column(para_idx, ctrl_idx, ctrl, dpi) {
@@ -738,7 +750,15 @@ pub(super) fn place_table_host_shape_with_storage<S: crate::storage::Storage>(
     }
     // [#8435] 앞 TAC 줄 뒤 줄을 밀어낸 개체의 원점은 저장 사다리의 앵커 줄 자리다.
     // TAC 줄의 흐름 전진은 마지막 줄 간격을 쓸 수 있어 그 자리와 다를 수 있다.
+    // 떠나는 쪽에 남긴 개체의 앵커 줄은 앞 줄 바로 뒤에 놓일 줄이다. 세로 오프셋도 거기서
+    // 잰다(문서 이슈 #81 2쪽: 표 줄 끝 + 오프셋 262 = 한/글의 로고 글상자 위끝).
     let pushed_anchor_origin = match ctrl {
+        Control::Shape(shape)
+            if spills_to_leaving_page
+                && shape.common().vert_align == crate::model::shape::VertAlign::Top =>
+        {
+            Some(st.current_height)
+        }
         Control::Shape(shape) => {
             let common = shape.common();
             crate::renderer::layout::stored_pushed_anchor_line_offset_hu(
@@ -752,7 +772,7 @@ pub(super) fn place_table_host_shape_with_storage<S: crate::storage::Storage>(
         }
         _ => None,
     };
-    let accepted_frame = if let Some(top) = offpage_top {
+    let accepted_frame = if let Some(top) = unpushed_top {
         Some(shape_flow::offpage_shape_frame(
             para_start_height,
             top,

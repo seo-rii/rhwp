@@ -167,6 +167,15 @@ pub(super) fn inline_tab_type(ext: &[u16; 7]) -> u8 {
     ((ext[2] >> 8) & 0xFF) as u8
 }
 
+/// 저장 줄이 전진을 확정한 채움 오른쪽 탭인가. 이 탭 뒤 내용의 시작은 탭 정지가 아니라
+/// 저장 전진이 정한다(`inline_right_tab::text_start`).
+pub(super) fn tab_ext_is_stored_right_leader(ext: &[u16; 7]) -> bool {
+    ext[2] >> 8 == 2
+        && ext[2] & 0xff != 0
+        && (ext[0] != 0 || ext[1] != 0)
+        && !crate::model::paragraph::tab_ext_is_placeholder(ext)
+}
+
 /// 현재 절대 위치에서 다음 탭 정지를 찾는다.
 ///
 /// Returns (position, tab_type, fill_type).
@@ -2678,15 +2687,19 @@ fn measure_scalar_advance<'a>(
         // en dash를 한컴바탕으로 인쇄했다. 원본 프로그램이 확인된 슬롯은 보존한다.
         let dash_supplier = (c == '\u{2013}'
             && sinmyeongjo_symbol
-            && (style.hangul2024_layout || style.modern_hft_triangle_advance)
-            && style.bold
-            && !style.glyph_fallback_advance_explicit
-            && !style
-                .native_otf_metrics
-                .as_ref()
-                .is_some_and(|font| font.primary_has_glyph(c) == Some(true)))
-        .then(|| font_metrics_data::find_metric_decision("Haansoft Batang", false, false))
-        .flatten();
+            && ((style.bold
+                && (style.hangul2024_layout || style.modern_hft_triangle_advance)
+                && !style.glyph_fallback_advance_explicit
+                && !style
+                    .native_otf_metrics
+                    .as_ref()
+                    .is_some_and(|font| font.primary_has_glyph(c) == Some(true)))
+                // 기호 슬롯을 한컴바탕이 공급한다고 선언한 2020 인쇄 환경은 U+2027 처럼
+                // 보통체 en dash 도 그 프로그램으로 그리고 441/1024em 전진한다
+                // (지방공기업 사업별예산제도 보고서 8·183·185쪽, 14.08px 칸에서 6.05px).
+                || (supplied_batang && !style.hangul2024_layout && !style.bold)))
+            .then(|| font_metrics_data::find_metric_decision("Haansoft Batang", false, false))
+            .flatten();
         // HFT 한양신명조에는 U+00AD가 없다. 농촌행정 13쪽의 2020 인쇄본은
         // 본문 리터럴만 한컴바탕으로 공급하며 줄 끝 제어는 별도로 처리한다.
         let literal_hyphen_supplier = (c == '\u{00AD}'
@@ -2723,6 +2736,9 @@ fn measure_scalar_advance<'a>(
         let saved_round_marker_em = (sinmyeongjo_symbol
             && round_marker
             && style.preserve_hwp2007_hft_round_marker
+            // 본문에 붙인 표지와 달리 뒤에 띄어쓰기가 있는 독립 기호는
+            // 2020 인쇄의 한컴바탕 반각 폭을 따른다(기호와 공백 합계 한 칸).
+            && chars.get(i + 1) != Some(&' ')
             && style.letter_spacing < 0.0)
             .then_some(1.0);
         let hangul2024_square_em = if style.hangul2024_layout {
@@ -3674,12 +3690,12 @@ fn measure_scalar_advance<'a>(
     }
     // 공백 최소값은 원 글자/자간의 측정 뒤에 소비하는 별도 공백 예산이다.
     // 글자 자간의 최소 전진 방어를 다시 걸어 공백을 되늘리지 않는다.
-    if c == ' ' {
-        if let Some(compression) = &style.space_compression {
+    if let Some(compression) = &style.space_compression {
+        if c == ' ' || compression.every_glyph {
             let reduction = compression.reduction_at(i);
             final_width_px -= reduction;
             without_bold_tracking_px -= reduction;
-            debug_assert!(final_width_px >= 0.0);
+            debug_assert!(final_width_px >= 0.0 || compression.every_glyph);
         }
     }
     CharWidthDecision {

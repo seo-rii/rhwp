@@ -65,6 +65,37 @@ fn whole_flow_offset_frame(table: &crate::model::table::Table, dpi: f64) -> f64 
         )
 }
 
+/// 문단 기준 자리차지 표와 보이는 글이 함께 있는 문단에서, 글줄 안에 놓이는 글자처럼 취급한 표인가.
+///
+/// 이런 표는 글줄이 소유한다. 자리차지 표와 같은 차례로 따로 놓으면 먼저 놓인 자리차지 표 때문에
+/// 첫 표가 아니게 되어, 표가 든 줄까지의 글을 아무도 내보내지 않는다(#10916). 줄이 하나뿐인 문단은
+/// 표 줄과 글줄이 같아 기존 배치가 이미 그 줄을 내보낸다. 쪽 나눔과 그리기가 함께 쓴다. 두 판정이
+/// 어긋나면 표를 두 번 그리거나 그리지 않는다.
+pub(crate) fn table_rides_float_host_text(
+    para: &Paragraph,
+    table: &Table,
+    line_count: usize,
+    column_width: i32,
+    styles: &crate::renderer::style_resolver::ResolvedStyleSet,
+) -> bool {
+    table.common.treat_as_char
+        && line_count > 1
+        && super::super::para_has_non_whitespace_text(para)
+        && para.controls.iter().any(
+            |control| matches!(control, Control::Table(float) if is_para_topbottom_float(&float.common)),
+        )
+        && crate::renderer::height_measurer::is_tac_table_inline_in_styled_para(
+            table,
+            para.line_segs
+                .first()
+                .map(|line| line.segment_width)
+                .filter(|&width| width > 0)
+                .unwrap_or(column_width),
+            para,
+            Some(styles),
+        )
+}
+
 pub(in crate::renderer::typeset) struct ControlPlacementOrder {
     pub ctrl_order: Vec<usize>,
     pub first_placed_table: Option<usize>,
@@ -830,6 +861,9 @@ pub(in crate::renderer::typeset) fn for_paragraph_with_storage<S: crate::storage
             }
         }
     }
+    // 자리차지 표 때문에 블록 경로에 들어와도, 글과 줄을 나누는 표의 소유자는
+    // 글줄이다. 이 표까지 독립 항목으로 내보내면 뒤 본문이 표 줄 다음부터 시작한다.
+    ctrl_order.retain(|&i| !crate::renderer::height_measurer::shares_host_text_line(para, i));
     // is_first_table/is_last_table 는 배열순서가 아닌 "놓이는 순서(ctrl_order)"
     // 기준으로 잡아, pre/post 텍스트와 spacing 이 실제 배치 첫/마지막 표에 붙도록 한다.
     // 쪽·종이 기준 비-TAC 표는 host 줄 흐름 밖에 놓여 표 앞 줄을 소유하지 않는다.

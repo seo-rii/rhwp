@@ -3193,6 +3193,56 @@ fn stored_vpos_rewinds_below_bottom(prev_line: Option<(i32, i32)>, para: &Paragr
     prev_line.is_some_and(|(_, bottom)| nv < bottom && bottom > 5000)
 }
 
+/// 자리차지 개체를 품은 문단 뒤의 문단이 저장본에서 새 쪽 맨 위에 있는가.
+///
+/// 문단 기준 자리차지 개체를 품은 문단도 자기 줄을 가지므로, 같은 단이면 다음 문단의 첫 줄은
+/// 그 줄의 아래끝 뒤에서 시작한다. 다시 0에서 시작한 줄은 새 쪽의 첫 줄이다. 앞 줄도 쪽 맨 위에
+/// 있으면 줄 위치가 되돌아가지 않고 줄 아래끝도 하한 `5000`을 넘지 못하므로 개체의 아래끝으로 잰다
+/// (문서 이슈 #1168: 한 쪽 크기 그림을 품은 줄 vpos 0 뒤의 제목 줄도 vpos 0).
+///
+/// 0이 아닌 자리로 되돌아간 줄은 여러 쪽에 걸친 표의 나머지 조각 아래에 이어진 줄이므로
+/// (`issue8493`, `issue8501`) 이 문단 앞에서 쪽을 나눌 근거가 아니다.
+fn stored_vpos_restarts_after_topbottom_float(
+    previous: Option<&Paragraph>,
+    para: &Paragraph,
+) -> bool {
+    let Some(previous) =
+        previous.filter(|p| !p.stored_text_partition_is_dirty() && !p.cell_format_vpos_dirty)
+    else {
+        return false;
+    };
+    let stored = |s: &&LineSeg| !is_synthetic_line_seg(s);
+    let Some(line) = previous.line_segs.iter().rev().find(stored) else {
+        return false;
+    };
+    let starts_page = para
+        .line_segs
+        .iter()
+        .find(stored)
+        .is_some_and(|next| next.vertical_pos == 0);
+    starts_page
+        && previous
+            .controls
+            .iter()
+            .filter_map(|control| match control {
+                Control::Table(t) => Some(&t.common),
+                Control::Picture(p) => Some(&p.common),
+                Control::Shape(s) => Some(s.common()),
+                _ => None,
+            })
+            .filter(|c| {
+                !c.treat_as_char
+                    && matches!(c.vert_rel_to, crate::model::shape::VertRelTo::Para)
+                    && matches!(c.text_wrap, crate::model::shape::TextWrap::TopAndBottom)
+            })
+            .any(|c| {
+                i64::from(line.vertical_pos)
+                    + i64::from(c.vertical_offset as i32)
+                    + i64::from(c.height)
+                    > 5000
+            })
+}
+
 /// 저장 줄이 쪽 하단까지 찬 직후 `vpos=0`으로 시작하는 문단은 다음 쪽 소유다.
 ///
 /// 일반 되감김 판정은 직전 줄의 *시작* `vpos > 5000`을 요구한다. 거의 한 쪽 높이인
@@ -3719,6 +3769,7 @@ pub(crate) struct DumpFormattedParagraphHeight {
 crate::storage::clone_copy!(DumpFormattedParagraphHeight);
 
 mod controls;
+pub(crate) use controls::order::table_rides_float_host_text;
 #[path = "typeset/inline_flow.rs"]
 mod inline_flow;
 mod notes;
@@ -5441,8 +5492,8 @@ impl TypesetEngine {
             table_height
         };
         let available = st.available_height();
-        let fits_after_overlay_shapes =
-            st.current_column_has_only_overlay_shapes() && table_height <= available + 12.0;
+        let fits_after_overlay_shapes = st.current_column_is_unspent()
+            || (st.current_column_has_only_overlay_shapes() && table_height <= available + 12.0);
         let tac_trailing_spacing_for_fit = if hwpx_rowbreak_tac_missing_owned_line {
             (fmt.total_height - fmt.height_for_fit).max(0.0)
         } else {
@@ -6918,7 +6969,10 @@ impl TypesetEngine {
         let tac_table_count = para
             .controls
             .iter()
-            .filter(|c| matches!(c, Control::Table(t) if self.is_effective_tac_table(para, t, fmt)))
+            .filter(|c| {
+                matches!(c, Control::Table(t) if self.is_effective_tac_table(para, t, fmt)
+                    && !controls::order::table_rides_float_host_text(para, t, fmt.line_heights.len(), col_w_hu, styles))
+            })
             .count();
         let stored_owned_table_line = (!st.profile.session_edited()
             && fmt.line_heights.len() == para.line_segs.len())
@@ -7958,11 +8012,24 @@ impl TypesetEngine {
     // ========================================================
 
     /// 문단에 블록 표 컨트롤이 있는지 감지
-    fn paragraph_has_table(&self, para: &Paragraph, styles: &ResolvedStyleSet) -> bool {
+    ///
+    /// 줄 기록이 없으면 단 폭으로 잰다. 배치도 같은 폭으로 재므로, 폭을 0으로 두면 배치가 글줄에 둘
+    /// 표를 여기서만 블록으로 보아 표 줄의 글을 내보내지 않는다.
+    fn paragraph_has_table(
+        &self,
+        para: &Paragraph,
+        styles: &ResolvedStyleSet,
+        column_width: i32,
+    ) -> bool {
         use crate::renderer::height_measurer::{
             is_tac_table_inline_in_styled_para, stored_line_shares_visible_text,
         };
-        let seg_width = para.line_segs.first().map(|s| s.segment_width).unwrap_or(0);
+        let seg_width = para
+            .line_segs
+            .first()
+            .map(|s| s.segment_width)
+            .filter(|&width| width > 0)
+            .unwrap_or(column_width);
         // 인라인 TAC 표 줄 옆의 글 앞·뒤 장식 표는 블록 표 문단의 근거가 아니다.
         // 글자처럼 취급 표가 보이는 글과 저장 줄 하나를 나눠 쓰면 `flowWithText` 가 거짓이라
         // attr 비트가 비어 있어도 글줄 안의 표다. 배치·그리기는 이미 이 증거로 한 줄에 놓으므로

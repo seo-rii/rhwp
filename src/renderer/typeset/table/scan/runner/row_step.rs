@@ -522,8 +522,23 @@ impl TypesetEngine {
                     // 병합 칸까지 모두 들어가면 다음 행에는 병합 영역만 이어진다.
                     // 이때는 다음 쪽에 재시작할 글줄 자체가 없다.
                     // 첫 조각은 호스트의 저장 프레임과 후속 문단이 행 경계를
-                    // 결정하므로 본문 잔여만으로 그 경계를 바꾸지 않는다.
-                    let complete_source_row = is_continuation
+                    // 결정하므로 본문 잔여만으로 그 경계를 바꾸지 않는다. 나뉜 표의 저장
+                    // 높이는 첫 조각 상자이므로, 남은 공간까지 채운 높이가 그 상자와 같으면
+                    // 한/글이 이 행 안에서 첫 조각을 닫은 것이다(한/글 2020: 해양영재 보고서
+                    // 146쪽 23×3 표 25187HU = 행 0~8 272.6px + 행 9 앞부분 63.3px).
+                    let closes_stored_first_frame = !is_continuation
+                        && cursor_row == 0
+                        && (st.profile.hwp5_stored_pagination_layout()
+                            || st.profile.hwpx_stored_layout())
+                        && !st.profile.session_edited()
+                        && !self.render_normalization.table_text_reflowed(table)
+                        && i32::try_from(table.common.height).is_ok_and(|height| {
+                            (crate::renderer::hwpunit_to_px(height, self.dpi)
+                                - (consumed + cs_before + rest))
+                                .abs()
+                                <= crate::renderer::hwpunit_to_px(2, self.dpi)
+                        });
+                    let complete_source_row = (is_continuation || closes_stored_first_frame)
                         && !span_records_page_reset
                         && ordinary_fit
                         && probe.fully_consumed
@@ -585,8 +600,23 @@ impl TypesetEngine {
                     crate::renderer::float_placement::rowbreak_fragment_bottom_inset_hu(table),
                     self.dpi,
                 );
+            // 글자도 개체도 없는 빈 간격 행은 행 안을 가를 자리가 없어 온전한 행이어도 닫는 선으로
+            // 수용을 정한다(한/글 2020: 새터민 보고서 116쪽 270×6 표 — 빈 행 382HU 가 본문
+            // 아래에는 2HU 를 남기고 들지만 117쪽 첫머리로 간다. 앞 행을 96HU 줄여도 넘어가고
+            // 106HU 줄이면 116쪽에 남는다. 같은 표에 `noAdjust` 만 켜면 줄이지 않아도 남는다).
+            // 근거가 이어받은 조각이라 첫 조각은 종전 판정을 따른다. 첫 조각의 예산은 앵커 줄 높이를 따로
+            // 덜어 닫는 선을 여기서 셈할 수 없다(한/글 2020: public-rowbreak 60×2 표의 첫 조각은
+            // 50행을 모두 받는다).
+            let blank_spacer_row = is_continuation
+                && r > cursor_row
+                && !rowspan_touched[r]
+                && matches!(
+                    table.common.text_wrap,
+                    crate::model::shape::TextWrap::TopAndBottom
+                )
+                && Self::row_has_no_text_or_controls(table, r);
             let avail_for_rows = if r + 1 < row_count
-                && !row_start_cut.is_empty()
+                && (!row_start_cut.is_empty() || blank_spacer_row)
                 && mt.allows_row_break_split()
                 && !table.common.treat_as_char
                 && (st.profile.hwp5_stored_pagination_layout() || st.profile.hwpx_stored_layout())
@@ -1416,10 +1446,9 @@ impl TypesetEngine {
                     // 내용에 더하면 실제로 어느 칸도 차지하지 않는 높이가 된다(#10235
                     // LIPS 공고 19쪽: 내용 칸 여백 141+141HU · 제목 칸 283+283HU).
                     && layout_engine.row_content_fits_page_rest(
-                        layout_engine.row_cut_content_height(
+                        layout_engine.page_rest_row_content_height(
                             table,
                             r,
-                            row_start_cut,
                             &res.end_cut,
                             styles,
                         ),

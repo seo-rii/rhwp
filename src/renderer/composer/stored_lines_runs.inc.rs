@@ -225,7 +225,13 @@ fn try_compose_lines<S: crate::storage::Storage>(
                         && (0..para.controls.len()).any(|ci| {
                             stored_owned_tac_line(para, ci)
                                 .is_some_and(|(owner, _)| owner == line_idx)
-                        })))
+                        }))
+                    // 글자와 한 줄에 놓인 표를 그 저장 줄이 모두 품으면 표만의 줄은 없다.
+                    // 줄 끝 개행 뒤에 표 줄을 따로 만들면 빈 줄이 하나 늘어난다(문서 이슈 #359).
+                    || (post_text.is_empty()
+                        && crate::renderer::float_placement::stored_text_lines_hold_inline_tables(
+                            para,
+                        )))
                 // The first stored row also owns its terminating break.
                 // Requiring a previous row creates an extra empty row before
                 // the already stored next table row (#7165).
@@ -308,11 +314,10 @@ fn try_compose_lines<S: crate::storage::Storage>(
             let line_chars: Vec<char> = storage.collect(line_text.chars())?;
             let mut segment_start = 0usize;
 
-            let corrected_lh = if has_tac
-                && line_seg.text_height > 0
-                && line_seg.text_height < line_seg.line_height / 3
+            let corrected_lh = if let Some(text_height) =
+                tac_guide_line_height(line_seg).filter(|_| has_tac)
             {
-                line_seg.text_height
+                text_height
             } else {
                 // 글자 테두리 등으로 텍스트 점유 높이가 명목 줄 높이를 넘을 수
                 // 있다. 한컴 저장 줄(1000/1056/632)은 1688HU씩 전진한다.
@@ -899,7 +904,11 @@ pub(crate) fn composed_tac_line_assignment_with_storage<S: crate::storage::Stora
             .enumerate()
             .any(|(i, (line, seg))| {
                 (seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0) != computed_rows
-                    || line.line_height != stored_line_box_height(seg)
+                    || (line.line_height != stored_line_box_height(seg)
+                        // 구성이 글자 높이로 줄인 안내 줄도 같은 저장 줄이다. 여기서 버리면
+                        // 다음 줄의 그림이 안내 줄에 실려 줄 위로 밀려 그려진다.
+                        && !(empty_control_stream
+                            && tac_guide_line_height(seg) == Some(line.line_height)))
                     || line.segment_width != seg.segment_width
                     || line.char_start
                         != para
