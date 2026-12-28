@@ -12,10 +12,6 @@ use rhwp::renderer::pagination::Paginator;
 use rhwp::renderer::render_tree::{BoundingBox, PageRenderTree, RenderNode, RenderNodeType};
 use rhwp::renderer::style_resolver::resolve_styles;
 
-fn layout(parts: &[&str]) -> PageRenderTree {
-    layout_with_tab(parts, rhwp::model::paragraph::TAB_EXT_PLACEHOLDER)
-}
-
 fn layout_with_tab(parts: &[&str], tab: [u16; 7]) -> PageRenderTree {
     let mut info = DocInfo::default();
     // 글자 모양 번호만 바꿔 런 경계를 만들고 모든 런은 17 px로 잰다.
@@ -113,22 +109,29 @@ fn run_box(node: &RenderNode, text: &str) -> Option<BoundingBox> {
 
 #[test]
 fn centered_tab_keeps_leading_space_across_runs() {
-    for number in ["1", "16"] {
-        let plain = layout(&["목차\t", number]);
-        let combined = layout(&["목차\t ", number]);
-        let split = layout(&["목차\t", " ", number]);
-        let digits = run_box(&plain.root, number).expect("공백 없는 쪽번호");
-        let space = run_box(&split.root, " ").expect("독립 공백 런");
-        assert!(space.width > 0.0 && digits.width > 0.0);
-        assert!((digits.x + digits.width / 2.0 - 300.0).abs() < 0.001);
-        let expected = 300.0 + (space.width - digits.width) / 2.0;
-        for tree in [&combined, &split] {
-            let placed = run_box(&tree.root, number).expect("공백 뒤의 쪽번호");
-            assert!(
-                (placed.x - expected).abs() < 0.001,
-                "쪽번호 {number}의 x={} (예상 {expected})",
-                placed.x
-            );
+    // #10507. 저장 전진이 0인 탭은 리더의 유무와 무관하게 정지에서 위치를 계산한다.
+    for tab in [
+        rhwp::model::paragraph::TAB_EXT_PLACEHOLDER,
+        [0, 0, 0x0303, 0, 0, 0, 9],
+    ] {
+        let layout = |parts: &[&str]| layout_with_tab(parts, tab);
+        for number in ["1", "16"] {
+            let plain = layout(&["목차\t", number]);
+            let combined = layout(&["목차\t ", number]);
+            let split = layout(&["목차\t", " ", number]);
+            let digits = run_box(&plain.root, number).expect("공백 없는 쪽번호");
+            let space = run_box(&split.root, " ").expect("독립 공백 런");
+            assert!(space.width > 0.0 && digits.width > 0.0);
+            assert!((digits.x + digits.width / 2.0 - 300.0).abs() < 0.001);
+            let expected = 300.0 + (space.width - digits.width) / 2.0;
+            for tree in [&combined, &split] {
+                let placed = run_box(&tree.root, number).expect("공백 뒤의 쪽번호");
+                assert!(
+                    (placed.x - expected).abs() < 0.001,
+                    "쪽번호 {number}의 x={} (예상 {expected})",
+                    placed.x
+                );
+            }
         }
     }
 }
