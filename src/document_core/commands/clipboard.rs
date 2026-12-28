@@ -1898,24 +1898,12 @@ impl DocumentCore {
                 if para.text.len() > max_output_bytes {
                     return Err(limit());
                 }
-                let text = self.paragraph_to_html(para, None, None);
-                if text.is_empty()
-                    && !para
-                        .controls
-                        .iter()
-                        .any(|control| matches!(control, Control::Table(_) | Control::Picture(_)))
-                {
+                // 선택 영역 복사와 같은 위치 계산으로 문장 중간의 그림과 표를 보존한다.
+                let text = self.body_paragraph_to_html(para, None, None);
+                if text.is_empty() {
                     append("<p style=\"margin:0\">&nbsp;</p>\n")?;
                 } else {
                     append(&text)?;
-                }
-                for control in &para.controls {
-                    if !is_active() {
-                        return Ok(None);
-                    }
-                    if !matches!(control, Control::SectionDef(_) | Control::ColumnDef(_)) {
-                        append(&self.control_to_html(control, 0))?;
-                    }
                 }
             }
         }
@@ -2104,7 +2092,7 @@ impl DocumentCore {
         for (range_start, range_end, char_shape_id) in &style_ranges {
             let segment: String = chars[*range_start..*range_end]
                 .iter()
-                .filter(|c| !c.is_control() || **c == '\t')
+                .filter(|c| !c.is_control() || matches!(**c, '\t' | '\n'))
                 .collect();
 
             if segment.is_empty() {
@@ -2115,7 +2103,7 @@ impl DocumentCore {
             html.push_str(&format!(
                 "<span style=\"{}\">{}</span>",
                 css,
-                clipboard_escape_html(&segment)
+                clipboard_escape_html(&segment).replace('\n', "<br>")
             ));
         }
 
@@ -3298,5 +3286,31 @@ mod cell_control_export_tests {
             html.contains("깊이 상한"),
             "깊이 상한에 걸리면 생략 사실을 주석으로 남겨야 함. 실제 HTML: {html}"
         );
+    }
+}
+
+#[cfg(test)]
+mod markup_tests {
+    use crate::document_core::DocumentCore;
+
+    #[test]
+    fn full_html_preserves_breaks_escapes_text_and_obeys_limits() {
+        let mut core = DocumentCore::new_empty();
+        core.create_blank_document_native().unwrap();
+        core.insert_text_native(0, 0, 0, "앞X<뒤").unwrap();
+        core.document.sections[0].paragraphs[0].text = "앞\n<뒤".into();
+        let html = core
+            .export_document_markup(false, 65536, || true)
+            .unwrap()
+            .unwrap();
+        let text = std::str::from_utf8(&html).unwrap();
+        assert!(text.contains("앞<br>&lt;뒤"), "{text}");
+        assert!(core
+            .export_document_markup(false, html.len() - 1, || true)
+            .is_err());
+        assert!(core
+            .export_document_markup(false, html.len(), || false)
+            .unwrap()
+            .is_none());
     }
 }
