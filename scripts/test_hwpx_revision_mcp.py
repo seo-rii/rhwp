@@ -588,11 +588,33 @@ class Revisions(unittest.TestCase):
             for n in before.keys()-{"ViewText/Section0","BodyText/Section0","DocInfo"}:
                 self.assertEqual(before[n],edited[n])
 
+    def assert_binary_paragraph_edit(self, before, after, old, new, level=0, styles=None):
+        # The fixture carries a saved line only in ViewText. All records
+        # outside the edited paragraph must be byte-exact in both streams.
+        previous = list(hwp_records(zlib.decompress(before, -15)))
+        current = list(hwp_records(zlib.decompress(after, -15)))
+        index = previous.index((67, level+1, (old+"\r").encode("utf-16-le")))
+        tag, depth, original = previous[index-1]
+        self.assertEqual((tag, depth), (66, level))
+        self.assertEqual(previous[index+1][:2], (68, level+1))
+        header = bytearray(original)
+        text = (new+"\r").encode("utf-16-le")
+        units = len(text)//2 | (int.from_bytes(original[:4], "little") & 0x80000000)
+        struct.pack_into("<I",header,0,units)
+        struct.pack_into("<H",header,16,0)
+        expected = [(66,level,bytes(header))]
+        if new:
+            expected.append((67,level+1,text))
+        expected.append(previous[index+1] if styles is None else (68,level+1,styles))
+        end = index+2
+        if previous[end][:2] == (69,level+1):
+            end += 1
+        self.assertEqual(current, previous[:index-1]+expected+previous[end:])
+
     @unittest.skipUnless(os.environ.get("RHWP_BIN"), "Binary projection test requires the native CLI")
     def test_preserve_binary_manual_edit_without_changing_author_or_revision_streams(self):
         source = REAL.parents[3]/"samples/issue5169_viewtext_changetracking.hwp"
         before, after = self.root/"before.hwpx", self.root/"after.hwpx"
-        out = self.root/"manual.hwp"
         subprocess.run([os.environ["RHWP_BIN"],"export-hwpx",source,before],capture_output=True,check=True)
         untouched = self.root/"untouched.hwp"
         check = reply({"method":"tools/call","params":{"name":"hwp_preserve_revision_text_edits","arguments":{
@@ -611,23 +633,21 @@ class Revisions(unittest.TestCase):
                         # Studio refreshes cached line positions in unchanged paragraphs too.
                         data=data.replace(b'vertpos="6840"',b'vertpos="6841"')
                     dst.writestr(item,data)
-        edit("1. 연구의 필요성 및 목적","1. 조사의 필요성 및 목적")
-        args={"path":str(source),"before":str(before),"after":str(after),"output":str(out),
-              "expectedSha256":hashlib.sha256(source.read_bytes()).hexdigest()}
-        result=reply({"method":"tools/call","params":{"name":"hwp_preserve_revision_text_edits","arguments":args}})
-        self.assertFalse(result.get("isError"),result)
-        self.assertEqual(json.loads(result["content"][0]["text"])["remaining"],229)
-        original, modified = compound_streams(source),compound_streams(out)
-        self.assertEqual({n for n in original if original[n]!=modified[n]},{"BodyText/Section0","ViewText/Section0"})
-        for name in ("BodyText/Section0","ViewText/Section0"):
-            old=list(hwp_records(zlib.decompress(original[name],-15)))
-            new=list(hwp_records(zlib.decompress(modified[name],-15)))
-            self.assertEqual(len(old),len(new))
-            changed=[(a,b) for a,b in zip(old,new) if a!=b]
-            self.assertEqual(len(changed),1)
-            a,b=changed[0]
-            self.assertEqual(a[:2],b[:2])
-            self.assertEqual(b[2],a[2].replace("연구".encode("utf-16-le"),"조사".encode("utf-16-le")))
+        old = "1. 연구의 필요성 및 목적"
+        original = compound_streams(source)
+        for index, new in enumerate(("1. 조사의 필요성 및 목적", "", "줄 바꿈이 필요한 연구 목적 " * 12)):
+            with self.subTest(replacement=index):
+                out = self.root/f"manual-{index}.hwp"
+                edit(old,new)
+                args={"path":str(source),"before":str(before),"after":str(after),"output":str(out),
+                      "expectedSha256":hashlib.sha256(source.read_bytes()).hexdigest()}
+                result=reply({"method":"tools/call","params":{"name":"hwp_preserve_revision_text_edits","arguments":args}})
+                self.assertFalse(result.get("isError"),result)
+                self.assertEqual(json.loads(result["content"][0]["text"])["remaining"],229)
+                modified = compound_streams(out)
+                self.assertEqual({n for n in original if original[n]!=modified[n]},{"BodyText/Section0","ViewText/Section0"})
+                for name in ("BodyText/Section0","ViewText/Section0"):
+                    self.assert_binary_paragraph_edit(original[name],modified[name],old,new)
 
     @unittest.skipUnless(os.environ.get("RHWP_BIN"), "The binary run projection needs the native CLI")
     def test_preserve_binary_formatted_text_and_move_run_boundaries_in_both_views(self):
@@ -654,15 +674,8 @@ class Revisions(unittest.TestCase):
         orig, edited = compound_streams(source), compound_streams(out)
         self.assertEqual({name for name in orig if orig[name] != edited[name]},{"ViewText/Section0","BodyText/Section0"})
         for name in ("ViewText/Section0","BodyText/Section0"):
-            records = lambda stream: list(hwp_records(zlib.decompress(stream,-15)))
-            prev, after = records(orig[name]), records(edited[name])
-            self.assertEqual(len(prev),len(after))
-            changes = [(a,b) for a,b in zip(prev,after) if a != b]
-            self.assertEqual([a[0] for a,b in changes],[66,67,68])
-            header, text, shapes = [(a[2],b[2]) for a,b in changes]
-            self.assertEqual(header[0][4:],header[1][4:])
-            self.assertEqual(text[1],text[0][:-2]+"😀 ".encode("utf-16-le")+text[0][-2:])
-            self.assertEqual(list(struct.iter_unpack("<II",shapes[1])),[(0,62),(16,48)])
+            self.assert_binary_paragraph_edit(orig[name], edited[name], "참여인력 개인별 이력사항",
+                                              "참여인력 개인별 이력사항😀 ", styles=struct.pack("<IIII",0,62,16,48))
 
     @unittest.skipUnless(os.environ.get("RHWP_BIN"), "The binary run projection needs the native CLI")
     def test_preserve_two_populated_character_runs_and_verify_native_style_ids(self):
@@ -723,11 +736,7 @@ class Revisions(unittest.TestCase):
             if name not in ("BodyText/Section0","ViewText/Section0"):
                 self.assertEqual(original[name],edited[name])
                 continue
-            old=list(hwp_records(zlib.decompress(original[name],-15)))
-            new=list(hwp_records(zlib.decompress(edited[name],-15)))
-            self.assertEqual(len(old),len(new))
-            self.assertEqual([(a,b) for a,b in zip(old,new) if a!=b],
-                [((67,3,"경제학\r".encode("utf-16-le")),(67,3,"통계학\r".encode("utf-16-le")))])
+            self.assert_binary_paragraph_edit(original[name], edited[name], "경제학", "통계학", level=2)
 
     def make_two_style_source(self, origin, source):
         # Place the fixture's existing end style on the second half of this title.

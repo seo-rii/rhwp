@@ -1451,8 +1451,14 @@ def preserve_binary_text(data,flags,section_count,stream,decode,frames,records,c
                 shapes = bytes(updated_shapes)
         replacement = (new+"\r").encode("utf-16-le")
         for original,target,fields,edits in ((view,vp,src,view_edits),(body,bp,final,body_edits)):
-            edits[target] = resize(original[target][2],len(replacement)//2)
-            edits[fields[67][0]] = replacement
+            # Text edits invalidate stored line positions in both views.
+            # The empty paragraph still counts its terminator in the header,
+            # but Hancom rejects a PARA_TEXT that contains only that terminator.
+            header = resize(original[target][2],len(replacement)//2)
+            edits[target] = header[:16] + b"\0\0" + header[18:]
+            if 69 in fields:
+                edits[fields[69][0]] = None
+            edits[fields[67][0]] = replacement if new else None
             if shapes is not None:
                 edits[fields[68][0]] = shapes
     target = {names[0]:assemble(view,view_edits), names[1]:assemble(body,body_edits)}
