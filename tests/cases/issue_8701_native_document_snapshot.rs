@@ -29,14 +29,17 @@ fn caret() -> NativeTextSelection {
     }
 }
 
-fn submit(worker: &mut NativeRuntime, command: Command) -> Result<Output, NativeRuntimeFailure> {
+fn submit(
+    worker: &mut NativeRuntime,
+    command: Command,
+) -> Result<Output, Box<NativeRuntimeFailure>> {
     let id = worker.try_submit(command).unwrap();
     let completed = worker
         .recv_timeout(Duration::from_secs(30))
         .unwrap()
         .expect("worker completion");
     assert_eq!(completed.request_id, id);
-    completed.result
+    completed.result.map_err(Box::new)
 }
 fn info(worker: &mut NativeRuntime, command: Command) -> NativeRuntimeInfo {
     let Output::Info(info) = submit(worker, command).unwrap() else {
@@ -175,6 +178,7 @@ fn two_worker_edits_commit_once_keep_save_ownership_and_survive_source_close() {
             Command::CaretRect {
                 target: fork_target,
                 position: caret().focus,
+                page: None,
             },
         )
         .unwrap()
