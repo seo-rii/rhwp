@@ -1,0 +1,13 @@
+{
+  "sha": "a6ad593fa33361687f999d193f7cad739be4b1e8",
+  "native": "48c6d19882468881004f69d1b8a347b94b34b4da9c7716dcbdb0c9222758dce0",
+  "wasm": {
+    "sha": "a6ad593fa33361687f999d193f7cad739be4b1e8",
+    "run": "52245566833",
+    "branch": "task/10958-title-121-1228",
+    "artifact": 18030262632,
+    "archive": "sha256:a536c5c79dbd977ffbcb929a1354e780f63f4d53df77257191da170c4aca0730",
+    "wasm": "b01cfce6b0f6b19e3b6784e4d1501f76067a6eddc1585b329bf85f81b5dd1da6",
+    "js": "c933b48a4d48d422388873e349fea34c64889f9d3671495afe5ebf0792526184"
+  }
+}
