@@ -333,6 +333,50 @@ fn atomic_commit_and_next_preview_keep_separate_undo_and_cancel_origins() {
 }
 
 #[test]
+fn committing_a_paragraph_break_during_preedit_can_restore_the_original_shape() {
+    use rhwp::native_host::editor::ime_edit::{
+        NativeImeEdit, NativeImeReplacement, NativeImeUtf16Range,
+    };
+    let mut live = body_editor(false);
+    let mut full = body_editor(true);
+    for ed in [&mut live, &mut full] {
+        let id = ed.begin_composition(0).unwrap().composition_id.unwrap();
+        let preview = ed.update_composition(0, id, "ㅎ").unwrap();
+        let ctx = ed.ime_edit_context(preview.revision).unwrap();
+        let outcome = ed
+            .apply_ime_edit(
+                preview.revision,
+                &ctx,
+                NativeImeEdit::Commit {
+                    replacement: NativeImeReplacement {
+                        range: NativeImeUtf16Range { start: 0, end: 1 },
+                        text: "한\n".into(),
+                    },
+                    selection: None,
+                    preedit: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            ed.session().document().document().sections[0]
+                .paragraphs
+                .len()
+                > 1
+        );
+        let undone = ed.undo(outcome.revision).unwrap();
+        assert_eq!(
+            ed.ime_edit_context(undone.revision).unwrap().context.text,
+            "ABC"
+        );
+    }
+    check_equal_save(&mut live, &mut full, NativeSaveFormat::Hwp);
+    for ed in [&mut live, &mut full] {
+        ed.redo(ed.session().revision()).unwrap();
+    }
+    check_equal_save(&mut live, &mut full, NativeSaveFormat::Hwp);
+}
+
+#[test]
 fn ime_commit_and_explicit_paragraph_split_restore_each_history_boundary() {
     use rhwp::native_host::commands::NativeEditCommand;
     use rhwp::native_host::editor::ime_edit::{
@@ -354,9 +398,10 @@ fn ime_commit_and_explicit_paragraph_split_restore_each_history_boundary() {
         let id = ed.begin_composition(0).unwrap().composition_id.unwrap();
         let preview = ed.update_composition(0, id, "ㅎ").unwrap();
         let ctx = ed.ime_edit_context(preview.revision).unwrap();
-        // 데스크톱은 조합 확정과 문단 나누기를 별도 명령으로 보낸다.
+        // 지원하지 않는 제어 문자를 거절한 뒤에도 조합 확정과 문단 나누기를
+        // 각각 실행하고 두 이력 경계를 되돌릴 수 있다.
         assert!(matches!(
-            ed.apply_ime_edit(preview.revision, &ctx, commit("한\n")),
+            ed.apply_ime_edit(preview.revision, &ctx, commit("한\u{1}")),
             Err(NativeHostError::Unsupported(_))
         ));
         assert_eq!(ed.ime_edit_context(preview.revision).unwrap(), ctx);
