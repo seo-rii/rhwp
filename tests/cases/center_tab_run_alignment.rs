@@ -46,7 +46,9 @@ fn layout(parts: &[&str]) -> PageRenderTree {
             segment_width: 31500,
             ..Default::default()
         }],
-        tab_extended: vec![[4200, 0, 0x0303, 0, 0, 0, 9]],
+        // 저장 전진(앞 두 값)이 있으면 그 값이 이긴다(#10507). 정지에서 계산하는 경로를
+        // 보려면 전진을 비워 둔다.
+        tab_extended: vec![[0, 0, 0x0303, 0, 0, 0, 9]],
         ..Default::default()
     };
     for (id, text) in parts.iter().enumerate() {
