@@ -26,16 +26,26 @@
 //! 별도 testcase에서 다시 수행하고 있었으나, #6360에서 중복 조판을 제거하고 가장
 //! 엄격한 현재 pin(162쪽, 한글 정답)을 이 sentinel 하나로 통합한다.
 
+use rhwp::diagnostics::perf_counters::thread_cell_paragraph_compositions;
 use std::fs;
 use std::path::Path;
 
 fn load_page_count(rel: &str) -> u32 {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
     let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {}", rel, e));
+    let before = thread_cell_paragraph_compositions();
     let started = std::time::Instant::now();
     let doc = rhwp::wasm_api::HwpDocument::from_bytes(&bytes).expect("parse");
     let pages = doc.page_count();
     let elapsed = started.elapsed();
+    // 저장 줄이 없는 한 글자 문단이 3만 개 넘게 반복된다. 문단 주소만으로
+    // 구분하면 52,696회, 글자·서식·유효 폭이 같은 칸을 공유하면 21,931회다.
+    // 동일 문서의 중복 조판 없이 전체 칸 문단의 절반을 상한으로 확인한다.
+    let composed = thread_cell_paragraph_compositions() - before;
+    assert!(
+        (1..=52_696 / 2).contains(&composed),
+        "issue2063: 칸 문단을 {composed}회 구성했다"
+    );
     // [#10092] 셀마다 표 전체를 다시 훑는 O(셀²) 는 완주하되 수 분이 걸린다.
     assert!(
         elapsed < std::time::Duration::from_secs(60),
@@ -57,5 +67,89 @@ fn huge_cellbreak_table_paginates_without_quadratic_blowup() {
         pages, 162,
         "issue2063/#1842/#2070: 화성시 별표2 CellBreak 표는 한글 정답과 같은 162쪽이다. \
          실측 {pages}p"
+    );
+}
+
+// 같은 칸 폭에서 글자가 바뀌거나 같은 글자에 다른 글자 모양을 적용해도 원래
+// 칸의 내용과 서식을 그린다. 자동 생성된 표를 저장 줄 없는 입력으로 다시 연다.
+#[test]
+fn repeated_cells_keep_their_own_character_and_shape() {
+    use rhwp::{
+        model::{
+            control::Control,
+            paragraph::{CharShapeRef, Paragraph},
+            table::TablePageBreak,
+        },
+        renderer::render_tree::{RenderNode, RenderNodeType},
+        DocumentCore,
+    };
+
+    fn collect(node: &RenderNode, out: &mut Vec<(usize, String, u32)>) {
+        if let RenderNodeType::TextRun(run) = &node.node_type {
+            if let Some(cell) = run.cell_context.as_ref().filter(|_| !run.text.is_empty()) {
+                out.push((
+                    cell.path[0].cell_index,
+                    run.text.clone(),
+                    run.char_shape_id.unwrap(),
+                ));
+            }
+        }
+        for child in &node.children {
+            collect(child, out);
+        }
+    }
+
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    // 한 쪽에 들어가는 표는 행을 나누기 위한 줄 구성 자체를 생략한다.
+    core.create_table_native(0, 0, 0, 96, 1).unwrap();
+    let mut doc = core.document().clone();
+    let mut large = doc.doc_info.char_shapes[0].clone();
+    large.base_size += 300;
+    let other = doc.doc_info.char_shapes.len() as u32;
+    doc.doc_info.char_shapes.push(large);
+    let table = doc.sections[0]
+        .paragraphs
+        .iter_mut()
+        .flat_map(|p| &mut p.controls)
+        .find_map(|c| match c {
+            Control::Table(t) => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    table.page_break = TablePageBreak::CellBreak;
+    table.common.treat_as_char = false;
+    let mut expected = Vec::new();
+    for (i, cell) in table.cells.iter_mut().enumerate() {
+        let (text, char_shape_id) = [("○", 0), ("나", 0), ("○", other), ("○", 0)][i % 4];
+        cell.paragraphs = vec![Paragraph {
+            text: text.into(),
+            char_count: 2,
+            char_offsets: vec![0],
+            char_shapes: vec![CharShapeRef {
+                start_pos: 0,
+                char_shape_id,
+            }],
+            has_para_text: true,
+            ..Default::default()
+        }];
+        expected.push((i, text.to_owned(), char_shape_id));
+    }
+    let before = thread_cell_paragraph_compositions();
+    core.set_document(doc);
+    let composed = thread_cell_paragraph_compositions() - before;
+    assert!(core.page_count() > 1);
+    let mut rendered = Vec::new();
+    for page in 0..core.page_count() {
+        collect(
+            &core.build_page_render_tree(page).unwrap().root,
+            &mut rendered,
+        );
+    }
+    assert_eq!(rendered, expected);
+    // 다른 글자나 모양에는 별도의 줄 구성이 필요하지만 모든 행을 다시 짤 필요는 없다.
+    assert!(
+        (3..expected.len()).contains(&(composed as usize)),
+        "서로 다른 세 가지 칸 문단을 {composed}회 구성했다"
     );
 }

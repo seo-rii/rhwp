@@ -6,7 +6,7 @@
 //! 표가 놓여도 값이 남지 않는다. 칸 문단의 줄 구성도 같은 범위와 소유 규칙을 따른다.
 
 use crate::model::control::Control;
-use crate::model::paragraph::{LineSeg, Paragraph};
+use crate::model::paragraph::{ColumnBreakType, LineSeg, NumberingMarker, Paragraph};
 use crate::model::provenance::LayoutCompatibilityProfile;
 use crate::model::table::Table;
 use crate::renderer::composer::{ComposedLine, ComposedParagraph, ComposedTextRun};
@@ -55,9 +55,95 @@ const CONTEXTS_PER_PARAGRAPH: usize = 4;
 /// 한 범위가 보관하는 줄 구성의 어림 상한. 넘으면 새 문단은 보관하지 않는다.
 const MAX_COMPOSED_BYTES: usize = 4 * 1024 * 1024;
 
+// 한 글자짜리 칸이 반복되는 표는 저장 줄이 없어도 같은 폭과 서식에서 같은 줄을 만든다.
+// 원장의 문단 주소로 소유권을 확인한 뒤에만 이 키를 쓴다. 폭·프로필·탭·방향은
+// 주소 키와 마찬가지로 CellParagraphContext에서 별도로 비교한다.
+#[derive(PartialEq, Eq, Hash)]
+enum CompositionKey {
+    Address(usize),
+    SingleChar {
+        ch: char,
+        char_shape_id: u32,
+        para_shape_id: u16,
+        style_id: u8,
+        marker_resolved: bool,
+    },
+}
+
+fn composition_key(para: &Paragraph, profile: LayoutCompatibilityProfile) -> CompositionKey {
+    let own = CompositionKey::Address(paragraph_address(para));
+    // is_plain에서 컨트롤을 걸렀다. HWP5 원본의 한 코드 단위와 문단 끝만 받는다.
+    // 저장 줄, 편집 흔적, 별도 공백 정보, 필드, 문단 머리가 있으면 개별 구성한다.
+    if para.char_count != 2
+        || !profile.native_hwp5_layout()
+        || !para.has_para_text
+        || para.char_offsets != [0]
+        || !para.line_segs.is_empty()
+        || para.control_mask != 0
+        || !para.ctrl_data_records.is_empty()
+        || !para.range_tags.is_empty()
+        || !para.field_ranges.is_empty()
+        || !para.orphan_field_ends.is_empty()
+        || !para.tab_extended.is_empty()
+        || !para.title_marks.is_empty()
+        || !para.markpen_marks.is_empty()
+        || !para.literal_figure_spaces.is_empty()
+        || !para.unpaired_surrogates.is_empty()
+        || para
+            .nb_space_control_indices
+            .as_ref()
+            .is_some_and(|indices| !indices.is_empty())
+        || para.column_type != ColumnBreakType::None
+        || para.raw_break_type != 0
+        || para.page_break_synthesized
+        || para.numbering_restart.is_some()
+        || matches!(para.numbering_marker, NumberingMarker::Text(..))
+        || para.stored_text_partition_is_dirty()
+        || para.cell_lines_edited
+        || para.cell_format_vpos_dirty
+        || para.created_table_cell
+        || para.cell_vpos_reset.is_some()
+        || para.stored_flow_shifted
+        || !para.hwp3_saved_space_corrections.is_empty()
+        || !para.layout_space_metrics.is_empty()
+        || para.layout_lines_from_load
+        || para.layout_object_projection
+        || para.layout_float_band
+        || !para.layout_field_values.is_empty()
+        || para.hwpx_axis_shift != 0
+        || para.layout_only_fill_lines != 0
+        || para.source_terminal_inline_shape_line.is_some()
+        || para.source_line_seg_vertical_pos.is_some()
+        || para.rebuilt_source_line_frame
+        || para.layout_stored_first_origin.is_some()
+        || para.layout_owns_row_height
+        || para.layout_rebased_body_axis
+        || para.layout_cell_grid.is_some()
+    {
+        return own;
+    }
+    let [shape] = para.char_shapes.as_slice() else {
+        return own;
+    };
+    let mut chars = para.text.chars();
+    let Some(ch) = chars.next() else {
+        return own;
+    };
+    if shape.start_pos != 0 || ch.is_control() || ch.len_utf16() != 1 || chars.next().is_some() {
+        return own;
+    }
+    CompositionKey::SingleChar {
+        ch,
+        char_shape_id: shape.char_shape_id,
+        para_shape_id: para.para_shape_id,
+        style_id: para.style_id,
+        marker_resolved: matches!(para.numbering_marker, NumberingMarker::Absent),
+    }
+}
+
 #[derive(Default)]
 struct ComposedParagraphs {
-    entries: HashMap<usize, Vec<(CellParagraphContext, ComposedParagraph)>>,
+    entries: HashMap<CompositionKey, Vec<(CellParagraphContext, ComposedParagraph)>>,
     bytes: usize,
 }
 
@@ -73,7 +159,7 @@ fn is_plain(para: &Paragraph) -> bool {
 
 fn composed_bytes(comp: &ComposedParagraph) -> usize {
     let runs = comp.lines.iter().flat_map(|line| &line.runs);
-    size_of::<(CellParagraphContext, ComposedParagraph)>()
+    size_of::<(CompositionKey, CellParagraphContext, ComposedParagraph)>()
         + comp.lines.len() * (size_of::<ComposedLine>() + size_of::<LineSeg>())
         + comp.tab_extended.len() * size_of::<[u16; 7]>()
         + runs
@@ -247,13 +333,14 @@ impl TableRowHeightScopes {
         context: CellParagraphContext,
         compose: impl FnOnce() -> ComposedParagraph,
     ) -> ComposedParagraph {
-        let key = paragraph_address(para);
+        let address = paragraph_address(para);
         let ledger = is_plain(para)
-            .then(|| self.find(styles, |ledger| ledger.paragraphs.contains(&key)))
+            .then(|| self.find(styles, |ledger| ledger.paragraphs.contains(&address)))
             .flatten();
         let Some(ledger) = ledger else {
             return compose();
         };
+        let key = composition_key(para, context.profile);
         let lock = || {
             ledger
                 .composed

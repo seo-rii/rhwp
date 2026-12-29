@@ -29,6 +29,7 @@
 //! 첫 조각(각 표의 1쪽)은 이 수정의 범위가 아니므로 검사하지 않는다(첫 표 1쪽은 수정 전후 모두 25행).
 #![cfg(not(target_arch = "wasm32"))]
 
+use rhwp::diagnostics::perf_counters::thread_cell_paragraph_compositions;
 use rhwp::DocumentCore;
 use serde_json::Value;
 use std::{collections::BTreeSet, fs, path::PathBuf};
@@ -116,6 +117,7 @@ fn issue_7639_huge_table_edit_keeps_page_count_and_cell_text() {
     let length = core
         .get_cell_paragraph_length_native(0, 3, 0, 0, 0)
         .unwrap();
+    let before = thread_cell_paragraph_compositions();
     core.insert_text_in_cell_native(0, 3, 0, 0, 0, length.min(1), "가")
         .unwrap();
     assert_eq!(
@@ -124,4 +126,10 @@ fn issue_7639_huge_table_edit_keeps_page_count_and_cell_text() {
         length + 1
     );
     assert_eq!(core.page_count(), 162);
+    // 편집한 칸은 다시 조판해도 바뀌지 않은 반복 문단까지 매번 구성할 필요는 없다.
+    let composed = thread_cell_paragraph_compositions() - before;
+    assert!(
+        (1..=52_696 / 2).contains(&composed),
+        "issue2063: 첫 칸 편집 후 칸 문단을 {composed}회 구성했다"
+    );
 }
